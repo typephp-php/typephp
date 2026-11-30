@@ -3469,6 +3469,28 @@ final class TemplateManager
             return false;
         }
 
+        if ($existing instanceof NullableTypeNode) {
+            $inner = $existing->type;
+            while ($inner instanceof NullableTypeNode) {
+                $inner = $inner->type;
+            }
+            $nullNode = self::$nullNode ??= new IdentifierTypeNode('null');
+            $existing = $inner instanceof UnionTypeNode
+                ? new UnionTypeNode([...$inner->types, $nullNode])
+                : new UnionTypeNode([$inner, $nullNode]);
+        }
+
+        if ($expected instanceof NullableTypeNode) {
+            $inner = $expected->type;
+            while ($inner instanceof NullableTypeNode) {
+                $inner = $inner->type;
+            }
+            $nullNode = self::$nullNode ??= new IdentifierTypeNode('null');
+            $expected = $inner instanceof UnionTypeNode
+                ? new UnionTypeNode([...$inner->types, $nullNode])
+                : new UnionTypeNode([$inner, $nullNode]);
+        }
+
         if ($expected instanceof GenericTypeNode) {
             $baseExpected = strtolower((string) $expected->type);
             if ($baseExpected === 'key-of' || $baseExpected === 'value-of') {

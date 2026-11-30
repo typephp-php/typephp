@@ -340,7 +340,10 @@ final class ParamChecker
         $selfVerifiedParams = [];
 
         if ($allTemplates !== [] && $paramsUseGenerics && ($contract['paramsNeedPreInference'] ?? true)) {
-            self::preInferGenericTemplates($contract['types'], $vars, $effectiveFunction, $thisObj, $allTemplates, $classTemplates, $selfVerifiedParams);
+            $preInferErr = self::preInferGenericTemplates($contract['types'], $vars, $effectiveFunction, $thisObj, $allTemplates, $classTemplates, $selfVerifiedParams);
+            if ($preInferErr !== null) {
+                return $preInferErr;
+            }
         }
 
         $boundTemplates = [];
@@ -815,9 +818,9 @@ final class ParamChecker
         array $templates,
         array $classTemplates = [],
         array &$selfVerifiedParams = []
-    ): void {
+    ): ?ErrorMessage {
         if ($types === []) {
-            return;
+            return null;
         }
 
         $mask = self::$preInferMaskCache[$effectiveFunction] ??= self::computePreInferMask($types);
@@ -825,7 +828,10 @@ final class ParamChecker
         if (($mask & 1) !== 0) {
             foreach ($vars as $v) {
                 if ($v instanceof \Closure) {
-                    self::inferTemplatesFromClosures($types, $vars, $effectiveFunction, $thisObj, $templates, $classTemplates);
+                    $err = self::inferTemplatesFromClosures($types, $vars, $effectiveFunction, $thisObj, $templates, $classTemplates);
+                    if ($err !== null) {
+                        return $err;
+                    }
 
                     break;
                 }
@@ -843,6 +849,8 @@ final class ParamChecker
         if (($mask & 8) !== 0) {
             self::inferTemplatesFromGenericObjects($types, $vars, $effectiveFunction, $thisObj, $templates, $classTemplates);
         }
+
+        return null;
     }
 
     /**
@@ -930,10 +938,10 @@ final class ParamChecker
         ?object $thisObj,
         array $templates,
         array $classTemplates = []
-    ): void {
+    ): ?ErrorMessage {
         $callableNodes = self::callableNodesFor($effectiveFunction, $types);
         if (\count($callableNodes) === 0) {
-            return;
+            return null;
         }
 
         foreach ($callableNodes as $cParamName => $cTypeNode) {
@@ -956,9 +964,31 @@ final class ParamChecker
                         if ($inferredCandidate !== null) {
                             if ($targetObj !== null) {
                                 $existingType = TemplateManager::getInstanceBoundTypeFast($targetObj, $tName);
-                                if ($existingType !== null && TemplateManager::checkVariance($existingType, $inferredCandidate, GenericTypeNode::VARIANCE_COVARIANT)) {
-                                    continue;
+                                if ($existingType !== null) {
+                                    $canRefine = TemplateManager::isFallbackBound($targetObj, $tName)
+                                        || TemplateManager::isUnspecializedType($existingType);
+
+                                    if ($canRefine) {
+                                        if (
+                                            TemplateManager::checkVariance($existingType, $inferredCandidate, GenericTypeNode::VARIANCE_COVARIANT)
+                                            || ! TemplateManager::checkVariance($inferredCandidate, $existingType, GenericTypeNode::VARIANCE_COVARIANT)
+                                        ) {
+                                            continue;
+                                        }
+                                    } else {
+                                        if (! TemplateManager::checkVariance($existingType, $inferredCandidate, GenericTypeNode::VARIANCE_COVARIANT)) {
+                                            $cParamLabel = $closureParams[$idx]->getName();
+
+                                            return ErrorFactory::createError(
+                                                $effectiveFunction . '(): Argument $' . $cParamName . ' callback parameter $' . $cParamLabel . ' must be ' . $existingType . ' (or supertype), ' . $inferredCandidate . ' given'
+                                            );
+                                        }
+
+                                        continue;
+                                    }
                                 }
+                            } elseif (TemplateManager::isBound($effectiveFunction, null, $tName)) {
+                                continue;
                             }
 
                             $templateTag = $templates[$tName];
@@ -988,6 +1018,8 @@ final class ParamChecker
                 // Silently ignore reflection errors
             }
         }
+
+        return null;
     }
 
     /**

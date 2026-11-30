@@ -124,7 +124,7 @@ final class ContractVisitor extends NodeVisitorAbstract
     private string $currentNamespace = '';
 
     /**
-     * @var list<array{name: ?string, isAnonymous: bool, hasInheritance: bool, hasRealInheritance: bool, hasPropertyWithDoc: bool, isReadonly: bool, isFinal: bool, hasTemplates: bool, isTrait?: bool, aliases?: array<string, TypeNode>, templates?: array<string, TemplateTagValueNode>}>
+     * @var list<array{name: ?string, isAnonymous: bool, hasInheritance: bool, hasRealInheritance: bool, hasPropertyWithDoc: bool, isReadonly: bool, isFinal: bool, hasTemplates: bool, isTrait?: bool, aliases?: array<string, TypeNode>, templates?: array<string, TemplateTagValueNode>, unannotatedProps?: array<string, true>}>
      */
     private array $classStack = [];
 
@@ -309,8 +309,20 @@ final class ContractVisitor extends NodeVisitorAbstract
             return $this->handleExpression($node);
         }
 
-        if ($node instanceof Node\Expr\ArrowFunction) {
-            $node->expr->setAttribute('typephp_is_standalone', true);
+        if ($node instanceof Node\Stmt\For_) {
+            $doc = $node->getDocComment();
+            if ($doc !== null && str_contains($doc->getText(), '@var')) {
+                $this->scopeManager->extractVarDocblock($doc->getText());
+            }
+
+            foreach ($node->init as $initExpr) {
+                $initExpr->setAttribute('typephp_is_standalone', true);
+            }
+            foreach ($node->loop as $loopExpr) {
+                $loopExpr->setAttribute('typephp_is_standalone', true);
+            }
+
+            return null;
         }
 
         if ($node instanceof Node\Stmt\Foreach_) {
@@ -404,10 +416,6 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         if ($node instanceof Node\Expr\PreInc || $node instanceof Node\Expr\PostInc || $node instanceof Node\Expr\PreDec || $node instanceof Node\Expr\PostDec) {
-            if (($node instanceof Node\Expr\PostInc || $node instanceof Node\Expr\PostDec) && $node->getAttribute('typephp_is_standalone') !== true) {
-                return null;
-            }
-
             $replacement = $this->handleIncDec($node);
             if ($replacement !== null) {
                 return $replacement;
@@ -1154,19 +1162,28 @@ final class ContractVisitor extends NodeVisitorAbstract
             $hasInheritance = true;
         }
 
-        if ($typeName !== null && ($node instanceof Node\Stmt\Class_ || $node instanceof Node\Stmt\Trait_)) {
+        $declaredPropsWithoutDoc = [];
+
+        if ($node instanceof Node\Stmt\Class_ || $node instanceof Node\Stmt\Trait_) {
             foreach ($node->stmts as $stmt) {
                 if ($stmt instanceof Node\Stmt\Property) {
                     $pDoc = $stmt->getDocComment();
                     if ($pDoc !== null && str_contains($pDoc->getText(), '@var')) {
                         $varTag = DocblockExtractor::extractVarTagFromDoc($pDoc->getText());
-                        if ($varTag !== null) {
+                        if ($varTag !== null && $typeName !== null) {
                             foreach ($stmt->props as $p) {
                                 $propName = $p->name->toString();
                                 $this->localClassPropertyTypes[$typeName][$propName] = $varTag[0];
                                 if ($shortName !== null) {
                                     $this->localClassPropertyTypes[$shortName][$propName] = $varTag[0];
                                 }
+                            }
+                        }
+                    } elseif (! $stmt->isStatic()) {
+                        foreach ($stmt->props as $p) {
+                            $propName = $p->name->toString();
+                            if ($typeName === null || ! StubManager::hasPropertyStub($typeName, $propName)) {
+                                $declaredPropsWithoutDoc[$propName] = true;
                             }
                         }
                     }
@@ -1192,11 +1209,13 @@ final class ContractVisitor extends NodeVisitorAbstract
                             if ($pType === null && $methodParamTags !== null && isset($methodParamTags[$paramName])) {
                                 $pType = $methodParamTags[$paramName]->type;
                             }
-                            if ($pType !== null) {
+                            if ($pType !== null && $typeName !== null) {
                                 $this->localClassPropertyTypes[$typeName][$paramName] = (string) $pType;
                                 if ($shortName !== null) {
                                     $this->localClassPropertyTypes[$shortName][$paramName] = (string) $pType;
                                 }
+                            } elseif ($pType === null && ($typeName === null || ! StubManager::hasPropertyStub($typeName, $paramName))) {
+                                $declaredPropsWithoutDoc[$paramName] = true;
                             }
                         }
                     }
@@ -1204,6 +1223,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
+        $hasMagicPropertyDoc = $doc !== null && str_contains($doc->getText(), '@property');
         $classAliases = $this->extractClassLikeAliases($node, $doc, $typeName);
 
         $this->classStack[] = [
@@ -1218,6 +1238,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             'isTrait' => $isTrait,
             'aliases' => $classAliases,
             'templates' => $templates,
+            'unannotatedProps' => (! $hasRealInheritance && ! $isTrait && ! $hasMagicPropertyDoc) ? $declaredPropsWithoutDoc : [],
         ];
     }
 
@@ -2366,28 +2387,91 @@ final class ContractVisitor extends NodeVisitorAbstract
     private function handleIncDec(Node\Expr\PreInc|Node\Expr\PostInc|Node\Expr\PreDec|Node\Expr\PostDec $node): ?Node\Expr
     {
         $isInc = $node instanceof Node\Expr\PreInc || $node instanceof Node\Expr\PostInc;
+        $isPost = $node instanceof Node\Expr\PostInc || $node instanceof Node\Expr\PostDec;
+        $isStandalone = $node->getAttribute('typephp_is_standalone') === true;
         $binaryClass = $isInc ? Node\Expr\BinaryOp\Plus::class : Node\Expr\BinaryOp\Minus::class;
 
-        if ($this->targetHasSideEffects($node->var)) {
-            $preAssignments = [];
-            $cleanTarget = $this->hoistImpureTarget($node->var, $preAssignments);
-            $binaryExpr = new $binaryClass(clone $cleanTarget, new Node\Scalar\LNumber(1));
+        /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
+        $preAssignments = [];
+        $hasSideEffects = $this->targetHasSideEffects($node->var);
+        $cleanTarget = $hasSideEffects
+            ? $this->hoistImpureTarget($node->var, $preAssignments)
+            : $node->var;
+
+        if ($isPost && ! $isStandalone) {
+            if ($this->isProvablyUnannotatedThisProperty($cleanTarget)) {
+                return null;
+            }
+
+            $oldVar = new Node\Expr\Variable('__typephpOld' . $this->hoistTempCounter);
+            $binaryExpr = new $binaryClass(clone $oldVar, new Node\Scalar\LNumber(1));
             $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $binaryExpr, $node->var->getStartLine());
 
             if ($wrapped === null) {
                 return null;
             }
 
+            $this->hoistTempCounter++;
             $this->markWriteContext($cleanTarget);
+            $preAssignments[] = new Node\Expr\Assign(clone $oldVar, clone $cleanTarget);
+            $preAssignments[] = new Node\Expr\Assign($cleanTarget, $wrapped);
 
-            return $this->wrapWithPreEvaluations($preAssignments, new Node\Expr\Assign($cleanTarget, $wrapped));
+            $expr = $this->wrapWithPreEvaluations($preAssignments, $oldVar);
+            $expr->setAttribute('typephp_needs_parens', true);
+
+            return $expr;
         }
 
-        $binaryExpr = new $binaryClass($node->var, new Node\Scalar\LNumber(1));
+        $binaryExpr = new $binaryClass(clone $cleanTarget, new Node\Scalar\LNumber(1));
+        $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $binaryExpr, $node->var->getStartLine());
 
-        $wrapped = $this->wrapTargetMutation($node->var, $binaryExpr, $node->var->getStartLine());
+        if ($wrapped === null) {
+            return null;
+        }
 
-        return $wrapped !== null ? new Node\Expr\Assign($node->var, $wrapped) : null;
+        if ($hasSideEffects) {
+            $this->markWriteContext($cleanTarget);
+        }
+
+        $assignExpr = new Node\Expr\Assign($cleanTarget, $wrapped);
+        $result = $preAssignments !== []
+            ? $this->wrapWithPreEvaluations($preAssignments, $assignExpr)
+            : $assignExpr;
+
+        if (! $isStandalone) {
+            $result->setAttribute('typephp_needs_parens', true);
+        }
+
+        return $result;
+    }
+
+    private function isProvablyUnannotatedThisProperty(Node\Expr $target): bool
+    {
+        if (! Config::isEliminateStaticallyProvenChecksEnabled()) {
+            return false;
+        }
+
+        if (
+            ! ($target instanceof Node\Expr\PropertyFetch)
+            || ! ($target->var instanceof Node\Expr\Variable)
+            || $target->var->name !== 'this'
+            || ! ($target->name instanceof Node\Identifier)
+        ) {
+            return false;
+        }
+
+        if ($this->classStack === []) {
+            return false;
+        }
+
+        $classInfo = end($this->classStack);
+        if (($classInfo['isTrait'] ?? false) || ($classInfo['hasRealInheritance'] ?? true)) {
+            return false;
+        }
+
+        $propName = $target->name->toString();
+
+        return isset($classInfo['unannotatedProps'][$propName]);
     }
 
     private function targetHasSideEffects(Node $node): bool
