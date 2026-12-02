@@ -26,6 +26,7 @@ use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ThisTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
@@ -551,6 +552,8 @@ final class SpecialTypeResolver
                     try {
                         return self::$reflectionContextCache[$context] = new \ReflectionMethod($className, $methodName);
                     } catch (\ReflectionException $e) {
+                        DebugLog::swallowed($e);
+
                         return self::$reflectionContextCache[$context] = new \ReflectionClass($className);
                     }
                 }
@@ -569,6 +572,7 @@ final class SpecialTypeResolver
             try {
                 return self::$reflectionContextCache[$context] = new \ReflectionFunction($context);
             } catch (\ReflectionException $e) {
+                DebugLog::swallowed($e);
                 /** @var class-string<object> $fallbackClass */
                 $fallbackClass = \stdClass::class;
 
@@ -1109,6 +1113,7 @@ final class SpecialTypeResolver
                         $val = $refClass->getConstant($constName);
                     }
                 } catch (\ReflectionException $e) {
+                    DebugLog::swallowed($e);
                 }
             }
             self::$classConstantCache[$fqcn][$constName] = $val;
@@ -1262,6 +1267,7 @@ final class SpecialTypeResolver
                 }
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             // Silently ignore reflection errors
         }
 
@@ -1837,6 +1843,7 @@ final class SpecialTypeResolver
             }
             self::$fileUseImports[$normalizedFile] = $allImports;
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             self::$fileUseImports[$normalizedFile] = [];
             self::$fileNamespaceUseImports[$normalizedFile] = [];
             unset(self::$fileNamespaceRanges[$normalizedFile]);

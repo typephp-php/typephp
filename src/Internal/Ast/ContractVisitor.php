@@ -25,6 +25,7 @@ use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use PHPStan\PhpDocParser\Parser\TokenIterator;
 use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
@@ -540,7 +541,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                     $checkStmt->setAttribute('typephp_injected', true);
                     $injectedStmts[] = $checkStmt;
                 }
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
         }
 
@@ -603,7 +605,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $checkStmt->setAttribute('typephp_injected', true);
                 $injectedStmts[] = $checkStmt;
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
         }
 
         return $injectedStmts;
@@ -901,7 +904,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                             if ($classTemplates !== [] && DocblockParser::typeReferencesTemplate($propTypeNode, $classTemplates)) {
                                 continue;
                             }
-                        } catch (\Throwable) {
+                        } catch (\Throwable $e) {
+                            DebugLog::swallowed($e);
                         }
                     }
 
@@ -984,7 +988,8 @@ final class ContractVisitor extends NodeVisitorAbstract
             try {
                 $phpDocNode = DocblockExtractor::parseDocString($nodeDoc->getText());
                 $classTemplates = DocblockExtractor::extractTemplates($phpDocNode);
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
         }
 
@@ -994,7 +999,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                 try {
                     $loadedTemplates = DocblockParser::parseClassTemplates($className);
                     $classTemplates = [...$classTemplates, ...$loadedTemplates];
-                } catch (\Throwable) {
+                } catch (\Throwable $e) {
+                    DebugLog::swallowed($e);
                 }
             }
         }
@@ -1006,7 +1012,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                 try {
                     $parentTemplates = DocblockParser::parseClassTemplates($parentClass);
                     $classTemplates = [...$classTemplates, ...$parentTemplates];
-                } catch (\Throwable) {
+                } catch (\Throwable $e) {
+                    DebugLog::swallowed($e);
                 }
             } else {
                 $parentFile = self::findClassFileWithoutAutoload($parentClass);
@@ -1022,7 +1029,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                                     $classTemplates = [...$classTemplates, ...DocblockExtractor::extractTemplates($phpDocNode)];
                                 }
                             }
-                        } catch (\Throwable) {
+                        } catch (\Throwable $e) {
+                            DebugLog::swallowed($e);
                         }
                     }
                 }
@@ -1104,7 +1112,8 @@ final class ContractVisitor extends NodeVisitorAbstract
             try {
                 $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
                 $templates = DocblockExtractor::extractTemplates($phpDocNode);
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
         }
         $hasTemplates = $templates !== [];
@@ -1194,7 +1203,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                         try {
                             $methodPhpDoc = DocblockExtractor::parseDocString($methodDoc->getText());
                             $methodParamTags = DocblockExtractor::getParamTags($methodPhpDoc);
-                        } catch (\Throwable) {
+                        } catch (\Throwable $e) {
+                            DebugLog::swallowed($e);
                         }
                     }
 
@@ -1261,7 +1271,8 @@ final class ContractVisitor extends NodeVisitorAbstract
             try {
                 $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
                 $this->collectAliasesFromPhpDocInFile($phpDocNode, $aliases, $this->currentFile, $this->currentNamespace, $visited);
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
         }
 
@@ -1412,7 +1423,9 @@ final class ContractVisitor extends NodeVisitorAbstract
                 self::collectRawAliasesFromAstDoc($phpDocNode, $aliases, '', '', [], $localClassAliases, $visited);
 
                 return self::$astClassAliasesCache[$fqcn] = $aliases;
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
+
                 return self::$astClassAliasesCache[$fqcn] = [];
             }
         }
@@ -1443,7 +1456,8 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
 
             $aliases = self::extractTargetClassAliasesFromStmts($stmts, $fqcn, $filePath, $localClassAliases, $visited);
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             $aliases = [];
         }
 
@@ -1545,7 +1559,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                 try {
                     $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
                     self::collectRawAliasesFromAstDoc($phpDocNode, $aliases, $filePath, $namespace, $imports, $localClassAliases, $visited);
-                } catch (\Throwable) {
+                } catch (\Throwable $e) {
+                    DebugLog::swallowed($e);
                 }
             }
 
@@ -1893,6 +1908,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
         }
     }
 
@@ -1940,7 +1956,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                     [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
                     $tokens = new TokenIterator($lexer->tokenize(DocblockNormalizer::normalize($typeString)));
                     $parsedType = $typeParser->parse($tokens);
-                } catch (\Throwable) {
+                } catch (\Throwable $e) {
+                    DebugLog::swallowed($e);
                 }
 
                 if ($expr instanceof Node\Expr\New_ && $parsedType !== null) {
@@ -2758,7 +2775,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                 foreach (DocblockExtractor::getParamTags($phpDocNode) as $pName => $pTag) {
                     $docParamTypes[$pName] = (string) $pTag->type;
                 }
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
         }
 
@@ -3286,7 +3304,8 @@ final class ContractVisitor extends NodeVisitorAbstract
             self::$parsedUnsetTypeCache[$typeString] = $parsed;
 
             return $parsed;
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             self::$parsedUnsetTypeCache[$typeString] = false;
 
             return null;

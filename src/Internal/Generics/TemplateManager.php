@@ -30,6 +30,7 @@ use PHPStan\PhpDocParser\Ast\Type\ThisTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use PHPStan\PhpDocParser\Parser\TokenIterator;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Docblock\DocblockExtractor;
@@ -868,7 +869,8 @@ final class TemplateManager
                     }
                 }
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
         }
     }
 
@@ -1037,6 +1039,7 @@ final class TemplateManager
                 return self::$declaredClassTemplateNamesCache[$className] = array_keys($templates);
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
         }
 
         return self::$declaredClassTemplateNamesCache[$className] = [];
@@ -1422,6 +1425,7 @@ final class TemplateManager
                 return self::$templateVariancesCache[$className] = DocblockExtractor::extractTemplateVariances($classPhpDocNode);
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             // Silently ignore reflection errors
         }
 
@@ -1777,6 +1781,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             // Silently ignore reflection or parsing errors
         }
 
@@ -1924,7 +1929,9 @@ final class TemplateManager
                 'allStaticValid' => $allStaticValid,
                 'items' => $items,
             ];
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
+
             return [
                 'isRelative' => false,
                 'skip' => false,
@@ -2020,7 +2027,8 @@ final class TemplateManager
                         $plan[] = ['prop' => $prop, 'type' => $propType];
                     }
                 }
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
         }
 
@@ -2177,7 +2185,8 @@ final class TemplateManager
                 'bindings' => $instanceBindings,
                 'propIds' => $propIds,
             ];
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
         } finally {
             unset(self::$propagationStack[$oid]);
         }
@@ -2269,6 +2278,7 @@ final class TemplateManager
                 [, $classVariances] = self::hierarchyTemplatesForClass($className);
                 $variances = array_values($classVariances);
             } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
         }
 
@@ -2297,6 +2307,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             // Silently ignore reflection errors
         }
 
@@ -2660,7 +2671,8 @@ final class TemplateManager
                     $map[$propVal] = $propBindings;
                 }
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
         }
     }
 
@@ -2902,6 +2914,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             // Silently ignore reflection or parsing errors
         }
 
@@ -3057,6 +3070,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             // Silently ignore reflection errors
         }
     }
@@ -3379,7 +3393,9 @@ final class TemplateManager
             }
 
             return \defined($constName) ? \constant($constName) : null;
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
+
             return null;
         }
     }
@@ -4139,7 +4155,8 @@ final class TemplateManager
                         $plan[] = ['prop' => $prop, 'type' => $propType];
                     }
                 }
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
 
             self::$templatePropertyPlanCache[$actualClass][$templateName] = $plan;
@@ -4243,6 +4260,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
             // Silently ignore malformed docblock strings
         }
 
@@ -4317,7 +4335,8 @@ final class TemplateManager
 
                 return [(string) $node, (string) $node->type];
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
         }
 
         return null;

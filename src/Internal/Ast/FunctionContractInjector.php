@@ -27,6 +27,7 @@ use TypePHP\Internal\Ast\Elimination\EliminationSafetyPolicy;
 use TypePHP\Internal\Ast\Elimination\Evaluator\GeneratorEvaluator;
 use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
 use TypePHP\Internal\Checker\ConditionalChecker;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
@@ -119,7 +120,8 @@ final class FunctionContractInjector
                 $paramTags = DocblockExtractor::getParamTags($phpDocNode);
                 $paramOutTags = DocblockExtractor::getParamOutTags($phpDocNode);
                 $selfOutType = DocblockExtractor::getSelfOutTag($phpDocNode);
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
         }
 
@@ -479,7 +481,8 @@ final class FunctionContractInjector
             try {
                 $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
                 $paramTags = DocblockExtractor::getParamTags($phpDocNode);
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
             }
         }
 
@@ -1767,7 +1770,9 @@ final class FunctionContractInjector
                 $targetReturnType,
                 GenericTypeNode::VARIANCE_COVARIANT
             );
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
+
             return false;
         }
     }

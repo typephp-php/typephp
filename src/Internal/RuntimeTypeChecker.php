@@ -25,6 +25,7 @@ use TypePHP\Internal\Checker\ParamChecker;
 use TypePHP\Internal\Checker\ParamOutChecker;
 use TypePHP\Internal\Checker\ReturnChecker;
 use TypePHP\Internal\Checker\SelfOutChecker;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Docblock\DocblockExtractor;
@@ -328,7 +329,9 @@ final class RuntimeTypeChecker
         try {
             $refConst = new \ReflectionClassConstant($className, $constName);
             $value = $refConst->getValue();
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
+
             return null;
         }
 
@@ -352,6 +355,8 @@ final class RuntimeTypeChecker
         try {
             $typeNode = self::resolveConstantTypeNode($typeString, $constantName, $file);
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
+
             return $value;
         }
 
@@ -392,6 +397,8 @@ final class RuntimeTypeChecker
         try {
             $typeNode = self::resolveConstantTypeNode($typeString, $caller, $file);
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
+
             return $value;
         }
 
@@ -428,6 +435,8 @@ final class RuntimeTypeChecker
         try {
             $typeNode = self::resolveConstantTypeNode($typeString, $caller, $file);
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e);
+
             return $value;
         }
 
