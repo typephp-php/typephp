@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace TypePHP\Internal\Util;
 
 use stdClass;
+use TypePHP\Internal\Diagnostic\DebugLog;
 
 /**
  * @internal Navigates and mutates a data structure along an accessor chain on an isolated copy.
@@ -162,7 +163,9 @@ final class StructureMutator
 
                             // @phpstan-ignore property.dynamicName
                             $current = &$current->$propName;
-                        } catch (\Throwable) {
+                        } catch (\Throwable $e) {
+                            DebugLog::swallowed($e); // @codeCoverageIgnore
+
                             break;
                         }
                     }

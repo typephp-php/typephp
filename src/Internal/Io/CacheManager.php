@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace TypePHP\Internal\Io;
 
+use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Util\Config;
 use TypePHP\Internal\Util\FileFilter;
 use TypePHP\Internal\Util\StubManager;
@@ -360,6 +361,7 @@ final class CacheManager
                 }
             }
         } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently handle filesystem read errors
         }
 

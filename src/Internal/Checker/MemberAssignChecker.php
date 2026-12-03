@@ -15,6 +15,7 @@ use ReflectionClass;
 use ReflectionNamedType;
 use ReflectionProperty;
 use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Docblock\DocblockExtractor;
@@ -740,7 +741,8 @@ final class MemberAssignChecker
                     return $registry->validate($value, $contract['valueType'], $context);
                 }
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return null;
@@ -1193,7 +1195,8 @@ final class MemberAssignChecker
                     }
                 }
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return self::$arrayAccessPlanCache[$className] = null;
@@ -1281,7 +1284,8 @@ final class MemberAssignChecker
                 // @phpstan-ignore property.dynamicName
                 return $objectOrClass->$propName ?? [];
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return [];
