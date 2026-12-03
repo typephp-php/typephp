@@ -119,7 +119,7 @@ final class HierarchyResolver
 
             return self::$traitAliasCache[$className] = $aliases;
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             self::$hasTraitAliasesCache[$className] = false;
 
             return self::$traitAliasCache[$className] = [];

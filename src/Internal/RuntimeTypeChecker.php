@@ -330,7 +330,7 @@ final class RuntimeTypeChecker
             $refConst = new \ReflectionClassConstant($className, $constName);
             $value = $refConst->getValue();
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return null;
         }
@@ -355,7 +355,7 @@ final class RuntimeTypeChecker
         try {
             $typeNode = self::resolveConstantTypeNode($typeString, $constantName, $file);
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return $value;
         }
@@ -397,7 +397,7 @@ final class RuntimeTypeChecker
         try {
             $typeNode = self::resolveConstantTypeNode($typeString, $caller, $file);
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return $value;
         }
@@ -435,7 +435,7 @@ final class RuntimeTypeChecker
         try {
             $typeNode = self::resolveConstantTypeNode($typeString, $caller, $file);
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return $value;
         }

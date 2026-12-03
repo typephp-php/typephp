@@ -121,7 +121,7 @@ final class FunctionContractInjector
                 $paramOutTags = DocblockExtractor::getParamOutTags($phpDocNode);
                 $selfOutType = DocblockExtractor::getSelfOutTag($phpDocNode);
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
         }
 
@@ -482,7 +482,7 @@ final class FunctionContractInjector
                 $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
                 $paramTags = DocblockExtractor::getParamTags($phpDocNode);
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
         }
 
@@ -1771,7 +1771,7 @@ final class FunctionContractInjector
                 GenericTypeNode::VARIANCE_COVARIANT
             );
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return false;
         }

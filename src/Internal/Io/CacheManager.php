@@ -361,7 +361,7 @@ final class CacheManager
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently handle filesystem read errors
         }
 

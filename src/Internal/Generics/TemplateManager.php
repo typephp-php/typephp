@@ -870,7 +870,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
     }
 
@@ -1039,7 +1039,7 @@ final class TemplateManager
                 return self::$declaredClassTemplateNamesCache[$className] = array_keys($templates);
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return self::$declaredClassTemplateNamesCache[$className] = [];
@@ -1425,7 +1425,7 @@ final class TemplateManager
                 return self::$templateVariancesCache[$className] = DocblockExtractor::extractTemplateVariances($classPhpDocNode);
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore reflection errors
         }
 
@@ -1781,7 +1781,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore reflection or parsing errors
         }
 
@@ -1930,7 +1930,7 @@ final class TemplateManager
                 'items' => $items,
             ];
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return [
                 'isRelative' => false,
@@ -2028,7 +2028,7 @@ final class TemplateManager
                     }
                 }
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
         }
 
@@ -2186,7 +2186,7 @@ final class TemplateManager
                 'propIds' => $propIds,
             ];
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         } finally {
             unset(self::$propagationStack[$oid]);
         }
@@ -2278,7 +2278,7 @@ final class TemplateManager
                 [, $classVariances] = self::hierarchyTemplatesForClass($className);
                 $variances = array_values($classVariances);
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
         }
 
@@ -2307,7 +2307,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore reflection errors
         }
 
@@ -2672,7 +2672,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
     }
 
@@ -2914,7 +2914,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore reflection or parsing errors
         }
 
@@ -3070,7 +3070,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore reflection errors
         }
     }
@@ -3394,7 +3394,7 @@ final class TemplateManager
 
             return \defined($constName) ? \constant($constName) : null;
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return null;
         }
@@ -4156,7 +4156,7 @@ final class TemplateManager
                     }
                 }
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
 
             self::$templatePropertyPlanCache[$actualClass][$templateName] = $plan;
@@ -4260,7 +4260,7 @@ final class TemplateManager
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore malformed docblock strings
         }
 
@@ -4336,7 +4336,7 @@ final class TemplateManager
                 return [(string) $node, (string) $node->type];
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return null;

@@ -212,7 +212,7 @@ final class ScopeManager
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore malformed docblocks
         }
     }

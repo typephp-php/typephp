@@ -1016,7 +1016,7 @@ final class ParamChecker
                     $classTemplates
                 );
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
                 // Silently ignore reflection errors
             }
         }
@@ -2188,7 +2188,7 @@ final class ParamChecker
                             $targetTemplateNames = array_keys(DocblockExtractor::extractTemplates($targetPhpDocNode));
                         }
                     } catch (\Throwable $e) {
-                        DebugLog::swallowed($e);
+                        DebugLog::swallowed($e); // @codeCoverageIgnore
                     }
                 }
                 self::$classDeclaredTemplateNamesCache[$targetClassFqcn] = $targetTemplateNames;
@@ -2352,7 +2352,7 @@ final class ParamChecker
                     }
                 }
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
         } elseif ($value instanceof \Traversable) {
             [$inferredKey, $inferredVal] = self::resolveTraversableItemTypes($value);
@@ -2458,7 +2458,7 @@ final class ParamChecker
                     }
                 }
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
         }
 
@@ -2506,7 +2506,7 @@ final class ParamChecker
                     }
                 }
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
         }
 

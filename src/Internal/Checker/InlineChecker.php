@@ -267,7 +267,7 @@ final class InlineChecker
                 $value = self::wrapCollectionCallables($typeNode, $value, $context, $registry);
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore unexpected execution exceptions
         }
 
@@ -375,7 +375,7 @@ final class InlineChecker
                 return $registry->validate($value, $typeNode->type, $context);
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently fall back to prospective whole-structure validation
         }
 
@@ -575,7 +575,7 @@ final class InlineChecker
                 TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore unexpected execution exceptions
         }
 
@@ -629,7 +629,7 @@ final class InlineChecker
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore reflection errors
         }
 
@@ -785,7 +785,7 @@ final class InlineChecker
                 $typeNode = SpecialTypeResolver::resolve($typeNode, $refFunc);
             }
         } catch (\ReflectionException $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently continue if reflection fails
         }
 
@@ -865,7 +865,7 @@ final class InlineChecker
                 $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
             }
         } catch (\ReflectionException $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently continue if reflection fails
         }
 
@@ -923,7 +923,7 @@ final class InlineChecker
                     $refClass = new \ReflectionClass($className);
                     $typeNode = SpecialTypeResolver::resolve($subNode, $refClass);
                 } catch (\ReflectionException $e) {
-                    DebugLog::swallowed($e);
+                    DebugLog::swallowed($e); // @codeCoverageIgnore
                     $typeNode = $subNode;
                 }
             } else {
@@ -981,7 +981,7 @@ final class InlineChecker
                     $refClass = new \ReflectionClass($className);
                     $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
                 } catch (\ReflectionException $e) {
-                    DebugLog::swallowed($e);
+                    DebugLog::swallowed($e); // @codeCoverageIgnore
                     // Silently continue if reflection fails
                 }
             }

@@ -315,7 +315,7 @@ final class TypeDeducer
 
             return self::$parsedTypeCache[$typeString] = $typeParser->parse($tokens);
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return null;
         }

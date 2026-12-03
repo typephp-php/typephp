@@ -622,7 +622,7 @@ final class ViolationCollector
 
             return self::resolveFunctionDeclaration($function);
         } catch (Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return null;
         }
@@ -654,7 +654,7 @@ final class ViolationCollector
 
             return self::normalizeRelativePath($file) . ':' . ($startLine !== false ? $startLine : 1);
         } catch (Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return null;
         }
@@ -728,7 +728,7 @@ final class ViolationCollector
                 }
             }
         } catch (Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return self::$propertyLineCache[$file][$propName] = null;
         }

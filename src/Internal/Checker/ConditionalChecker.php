@@ -480,7 +480,7 @@ final class ConditionalChecker
                 }
             }
         } catch (Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore reflection errors
         }
 

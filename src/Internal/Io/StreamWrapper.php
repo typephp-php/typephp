@@ -282,7 +282,7 @@ final class StreamWrapper implements StreamWrapperInterface
                 return $source;
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return $source;
         }
@@ -376,7 +376,7 @@ final class StreamWrapper implements StreamWrapperInterface
 
             return $result;
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return $code;
         }

@@ -172,7 +172,7 @@ final class DocblockExtractor
                 'writeType' => $writeType,
             ];
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
 
             return null;
         }
@@ -294,7 +294,7 @@ final class DocblockExtractor
 
                     return $typeParser->parse($tokens);
                 } catch (\Throwable $e) {
-                    DebugLog::swallowed($e);
+                    DebugLog::swallowed($e); // @codeCoverageIgnore
                     // Silently ignore malformed tags
                 }
             }
@@ -520,7 +520,7 @@ final class DocblockExtractor
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore malformed property docblocks
         }
 
@@ -544,7 +544,7 @@ final class DocblockExtractor
                 return [$typeString, $varName];
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore malformed docblocks
         }
 
@@ -687,7 +687,7 @@ final class DocblockExtractor
                     return null;
                 }
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
 
                 return null;
             }
@@ -722,7 +722,7 @@ final class DocblockExtractor
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore malformed class docblocks
         }
 
@@ -742,7 +742,7 @@ final class DocblockExtractor
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore malformed class docblocks
         }
 

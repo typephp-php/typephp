@@ -742,7 +742,7 @@ final class MemberAssignChecker
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return null;
@@ -1196,7 +1196,7 @@ final class MemberAssignChecker
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return self::$arrayAccessPlanCache[$className] = null;
@@ -1285,7 +1285,7 @@ final class MemberAssignChecker
                 return $objectOrClass->$propName ?? [];
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return [];

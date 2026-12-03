@@ -164,7 +164,7 @@ final class StructureMutator
                             // @phpstan-ignore property.dynamicName
                             $current = &$current->$propName;
                         } catch (\Throwable $e) {
-                            DebugLog::swallowed($e);
+                            DebugLog::swallowed($e); // @codeCoverageIgnore
 
                             break;
                         }

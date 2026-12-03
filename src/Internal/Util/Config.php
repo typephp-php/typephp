@@ -560,7 +560,7 @@ final class Config
                     }
                 }
             } catch (\Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
         }
 

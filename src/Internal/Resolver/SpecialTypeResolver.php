@@ -552,7 +552,7 @@ final class SpecialTypeResolver
                     try {
                         return self::$reflectionContextCache[$context] = new \ReflectionMethod($className, $methodName);
                     } catch (\ReflectionException $e) {
-                        DebugLog::swallowed($e);
+                        DebugLog::swallowed($e); // @codeCoverageIgnore
 
                         return self::$reflectionContextCache[$context] = new \ReflectionClass($className);
                     }
@@ -572,7 +572,7 @@ final class SpecialTypeResolver
             try {
                 return self::$reflectionContextCache[$context] = new \ReflectionFunction($context);
             } catch (\ReflectionException $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
                 /** @var class-string<object> $fallbackClass */
                 $fallbackClass = \stdClass::class;
 
@@ -1113,7 +1113,7 @@ final class SpecialTypeResolver
                         $val = $refClass->getConstant($constName);
                     }
                 } catch (\ReflectionException $e) {
-                    DebugLog::swallowed($e);
+                    DebugLog::swallowed($e); // @codeCoverageIgnore
                 }
             }
             self::$classConstantCache[$fqcn][$constName] = $val;
@@ -1267,7 +1267,7 @@ final class SpecialTypeResolver
                 }
             }
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently ignore reflection errors
         }
 
@@ -1843,7 +1843,7 @@ final class SpecialTypeResolver
             }
             self::$fileUseImports[$normalizedFile] = $allImports;
         } catch (\Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
             self::$fileUseImports[$normalizedFile] = [];
             self::$fileNamespaceUseImports[$normalizedFile] = [];
             unset(self::$fileNamespaceRanges[$normalizedFile]);

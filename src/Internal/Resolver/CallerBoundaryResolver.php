@@ -98,7 +98,7 @@ final class CallerBoundaryResolver
                     return PathMatcher::isVendorPath($normalized);
                 }
             } catch (Throwable $e) {
-                DebugLog::swallowed($e);
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
         }
 
@@ -138,7 +138,7 @@ final class CallerBoundaryResolver
                 $fileName = $ref->getFileName();
             }
         } catch (Throwable $e) {
-            DebugLog::swallowed($e);
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         if ($fileName === null || $fileName === false) {

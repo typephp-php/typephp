@@ -181,7 +181,7 @@ final class StubManager
                             self::extractStubsFromAst($stmts);
                         }
                     } catch (Throwable $e) {
-                        DebugLog::swallowed($e);
+                        DebugLog::swallowed($e); // @codeCoverageIgnore
                         // Silently ignore malformed stub files
                     }
                 }
