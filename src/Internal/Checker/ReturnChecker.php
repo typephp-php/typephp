@@ -409,7 +409,10 @@ final class ReturnChecker
 
             if ($resolvedType instanceof IdentifierTypeNode) {
                 $name = $resolvedType->name;
-                if ($name === 'mixed' || $name === 'array' || strtolower($name) === 'mixed' || strtolower($name) === 'array') {
+                if ($name === 'mixed' || strtolower($name) === 'mixed') {
+                    return $value;
+                }
+                if (($name === 'array' || strtolower($name) === 'array') && \is_array($value)) {
                     return $value;
                 }
             }
@@ -553,7 +556,7 @@ final class ReturnChecker
 
         if ($resolvedType instanceof IdentifierTypeNode) {
             $lower = strtolower($resolvedType->name);
-            if ($lower === 'mixed' || $lower === 'array') {
+            if ($lower === 'mixed' || ($lower === 'array' && \is_array($value))) {
                 return $value;
             }
         }

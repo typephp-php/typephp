@@ -2370,9 +2370,9 @@ final class RuntimeTypeChecker
                         || ($tName === 'string' && \is_string($value))
                         || ($tName === 'bool' && \is_bool($value))
                         || ($tName === 'float' && (\is_float($value) || \is_int($value)))
+                        || ($tName === 'array' && \is_array($value))
                         || (\is_object($value) && ($value instanceof $tName) && ! ($value instanceof Traversable))
                         || $tName === 'mixed'
-                        || $tName === 'array'
                     ) {
                         return $value;
                     }
@@ -2478,7 +2478,7 @@ final class RuntimeTypeChecker
 
             if ($resolvedType instanceof IdentifierTypeNode) {
                 $lowerName = strtolower($resolvedType->name);
-                if ($lowerName === 'mixed' || $lowerName === 'array') {
+                if ($lowerName === 'mixed') {
                     ReturnChecker::$noReturnContractCache[$effectiveFunction] = true;
                     $unconstrainedPlan = [
                         'class' => $declaringClass,
