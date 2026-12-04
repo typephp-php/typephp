@@ -8,6 +8,7 @@ use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\Array_;
 use PhpParser\Node\Expr\Ternary;
 use PhpParser\Node\Expr\Variable;
+use PhpParser\Node\Name;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
@@ -195,5 +196,118 @@ final class StaticTypeEvaluator
         }
 
         return false;
+    }
+
+    /**
+     * Resolves a PHP AST Name node to its exact FQCN using strict PHP syntactic name resolution
+     * rules (without autoloading or global fallback for unqualified names inside a namespace).
+     */
+    public static function resolveAstClassName(
+        Name $nameNode,
+        string $currentFile = '',
+        ?string $currentNamespace = null
+    ): string {
+        $raw = $nameNode->toString();
+
+        if ($nameNode->isFullyQualified()) {
+            return $raw;
+        }
+
+        $namespace = $currentNamespace ?? ($currentFile !== '' ? SpecialTypeResolver::getNamespaceFromFile($currentFile) : '');
+
+        if ($nameNode->isRelative()) {
+            return $namespace !== '' ? $namespace . '\\' . $raw : $raw;
+        }
+
+        $imports = $currentFile !== ''
+            ? SpecialTypeResolver::getUseImportsFromFile($currentFile, $currentNamespace)
+            : [];
+
+        if (isset($imports[$raw])) {
+            return $imports[$raw];
+        }
+
+        if (str_contains($raw, '\\')) {
+            [$first, $rest] = explode('\\', $raw, 2);
+            if (isset($imports[$first])) {
+                return $imports[$first] . '\\' . $rest;
+            }
+        }
+
+        return $namespace !== '' ? $namespace . '\\' . $raw : $raw;
+    }
+
+    /**
+     * Deterministically checks whether a PHP AST class Name node and a PHPDoc class name string
+     * refer to the exact same class or enum in the given file and namespace context.
+     */
+    public static function classNamesMatch(
+        Name $astClassNode,
+        string $docClassName,
+        string $currentFile = '',
+        ?string $currentNamespace = null
+    ): bool {
+        if ($docClassName === '') {
+            return false;
+        }
+
+        $docIsFqn = str_starts_with($docClassName, '\\');
+        $docTrimmed = ltrim($docClassName, '\\');
+        if ($docTrimmed === '') {
+            return false;
+        }
+
+        if (! $docIsFqn && SpecialTypeResolver::isBuiltInTypeKeyword($docTrimmed)) {
+            return false;
+        }
+
+        if ($currentFile === '') {
+            if ($astClassNode->isFullyQualified()) {
+                return $docIsFqn && $astClassNode->toString() === $docTrimmed;
+            }
+
+            if ($astClassNode->isRelative()) {
+                if (! $docIsFqn || $currentNamespace === null) {
+                    return false;
+                }
+
+                $astFqcn = $currentNamespace !== ''
+                    ? $currentNamespace . '\\' . $astClassNode->toString()
+                    : $astClassNode->toString();
+
+                return $astFqcn === $docTrimmed;
+            }
+
+            if ($docIsFqn) {
+                return false;
+            }
+
+            return $astClassNode->toString() === $docTrimmed;
+        }
+
+        $resolvedAstClass = self::resolveAstClassName($astClassNode, $currentFile, $currentNamespace);
+        if ($resolvedAstClass === '') {
+            return false;
+        }
+
+        if ($docIsFqn) {
+            return $resolvedAstClass === $docTrimmed;
+        }
+
+        $namespace = $currentNamespace ?? SpecialTypeResolver::getNamespaceFromFile($currentFile);
+        $imports = SpecialTypeResolver::getUseImportsFromFile($currentFile, $currentNamespace);
+
+        if (isset($imports[$docTrimmed])) {
+            $resolvedDocClass = $imports[$docTrimmed];
+        } elseif (str_contains($docTrimmed, '\\')) {
+            [$first, $rest] = explode('\\', $docTrimmed, 2);
+            $resolvedDocClass = isset($imports[$first])
+                ? $imports[$first] . '\\' . $rest
+                : ($namespace !== '' ? $namespace . '\\' . $docTrimmed : $docTrimmed);
+        } else {
+            $resolvedDocClass = $namespace !== '' ? $namespace . '\\' . $docTrimmed : $docTrimmed;
+        }
+
+        return $resolvedAstClass === $resolvedDocClass;
     }
 }

@@ -12,7 +12,7 @@ use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ThisTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
-use TypePHP\Internal\Resolver\SpecialTypeResolver;
+use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
 
 /**
  * Statically evaluates object instantiations and identity returns ($this, new static, new ClassName).
@@ -103,33 +103,24 @@ final class ObjectEvaluator
         $lowerNewClass = strtolower($rawNewClass);
         $lowerTargetType = strtolower($typeNode->name);
 
-        if ($lowerNewClass === 'static' && $lowerTargetType === 'static') {
-            return true;
-        }
+        if (! $classNameNode->isFullyQualified() && ! $classNameNode->isRelative()) {
+            if ($lowerNewClass === 'static' && $lowerTargetType === 'static') {
+                return true;
+            }
 
-        if ($lowerNewClass === 'self' && $lowerTargetType === 'self') {
-            return true;
+            if ($lowerNewClass === 'self' && $lowerTargetType === 'self') {
+                return true;
+            }
         }
 
         if (isset(self::RELATIVE_CLASS_KEYWORDS[$lowerTargetType])) {
             return false;
         }
 
-        if (isset(self::RELATIVE_CLASS_KEYWORDS[$lowerNewClass])) {
+        if (! $classNameNode->isFullyQualified() && ! $classNameNode->isRelative() && isset(self::RELATIVE_CLASS_KEYWORDS[$lowerNewClass])) {
             return false;
         }
 
-        if ($rawNewClass === $typeNode->name) {
-            return true;
-        }
-
-        if ($currentFile !== '') {
-            $resolvedNewClass = SpecialTypeResolver::resolveFqcnForFile($rawNewClass, $currentFile, false, $currentNamespace);
-            $resolvedTypeClass = SpecialTypeResolver::resolveFqcnForFile($typeNode->name, $currentFile, false, $currentNamespace);
-
-            return $resolvedNewClass !== '' && $resolvedNewClass === $resolvedTypeClass;
-        }
-
-        return $rawNewClass === $typeNode->name;
+        return StaticTypeEvaluator::classNamesMatch($classNameNode, $typeNode->name, $currentFile, $currentNamespace);
     }
 }

@@ -210,6 +210,6 @@ describe('User project src/Internal/ stack traces & violation attribution', func
         }
 
         expect($warnings)->toHaveCount(1);
-        expect($warnings[0])->toContain('src/Internal/UserCaller.php on line 11');
+        expect(str_replace('\\', '/', $warnings[0]))->toContain('src/Internal/UserCaller.php on line 11');
     });
 });
