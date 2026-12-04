@@ -76,7 +76,12 @@ final class StaticTypeEvaluator
             }
         }
 
-        if ($expr instanceof Variable && \is_string($expr->name) && isset($trustedVariableTypes[$expr->name])) {
+        if (
+            $expr instanceof Variable
+            && \is_string($expr->name)
+            && isset($trustedVariableTypes[$expr->name])
+            && ! EliminationSafetyPolicy::containsObjectGeneric($typeNode)
+        ) {
             $resolvedTarget = $currentFile !== ''
                 ? SpecialTypeResolver::resolveForFile($typeNode, $currentFile, $currentNamespace, false)
                 : $typeNode;

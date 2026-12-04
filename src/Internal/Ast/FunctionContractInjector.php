@@ -1842,6 +1842,7 @@ final class FunctionContractInjector
         if (
             ! $isEliminationSafe
             || $targetReturnType === null
+            || EliminationSafetyPolicy::containsObjectGeneric($targetReturnType)
             || ! Config::isInlineScalarsEnabled()
             || ! Config::isInlineArraysEnabled()
             || ! Config::isInlineObjectsEnabled()

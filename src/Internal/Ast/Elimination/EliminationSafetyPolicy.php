@@ -8,10 +8,19 @@ use PhpParser\Node\Expr\ArrowFunction;
 use PhpParser\Node\Expr\Closure;
 use PhpParser\Node\Stmt\ClassMethod;
 use PhpParser\Node\Stmt\Function_;
+use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\CallableTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\ConditionalTypeForParameterNode;
+use PHPStan\PhpDocParser\Ast\Type\ConditionalTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
+use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
+use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 
 /**
  * Enforces LSP safety rules and runtime state invariants to determine
@@ -78,11 +87,8 @@ final class EliminationSafetyPolicy
             return false;
         }
 
-        if ($returnTypeNode instanceof GenericTypeNode) {
-            $baseName = strtolower((string) $returnTypeNode->type);
-            if (! isset(self::PERMISSIBLE_NON_OBJECT_GENERICS[$baseName])) {
-                return false;
-            }
+        if (self::containsObjectGeneric($returnTypeNode)) {
+            return false;
         }
 
         if ($classContext === null || $functionNode instanceof Function_ || $functionNode instanceof Closure || $functionNode instanceof ArrowFunction) {
@@ -152,6 +158,95 @@ final class EliminationSafetyPolicy
         $hasRealInheritance = $classContext['hasRealInheritance'] ?? true;
         if (! $hasRealInheritance) {
             return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Recursively checks whether a TypeNode contains any object GenericTypeNode
+     * (e.g. Collection<Dog>, ?Collection<Dog>, Collection<Dog>|null, list<Collection<Dog>>,
+     * array{c: Collection<Dog>}) whose runtime WeakMap template bindings must be preserved.
+     */
+    public static function containsObjectGeneric(TypeNode $typeNode): bool
+    {
+        while ($typeNode instanceof NullableTypeNode || $typeNode instanceof ArrayTypeNode) {
+            $typeNode = $typeNode->type;
+        }
+
+        if ($typeNode instanceof GenericTypeNode) {
+            $baseName = strtolower((string) $typeNode->type);
+            if (! isset(self::PERMISSIBLE_NON_OBJECT_GENERICS[$baseName])) {
+                return true;
+            }
+
+            foreach ($typeNode->genericTypes as $genericArg) {
+                if (self::containsObjectGeneric($genericArg)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($typeNode instanceof UnionTypeNode || $typeNode instanceof IntersectionTypeNode) {
+            foreach ($typeNode->types as $member) {
+                if (self::containsObjectGeneric($member)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($typeNode instanceof ArrayShapeNode) {
+            foreach ($typeNode->items as $item) {
+                if (self::containsObjectGeneric($item->valueType)) {
+                    return true;
+                }
+            }
+
+            if ($typeNode->unsealedType !== null) {
+                if (self::containsObjectGeneric($typeNode->unsealedType->valueType)) {
+                    return true;
+                }
+
+                if ($typeNode->unsealedType->keyType !== null && self::containsObjectGeneric($typeNode->unsealedType->keyType)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($typeNode instanceof ObjectShapeNode) {
+            foreach ($typeNode->items as $item) {
+                if (self::containsObjectGeneric($item->valueType)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($typeNode instanceof CallableTypeNode) {
+            foreach ($typeNode->parameters as $param) {
+                if (self::containsObjectGeneric($param->type)) {
+                    return true;
+                }
+            }
+
+            return self::containsObjectGeneric($typeNode->returnType);
+        }
+
+        if ($typeNode instanceof ConditionalTypeNode || $typeNode instanceof ConditionalTypeForParameterNode) {
+            return self::containsObjectGeneric($typeNode->if)
+                || self::containsObjectGeneric($typeNode->else);
+        }
+
+        if ($typeNode instanceof OffsetAccessTypeNode) {
+            return self::containsObjectGeneric($typeNode->type)
+                || self::containsObjectGeneric($typeNode->offset);
         }
 
         return false;
