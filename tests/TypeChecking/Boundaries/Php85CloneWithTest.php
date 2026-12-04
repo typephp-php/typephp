@@ -22,7 +22,7 @@ use TypePHP\TypePHP;
 
 describe('PHP 8.5 "Clone With" Syntax Support (TDD)', function () {
     describe('1. AST Transformation (nikic/php-parser FuncCall interception)', function () {
-        test('transforms PHP 8.5 clone($obj, [...]) function call into RuntimeTypeChecker::cloneWith wrapper', function () {
+        test('transforms PHP 8.5 clone($obj, [...]) function call into RuntimeTypeChecker::executeCloneWith wrapper', function () {
             $source = <<<'PHP'
 <?php
 $copy = clone($order, ['score' => 20]);
@@ -30,12 +30,12 @@ PHP;
 
             $transformed = StreamWrapper::transformSource($source, 'test_clone_with.php');
 
-            expect($transformed)->toContain('RuntimeTypeChecker::cloneWith')
+            expect($transformed)->toContain('RuntimeTypeChecker::executeCloneWith($order,')
                 ->and($transformed)->toContain('[\'score\' => 20]')
             ;
         });
 
-        test('transforms single-argument clone($obj) into RuntimeTypeChecker::cloneInstance wrapper', function () {
+        test('transforms single-argument clone($obj) into RuntimeTypeChecker::executeClone wrapper', function () {
             $source = <<<'PHP'
 <?php
 $copy = clone($order);
@@ -43,7 +43,7 @@ PHP;
 
             $transformed = StreamWrapper::transformSource($source, 'test_clone_single.php');
 
-            expect($transformed)->toContain('RuntimeTypeChecker::cloneInstance');
+            expect($transformed)->toContain('RuntimeTypeChecker::executeClone($order,');
         });
     });
 

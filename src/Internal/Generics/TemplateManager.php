@@ -160,9 +160,16 @@ final class TemplateManager
     private static array $realTypeSymbolCache = [];
 
     /**
-     * Temporary storage for an original object instance being cloned.
+     * Temporary storage for the top-most original object instance being cloned.
      */
     public static ?object $pendingCloneSource = null;
+
+    /**
+     * Stack of active clone source objects supporting nested clones inside __clone().
+     *
+     * @var list<object>
+     */
+    private static array $pendingCloneStack = [];
 
     /**
      * Fast boolean flag indicating whether any pending constructor generic instantiations are active.
@@ -704,6 +711,7 @@ final class TemplateManager
         self::$subclassCache = [];
         self::$realTypeSymbolCache = [];
         self::$pendingCloneSource = null;
+        self::$pendingCloneStack = [];
         self::$hasPendingInstantiations = false;
         self::$methodTemplatesCache = [];
         self::$isMethodTemplateCache = [];
@@ -726,6 +734,21 @@ final class TemplateManager
         self::$propagatedPropTypeCache = [];
         self::$fallbackBoundTemplates = null;
         self::$expandedKeyOrValueOfCache = null;
+    }
+
+    public static function pushPendingCloneSource(object $original): void
+    {
+        self::$pendingCloneStack[] = $original;
+        self::$pendingCloneSource = $original;
+    }
+
+    public static function popPendingCloneSource(): ?object
+    {
+        $popped = array_pop(self::$pendingCloneStack);
+        $count = \count(self::$pendingCloneStack);
+        self::$pendingCloneSource = $count > 0 ? self::$pendingCloneStack[$count - 1] : null;
+
+        return $popped;
     }
 
     /**

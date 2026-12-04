@@ -801,38 +801,90 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private function wrapCloneFunction(Node\Expr\FuncCall $node): ?Node\Expr
     {
-        if ($node->getAttribute('typephp_wrapped') === true) {
+        if ($node->getAttribute('typephp_wrapped') === true || $node->isFirstClassCallable()) {
             return null;
         }
 
-        $firstArg = $node->args[0] ?? null;
-        if (! $firstArg instanceof Node\Arg) {
+        $originalExpr = null;
+        $propertiesExpr = null;
+        $positionalIndex = 0;
+
+        foreach ($node->args as $arg) {
+            if (! ($arg instanceof Node\Arg) || $arg->unpack) {
+                return null;
+            }
+
+            if ($arg->name !== null) {
+                $argName = $arg->name->toString();
+                if ($argName === 'object') {
+                    $originalExpr = $arg->value;
+                } elseif ($argName === 'withProperties') {
+                    $propertiesExpr = $arg->value;
+                } else {
+                    return null;
+                }
+            } else {
+                if ($positionalIndex === 0) {
+                    $originalExpr = $arg->value;
+                } elseif ($positionalIndex === 1) {
+                    $propertiesExpr = $arg->value;
+                } else {
+                    return null;
+                }
+                $positionalIndex++;
+            }
+        }
+
+        if ($originalExpr === null) {
             return null;
         }
 
         $node->setAttribute('typephp_wrapped', true);
 
-        $originalExpr = $firstArg->value;
+        if ($propertiesExpr === null) {
+            $innerClone = new Node\Expr\Clone_(new Node\Expr\Variable('__typephpCloneSrc'));
+            $innerClone->setAttribute('typephp_wrapped', true);
 
-        $secondArg = $node->args[1] ?? null;
-        $propertiesExpr = $secondArg instanceof Node\Arg
-            ? $secondArg->value
-            : new Node\Expr\ConstFetch(new Node\Name('null'));
+            $clonerArrow = new Node\Expr\ArrowFunction([
+                'static' => true,
+                'params' => [new Node\Param(new Node\Expr\Variable('__typephpCloneSrc'))],
+                'expr' => $innerClone,
+            ]);
 
-        $node->args[0] = new Node\Arg(
-            new Node\Expr\FuncCall(
-                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::prepareClone'),
-                [new Node\Arg($originalExpr)],
-            ),
+            return new Node\Expr\FuncCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::executeClone'),
+                [
+                    new Node\Arg($originalExpr),
+                    new Node\Arg($clonerArrow),
+                ]
+            );
+        }
+
+        $innerCloneCall = new Node\Expr\FuncCall(
+            new Node\Name('clone'),
+            [
+                new Node\Arg(new Node\Expr\Variable('__typephpCloneSrc')),
+                new Node\Arg(new Node\Expr\Variable('__typephpCloneProps')),
+            ]
         );
+        $innerCloneCall->setAttribute('typephp_wrapped', true);
+
+        $clonerArrow = new Node\Expr\ArrowFunction([
+            'static' => true,
+            'params' => [
+                new Node\Param(new Node\Expr\Variable('__typephpCloneSrc')),
+                new Node\Param(new Node\Expr\Variable('__typephpCloneProps')),
+            ],
+            'expr' => $innerCloneCall,
+        ]);
 
         return new Node\Expr\StaticCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
-            'cloneWith',
+            'executeCloneWith',
             [
-                new Node\Arg($node),
                 new Node\Arg($originalExpr),
                 new Node\Arg($propertiesExpr),
+                new Node\Arg($clonerArrow),
                 new Node\Arg(new Node\Scalar\MagicConst\File()),
                 new Node\Arg(new Node\Scalar\LNumber($node->getStartLine())),
             ],
@@ -3002,18 +3054,20 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $node->setAttribute('typephp_wrapped', true);
 
+        $innerClone = new Node\Expr\Clone_(new Node\Expr\Variable('__typephpCloneSrc'));
+        $innerClone->setAttribute('typephp_wrapped', true);
+
+        $clonerArrow = new Node\Expr\ArrowFunction([
+            'static' => true,
+            'params' => [new Node\Param(new Node\Expr\Variable('__typephpCloneSrc'))],
+            'expr' => $innerClone,
+        ]);
+
         return new Node\Expr\FuncCall(
-            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::cloneInstance'),
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::executeClone'),
             [
-                new Node\Arg(
-                    new Node\Expr\Clone_(
-                        new Node\Expr\FuncCall(
-                            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::prepareClone'),
-                            [new Node\Arg($node->expr)]
-                        )
-                    )
-                ),
                 new Node\Arg($node->expr),
+                new Node\Arg($clonerArrow),
             ]
         );
     }

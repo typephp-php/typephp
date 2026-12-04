@@ -2972,12 +2972,83 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * Executes a clone expression with single operand evaluation and exception-safe generic binding propagation.
+     *
+     * @param \Closure(mixed): mixed $cloner
+     */
+    public static function executeClone(mixed $original, \Closure $cloner): mixed
+    {
+        if (! \is_object($original)) {
+            return $cloner($original);
+        }
+
+        TemplateManager::pushPendingCloneSource($original);
+
+        try {
+            $cloned = $cloner($original);
+        } finally {
+            TemplateManager::popPendingCloneSource();
+        }
+
+        if (\is_object($cloned)) {
+            TemplateManager::copyInstanceBindings($original, $cloned);
+        }
+
+        return $cloned;
+    }
+
+    /**
+     * PHP 8.5: Executes clone($object, $withProperties) with single argument evaluation,
+     * exception-safe generic binding propagation, and overridden property validation.
+     *
+     * @param \Closure(mixed, mixed): mixed $cloner
+     */
+    public static function executeCloneWith(
+        mixed $original,
+        mixed $overriddenProperties,
+        \Closure $cloner,
+        string $file = '',
+        ?int $line = null,
+    ): mixed {
+        if (! \is_object($original)) {
+            return $cloner($original, $overriddenProperties);
+        }
+
+        TemplateManager::pushPendingCloneSource($original);
+
+        try {
+            $cloned = $cloner($original, $overriddenProperties);
+        } finally {
+            TemplateManager::popPendingCloneSource();
+        }
+
+        if (! \is_object($cloned)) {
+            return $cloned;
+        }
+
+        TemplateManager::copyInstanceBindings($original, $cloned);
+
+        if (\is_array($overriddenProperties) && $overriddenProperties !== [] && self::$isEnabled && Config::isInlinePropertiesEnabled()) {
+            foreach ($overriddenProperties as $propName => $propValue) {
+                $res = self::checkProperty($propValue, $cloned, (string) $propName, $file);
+                if ($res instanceof ErrorMessage) {
+                    $typeError = new \TypePHP\Exception\TypeError($res->getMessage());
+
+                    throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
+                }
+            }
+        }
+
+        return $cloned;
+    }
+
+    /**
      * Registers a pending clone source object before clone execution.
      */
     public static function prepareClone(mixed $original): mixed
     {
         if (\is_object($original)) {
-            TemplateManager::$pendingCloneSource = $original;
+            TemplateManager::pushPendingCloneSource($original);
         }
 
         return $original;
@@ -2986,13 +3057,14 @@ final class RuntimeTypeChecker
     /**
      * Copies generic template bindings from an original object to a cloned object instance.
      */
-    public static function cloneInstance(mixed $cloned, mixed $original): mixed
+    public static function cloneInstance(mixed $cloned, mixed $original = null): mixed
     {
-        if (\is_object($cloned) && \is_object($original)) {
-            TemplateManager::copyInstanceBindings($original, $cloned);
-        }
+        $popped = TemplateManager::popPendingCloneSource();
+        $source = \is_object($original) ? $original : $popped;
 
-        TemplateManager::$pendingCloneSource = null;
+        if (\is_object($cloned) && \is_object($source)) {
+            TemplateManager::copyInstanceBindings($source, $cloned);
+        }
 
         return $cloned;
     }
@@ -3009,8 +3081,8 @@ final class RuntimeTypeChecker
         string $file = '',
         ?int $line = null,
     ): mixed {
-        $source = \is_object($original) ? $original : TemplateManager::$pendingCloneSource;
-        TemplateManager::$pendingCloneSource = null;
+        $popped = TemplateManager::popPendingCloneSource();
+        $source = \is_object($original) ? $original : $popped;
 
         if (! \is_object($cloned) || ! \is_object($source)) {
             return $cloned;
@@ -3018,7 +3090,7 @@ final class RuntimeTypeChecker
 
         TemplateManager::copyInstanceBindings($source, $cloned);
 
-        if ($overriddenProperties !== null && $overriddenProperties !== [] && Config::isInlinePropertiesEnabled()) {
+        if ($overriddenProperties !== null && $overriddenProperties !== [] && self::$isEnabled && Config::isInlinePropertiesEnabled()) {
             foreach ($overriddenProperties as $propName => $propValue) {
                 $res = self::checkProperty($propValue, $cloned, (string) $propName, $file);
                 if ($res instanceof ErrorMessage) {

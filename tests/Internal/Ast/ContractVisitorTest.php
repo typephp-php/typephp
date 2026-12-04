@@ -142,7 +142,7 @@ PHP;
         ;
     });
 
-    test('transforms clone expressions into prepareClone and cloneInstance wrappers', function () {
+    test('transforms clone expressions into executeClone wrappers', function () {
         $code = <<<'PHP'
 <?php
 $copy = clone $original;
@@ -155,8 +155,8 @@ PHP;
 
         $transformed = $this->printer->prettyPrint($newStmts);
 
-        expect($transformed)->toContain('RuntimeTypeChecker::cloneInstance')
-            ->and($transformed)->toContain('RuntimeTypeChecker::prepareClone($original)')
+        expect($transformed)->toContain('RuntimeTypeChecker::executeClone($original,')
+            ->and($transformed)->toContain('clone $__typephpCloneSrc')
         ;
     });
 
