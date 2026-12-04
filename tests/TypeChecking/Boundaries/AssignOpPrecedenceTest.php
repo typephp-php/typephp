@@ -177,6 +177,8 @@ PHP;
 
         $transformed = StreamWrapper::transformSource($source, 'precedence_button_test.php');
 
-        expect($transformed)->toContain("\$this->tooltip ?? (\$this->direction === 'up' ? 'VALIDATE' : 'CANCEL')");
+        expect($transformed)->toContain('$this->tooltip ?? ($this->tooltip =')
+            ->and($transformed)->toContain("checkProperty(\$this->direction === 'up' ? 'VALIDATE' : 'CANCEL'")
+        ;
     });
 });

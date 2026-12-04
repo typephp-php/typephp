@@ -3105,6 +3105,38 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * Evaluates PHP's native increment (++) semantics without mutating the caller's slot.
+     */
+    public static function computeInc(mixed $value): mixed
+    {
+        if (\is_int($value) || \is_float($value)) {
+            return $value + 1;
+        }
+
+        $copy = $value;
+        /** @phpstan-ignore preInc.type */
+        ++$copy;
+
+        return $copy;
+    }
+
+    /**
+     * Evaluates PHP's native decrement (--) semantics without mutating the caller's slot.
+     */
+    public static function computeDec(mixed $value): mixed
+    {
+        if (\is_int($value) || \is_float($value)) {
+            return $value - 1;
+        }
+
+        $copy = $value;
+        /** @phpstan-ignore preDec.type */
+        --$copy;
+
+        return $copy;
+    }
+
+    /**
      * Infers a TypeNode AST representation from a raw PHP value.
      */
     public static function inferTypeFromValue(mixed $value): TypeNode

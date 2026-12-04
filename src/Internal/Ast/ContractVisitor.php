@@ -53,7 +53,6 @@ final class ContractVisitor extends NodeVisitorAbstract
         Node\Expr\AssignOp\BitwiseXor::class => Node\Expr\BinaryOp\BitwiseXor::class,
         Node\Expr\AssignOp\ShiftLeft::class => Node\Expr\BinaryOp\ShiftLeft::class,
         Node\Expr\AssignOp\ShiftRight::class => Node\Expr\BinaryOp\ShiftRight::class,
-        Node\Expr\AssignOp\Coalesce::class => Node\Expr\BinaryOp\Coalesce::class,
     ];
 
     private const BY_REF_BUILTIN_FUNCTIONS = [
@@ -2393,6 +2392,10 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private function handleAssignOp(Node\Expr\AssignOp $node): ?Node\Expr
     {
+        if ($node instanceof Node\Expr\AssignOp\Coalesce) {
+            return $this->handleCoalesceAssign($node);
+        }
+
         $binaryOpClass = self::ASSIGN_OP_MAP[$node::class] ?? null;
         if ($binaryOpClass === null) {
             return null;
@@ -2431,6 +2434,55 @@ final class ContractVisitor extends NodeVisitorAbstract
         return new Node\Expr\Assign($node->var, $wrapped);
     }
 
+    private function handleCoalesceAssign(Node\Expr\AssignOp\Coalesce $node): ?Node\Expr
+    {
+        $isStandalone = $node->getAttribute('typephp_is_standalone') === true;
+        $line = $node->var->getStartLine();
+
+        if ($this->targetHasSideEffects($node->var)) {
+            $preAssignments = [];
+            $cleanTarget = $this->hoistImpureTarget($node->var, $preAssignments);
+            $wrappedRhs = $this->wrapTargetMutation(clone $cleanTarget, $node->expr, $line);
+
+            if ($wrappedRhs === null) {
+                return null;
+            }
+
+            $this->markWriteContext($cleanTarget);
+            $assign = new Node\Expr\Assign(clone $cleanTarget, $wrappedRhs);
+            $assign->setAttribute('typephp_wrapped', true);
+            $assign->setAttribute('typephp_needs_parens', true);
+
+            $expr = $this->wrapWithPreEvaluations(
+                $preAssignments,
+                new Node\Expr\BinaryOp\Coalesce($cleanTarget, $assign)
+            );
+
+            if (! $isStandalone) {
+                $expr->setAttribute('typephp_needs_parens', true);
+            }
+
+            return $expr;
+        }
+
+        $wrappedRhs = $this->wrapTargetMutation(clone $node->var, $node->expr, $line);
+        if ($wrappedRhs === null) {
+            return null;
+        }
+
+        $assign = new Node\Expr\Assign(clone $node->var, $wrappedRhs);
+        $assign->setAttribute('typephp_wrapped', true);
+        $assign->setAttribute('typephp_needs_parens', true);
+
+        $expr = new Node\Expr\BinaryOp\Coalesce($node->var, $assign);
+
+        if (! $isStandalone) {
+            $expr->setAttribute('typephp_needs_parens', true);
+        }
+
+        return $expr;
+    }
+
     private static function rhsNeedsParensInBinaryOp(Node\Expr $expr): bool
     {
         return $expr instanceof Node\Expr\BinaryOp
@@ -2458,7 +2510,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         $isInc = $node instanceof Node\Expr\PreInc || $node instanceof Node\Expr\PostInc;
         $isPost = $node instanceof Node\Expr\PostInc || $node instanceof Node\Expr\PostDec;
         $isStandalone = $node->getAttribute('typephp_is_standalone') === true;
-        $binaryClass = $isInc ? Node\Expr\BinaryOp\Plus::class : Node\Expr\BinaryOp\Minus::class;
+        $computeMethod = $isInc ? 'computeInc' : 'computeDec';
 
         /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
         $preAssignments = [];
@@ -2473,8 +2525,11 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
 
             $oldVar = new Node\Expr\Variable('__typephpOld' . $this->hoistTempCounter);
-            $binaryExpr = new $binaryClass(clone $oldVar, new Node\Scalar\LNumber(1));
-            $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $binaryExpr, $node->var->getStartLine());
+            $stepExpr = new Node\Expr\FuncCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::' . $computeMethod),
+                [new Node\Arg(clone $oldVar)]
+            );
+            $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $stepExpr, $node->var->getStartLine());
 
             if ($wrapped === null) {
                 return null;
@@ -2491,8 +2546,11 @@ final class ContractVisitor extends NodeVisitorAbstract
             return $expr;
         }
 
-        $binaryExpr = new $binaryClass(clone $cleanTarget, new Node\Scalar\LNumber(1));
-        $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $binaryExpr, $node->var->getStartLine());
+        $stepExpr = new Node\Expr\FuncCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::' . $computeMethod),
+            [new Node\Arg(clone $cleanTarget)]
+        );
+        $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $stepExpr, $node->var->getStartLine());
 
         if ($wrapped === null) {
             return null;

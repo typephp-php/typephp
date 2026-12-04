@@ -325,6 +325,11 @@ final class FunctionContractInjector
         }
 
         $paramTags = $phpDocNode !== null ? DocblockExtractor::getParamTags($phpDocNode) : [];
+        if (isset($paramTags[''])) {
+            return false;
+        }
+
+        $strictNullability = ! Config::isRespectNativeNullabilityEnabled();
 
         foreach ($node->params as $param) {
             if ($param->variadic || ! ($param->var instanceof Node\Expr\Variable) || ! \is_string($param->var->name)) {
@@ -348,12 +353,51 @@ final class FunctionContractInjector
                 continue;
             }
 
-            if (! self::nativeParamSatisfiesDocType($param->type, $paramTag->type)) {
+            $docType = $pTypeNode ?? $paramTag->type;
+
+            if ($strictNullability && self::hasNullDefault($param) && ! self::docTypeAllowsNull($docType)) {
+                return false;
+            }
+
+            if (! self::nativeParamSatisfiesDocType($param->type, $docType)) {
                 return false;
             }
         }
 
         return true;
+    }
+
+    private static function hasNullDefault(Node\Param $param): bool
+    {
+        return $param->default instanceof Node\Expr\ConstFetch
+            && strtolower($param->default->name->toString()) === 'null';
+    }
+
+    private static function docTypeAllowsNull(TypeNode $type): bool
+    {
+        if ($type instanceof NullableTypeNode) {
+            return true;
+        }
+
+        if ($type instanceof IdentifierTypeNode) {
+            $lower = strtolower($type->name);
+
+            return $lower === 'null' || $lower === 'mixed';
+        }
+
+        if ($type instanceof \PHPStan\PhpDocParser\Ast\Type\ConstTypeNode) {
+            return $type->constExpr instanceof \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprNullNode;
+        }
+
+        if ($type instanceof UnionTypeNode) {
+            foreach ($type->types as $member) {
+                if (self::docTypeAllowsNull($member)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static function nativeParamSatisfiesDocType(
@@ -497,10 +541,8 @@ final class FunctionContractInjector
                 continue;
             }
 
-            if (
-                Config::isRespectNativeNullabilityEnabled()
-                && self::parameterAllowsNullNatively($p)
-            ) {
+            $allowsNullNatively = self::parameterAllowsNullNatively($p);
+            if ($allowsNullNatively && (Config::isRespectNativeNullabilityEnabled() || ! isset($paramTags[$pName]))) {
                 continue;
             }
 
@@ -2440,10 +2482,32 @@ final class FunctionContractInjector
                 && $curr->expr instanceof Node\Expr\Yield_
                 && $curr->expr->value instanceof Node\Expr\Variable
                 && $curr->expr->value->name === $assignedVarName
-                && ($curr->expr->key === null || ! ($curr->expr->key instanceof Node\Expr\Assign))
+                && ($curr->expr->key === null || ! self::exprMayMutateVar($curr->expr->key))
             ) {
                 $curr->expr->setAttribute('typephp_preceding_assign_expr', $prev->expr->expr);
             }
         }
+    }
+
+    /**
+     * Checks whether a yield key expression contains any assignment, increment/decrement,
+     * call, or other side-effecting node that could mutate local state before the yield value is evaluated.
+     */
+    private static function exprMayMutateVar(Node\Expr $expr): bool
+    {
+        return (new \PhpParser\NodeFinder())->findFirst($expr, static function (Node $n): bool {
+            return $n instanceof Node\Expr\Assign
+                || $n instanceof Node\Expr\AssignOp
+                || $n instanceof Node\Expr\AssignRef
+                || $n instanceof Node\Expr\PreInc
+                || $n instanceof Node\Expr\PostInc
+                || $n instanceof Node\Expr\PreDec
+                || $n instanceof Node\Expr\PostDec
+                || $n instanceof Node\Expr\CallLike
+                || $n instanceof Node\Expr\Yield_
+                || $n instanceof Node\Expr\YieldFrom
+                || $n instanceof Node\Expr\Eval_
+                || $n instanceof Node\Expr\Include_;
+        }) !== null;
     }
 }
