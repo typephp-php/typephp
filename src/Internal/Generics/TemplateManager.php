@@ -3485,6 +3485,26 @@ final class TemplateManager
                 return true;
             }
 
+            if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
+                if ($lowerExisting === 'mixed' || $lowerExisting === '*') {
+                    return true;
+                }
+
+                if ($lowerExisting === 'object' && ClassNameValidator::isValid($expectedName) && self::isRealTypeSymbol($expectedName)) {
+                    return true;
+                }
+
+                if (isset(self::SCALAR_SUBTYPES[$lowerExisting][$lowerExpected]) || self::isScalarSubtype($lowerExpected, $lowerExisting)) {
+                    return true;
+                }
+
+                if (isset(self::COLLECTION_SUBTYPES[$lowerExisting])) {
+                    return isset(self::COLLECTION_SUBTYPES[$lowerExisting][$lowerExpected]);
+                }
+
+                return self::isSubclass($expectedName, $existingName);
+            }
+
             if ($lowerExpected === 'object' && ClassNameValidator::isValid($existingName) && self::isRealTypeSymbol($existingName)) {
                 return true;
             }
@@ -3499,10 +3519,6 @@ final class TemplateManager
 
             if ($variance === GenericTypeNode::VARIANCE_COVARIANT) {
                 return self::isSubclass($existingName, $expectedName);
-            }
-
-            if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
-                return self::isSubclass($expectedName, $existingName);
             }
 
             return false;
@@ -3550,6 +3566,13 @@ final class TemplateManager
             }
         }
 
+        if ($expected instanceof IdentifierTypeNode) {
+            $lowerExpected = strtolower($expected->name);
+            if ($lowerExpected === 'mixed' || $lowerExpected === '*') {
+                return true;
+            }
+        }
+
         if ($existing instanceof ConstTypeNode && $expected instanceof ConstTypeNode) {
             $ok1 = false;
             $ok2 = false;
@@ -3566,20 +3589,24 @@ final class TemplateManager
             }
         }
 
+        if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
+            return self::checkVariance($expected, $existing, GenericTypeNode::VARIANCE_COVARIANT);
+        }
+
         if ($expected instanceof UnionTypeNode && $variance !== GenericTypeNode::VARIANCE_INVARIANT) {
-            return self::checkExpectedUnionVariance($existing, $expected, $variance);
+            return self::checkExpectedUnionCovariant($existing, $expected);
         }
 
         if ($existing instanceof UnionTypeNode && $variance !== GenericTypeNode::VARIANCE_INVARIANT) {
-            return self::checkExistingUnionVariance($existing, $expected, $variance);
+            return self::checkExistingUnionCovariant($existing, $expected);
         }
 
         if ($expected instanceof IntersectionTypeNode && $variance !== GenericTypeNode::VARIANCE_INVARIANT) {
-            return self::checkExpectedIntersectionVariance($existing, $expected, $variance);
+            return self::checkExpectedIntersectionCovariant($existing, $expected);
         }
 
         if ($existing instanceof IntersectionTypeNode && $variance !== GenericTypeNode::VARIANCE_INVARIANT) {
-            return self::checkExistingIntersectionVariance($existing, $expected, $variance);
+            return self::checkExistingIntersectionCovariant($existing, $expected);
         }
 
         if ($existing instanceof ArrayTypeNode && $expected instanceof ArrayTypeNode) {
@@ -3644,10 +3671,6 @@ final class TemplateManager
         if ($expected instanceof IdentifierTypeNode) {
             $lowerExpected = strtolower($expected->name);
 
-            if ($lowerExpected === 'mixed' || $lowerExpected === '*') {
-                return true;
-            }
-
             if ($existing instanceof ArrayTypeNode || $existing instanceof ArrayShapeNode) {
                 if ($variance === GenericTypeNode::VARIANCE_COVARIANT && ($lowerExpected === 'array' || $lowerExpected === 'iterable')) {
                     return true;
@@ -3672,11 +3695,11 @@ final class TemplateManager
                 }
 
                 if ($variance === GenericTypeNode::VARIANCE_COVARIANT) {
-                    return self::isSubclass((string) $existing->type, $expected->name);
-                }
+                    if ($lowerExpected === 'object' && ClassNameValidator::isValid((string) $existing->type) && self::isRealTypeSymbol((string) $existing->type)) {
+                        return true;
+                    }
 
-                if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
-                    return self::isSubclass($expected->name, (string) $existing->type);
+                    return self::isSubclass((string) $existing->type, $expected->name);
                 }
 
                 return false;
@@ -3702,19 +3725,19 @@ final class TemplateManager
         }
 
         if ($expected instanceof UnionTypeNode) {
-            return self::checkExpectedUnionVariance($existing, $expected, $variance);
+            return self::checkExpectedUnionCovariant($existing, $expected);
         }
 
         if ($existing instanceof UnionTypeNode) {
-            return self::checkExistingUnionVariance($existing, $expected, $variance);
+            return false;
         }
 
         if ($expected instanceof IntersectionTypeNode) {
-            return self::checkExpectedIntersectionVariance($existing, $expected, $variance);
+            return self::checkExpectedIntersectionCovariant($existing, $expected);
         }
 
         if ($existing instanceof IntersectionTypeNode) {
-            return self::checkExistingIntersectionVariance($existing, $expected, $variance);
+            return self::checkExistingIntersectionCovariant($existing, $expected);
         }
 
         $existingStr = (string) $existing;
@@ -3737,10 +3760,6 @@ final class TemplateManager
 
         if ($variance === GenericTypeNode::VARIANCE_COVARIANT) {
             return self::isSubclass($existingStr, $expectedStr);
-        }
-
-        if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
-            return self::isSubclass($expectedStr, $existingStr);
         }
 
         return false;
@@ -3860,18 +3879,8 @@ final class TemplateManager
         return false;
     }
 
-    private static function checkExpectedUnionVariance(TypeNode $existing, UnionTypeNode $expected, string $variance): bool
+    private static function checkExpectedUnionCovariant(TypeNode $existing, UnionTypeNode $expected): bool
     {
-        if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
-            foreach ($expected->types as $unionVariant) {
-                if (! self::checkVariance($existing, $unionVariant, $variance)) {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
         if ($existing instanceof IdentifierTypeNode) {
             self::$compiledUnionMembersCache ??= new WeakMap();
             $compiled = self::$compiledUnionMembersCache[$expected] ?? null;
@@ -3905,7 +3914,7 @@ final class TemplateManager
 
         if ($existing instanceof UnionTypeNode) {
             foreach ($existing->types as $existingVariant) {
-                if (! self::checkExpectedUnionVariance($existingVariant, $expected, $variance)) {
+                if (! self::checkExpectedUnionCovariant($existingVariant, $expected)) {
                     return false;
                 }
             }
@@ -3922,43 +3931,19 @@ final class TemplateManager
         return false;
     }
 
-    private static function checkExistingUnionVariance(UnionTypeNode $existing, TypeNode $expected, string $variance): bool
+    private static function checkExistingUnionCovariant(UnionTypeNode $existing, TypeNode $expected): bool
     {
-        if ($variance === GenericTypeNode::VARIANCE_COVARIANT) {
-            foreach ($existing->types as $existingVariant) {
-                if (! self::checkVariance($existingVariant, $expected, $variance)) {
-                    return false;
-                }
+        foreach ($existing->types as $existingVariant) {
+            if (! self::checkVariance($existingVariant, $expected, GenericTypeNode::VARIANCE_COVARIANT)) {
+                return false;
             }
-
-            return true;
         }
 
-        if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
-            foreach ($existing->types as $existingVariant) {
-                if (self::checkVariance($existingVariant, $expected, $variance)) {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        return false;
+        return true;
     }
 
-    private static function checkExpectedIntersectionVariance(TypeNode $existing, IntersectionTypeNode $expected, string $variance): bool
+    private static function checkExpectedIntersectionCovariant(TypeNode $existing, IntersectionTypeNode $expected): bool
     {
-        if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
-            foreach ($expected->types as $intersectionMember) {
-                if (! self::checkVariance($existing, $intersectionMember, $variance)) {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
         foreach ($expected->types as $intersectionMember) {
             if (! self::checkVariance($existing, $intersectionMember, GenericTypeNode::VARIANCE_COVARIANT)) {
                 return false;
@@ -3968,18 +3953,8 @@ final class TemplateManager
         return true;
     }
 
-    private static function checkExistingIntersectionVariance(IntersectionTypeNode $existing, TypeNode $expected, string $variance): bool
+    private static function checkExistingIntersectionCovariant(IntersectionTypeNode $existing, TypeNode $expected): bool
     {
-        if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
-            foreach ($existing->types as $existingMember) {
-                if (! self::checkVariance($existingMember, $expected, $variance)) {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
         foreach ($existing->types as $existingMember) {
             if (self::checkVariance($existingMember, $expected, GenericTypeNode::VARIANCE_COVARIANT)) {
                 return true;
