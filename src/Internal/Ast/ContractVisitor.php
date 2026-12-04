@@ -2035,6 +2035,14 @@ final class ContractVisitor extends NodeVisitorAbstract
                             ]
                         );
 
+                        if ($expr->getEndLine() > $expr->getStartLine() && $expr->getStartLine() > 0) {
+                            $wrappedNew->setAttribute('typephp_multiline_call', [
+                                'startLine' => $expr->getStartLine(),
+                                'endLine' => $expr->getEndLine(),
+                                'forwardedStartIndex' => 3,
+                            ]);
+                        }
+
                         $node->expr = $this->wrapVariableCheck($wrappedNew, $typeString, $varName, $node->var->getStartLine());
 
                         return null;

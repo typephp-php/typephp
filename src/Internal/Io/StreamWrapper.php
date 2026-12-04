@@ -307,18 +307,16 @@ final class StreamWrapper implements StreamWrapperInterface
 
         $transformed = self::neutralizeTrailingLineComments($transformed);
 
-        $transformedLineCount = substr_count($transformed, "\n");
-        $drift = $transformedLineCount - $originalLineCount;
-
-        if ($drift > 0) {
+        if (str_contains($transformed, '/*__TYPEPHP_INJECTED_START__*/')) {
             $transformed = preg_replace(
                 '/[ \t]*\r?\n[ \t]*\/\*__TYPEPHP_INJECTED_START__\*\//',
                 ' /*__TYPEPHP_INJECTED_START__*/',
-                $transformed,
-                $drift
+                $transformed
             ) ?? $transformed;
-            $drift = substr_count($transformed, "\n") - $originalLineCount;
         }
+
+        $transformedLineCount = substr_count($transformed, "\n");
+        $drift = $transformedLineCount - $originalLineCount;
 
         if ($drift < 0) {
             $nl = str_contains($transformed, "\r\n") ? "\r\n" : "\n";
