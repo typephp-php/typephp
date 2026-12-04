@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace TypePHP\Internal\Ast\Elimination\Evaluator;
 
+use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\Array_;
 use PhpParser\Node\Expr\BinaryOp\Concat;
+use PhpParser\Node\Expr\UnaryMinus;
 use PhpParser\Node\Scalar\Encapsed;
+use PhpParser\Node\Scalar\EncapsedStringPart;
 use PhpParser\Node\Scalar\LNumber;
 use PhpParser\Node\Scalar\String_;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprIntegerNode;
@@ -226,26 +229,70 @@ final class ArrayLiteralEvaluator
             return false;
         }
 
-        $currentIdx = 0;
+        /** @var int|null $currentIdx */
+        $currentIdx = null;
+        $nextIdxOverflowed = false;
         foreach ($arrayExpr->items as $item) {
             if ($item === null || $item->unpack) {
                 return false;
             }
 
+            $mayCoerceToInt = false;
+
             if ($item->key === null) {
-                $keyExpr = new LNumber($currentIdx);
-                $currentIdx++;
-            } elseif ($item->key instanceof LNumber) {
+                if ($nextIdxOverflowed) {
+                    return false;
+                }
+                $assignedIdx = $currentIdx ?? 0;
+                $keyExpr = new LNumber($assignedIdx);
+                if ($assignedIdx === PHP_INT_MAX) {
+                    $nextIdxOverflowed = true;
+                } else {
+                    $currentIdx = $assignedIdx + 1;
+                }
+            } elseif (($intKey = self::extractStaticIntKey($item->key)) !== null) {
                 $keyExpr = $item->key;
-                $currentIdx = max($currentIdx, $item->key->value + 1);
-            } elseif ($item->key instanceof String_ || $item->key instanceof Concat || $item->key instanceof Encapsed) {
+                if ($currentIdx === null || $intKey >= $currentIdx) {
+                    if ($intKey === PHP_INT_MAX) {
+                        $nextIdxOverflowed = true;
+                    } else {
+                        $currentIdx = $intKey + 1;
+                    }
+                }
+            } elseif ($item->key instanceof String_) {
+                $rawKey = $item->key->value;
+                if ($rawKey !== '' && (string) (int) $rawKey === $rawKey) {
+                    $coercedInt = (int) $rawKey;
+                    $keyExpr = new LNumber($coercedInt);
+                    if ($currentIdx === null || $coercedInt >= $currentIdx) {
+                        if ($coercedInt === PHP_INT_MAX) {
+                            $nextIdxOverflowed = true;
+                        } else {
+                            $currentIdx = $coercedInt + 1;
+                        }
+                    }
+                } else {
+                    $keyExpr = $item->key;
+                }
+            } elseif ($item->key instanceof Concat || $item->key instanceof Encapsed) {
                 $keyExpr = $item->key;
+                $mayCoerceToInt = ! self::isGuaranteedNonNumericStringExpr($item->key);
             } else {
                 return false;
             }
 
             if (! StaticTypeEvaluator::satisfies($keyExpr, $keyType, $currentFile, $trustedVariableTypes, $currentNamespace)) {
                 return false;
+            }
+
+            if ($mayCoerceToInt) {
+                if (
+                    ! StaticTypeEvaluator::satisfies(new LNumber(0), $keyType, $currentFile, $trustedVariableTypes, $currentNamespace)
+                    || ! StaticTypeEvaluator::satisfies(new LNumber(1), $keyType, $currentFile, $trustedVariableTypes, $currentNamespace)
+                    || ! StaticTypeEvaluator::satisfies(new UnaryMinus(new LNumber(1)), $keyType, $currentFile, $trustedVariableTypes, $currentNamespace)
+                ) {
+                    return false;
+                }
             }
 
             if (! StaticTypeEvaluator::satisfies($item->value, $valueType, $currentFile, $trustedVariableTypes, $currentNamespace)) {
@@ -289,20 +336,47 @@ final class ArrayLiteralEvaluator
         }
 
         $actualItems = [];
-        $currentIdx = 0;
+        /** @var int|null $currentIdx */
+        $currentIdx = null;
+        $nextIdxOverflowed = false;
         foreach ($arrayExpr->items as $item) {
             if ($item === null || $item->unpack) {
                 return false;
             }
 
             if ($item->key === null) {
-                $key = $currentIdx;
-                $currentIdx++;
-            } elseif ($item->key instanceof LNumber) {
-                $key = $item->key->value;
-                $currentIdx = max($currentIdx, $key + 1);
+                if ($nextIdxOverflowed) {
+                    return false;
+                }
+                $key = $currentIdx ?? 0;
+                if ($key === PHP_INT_MAX) {
+                    $nextIdxOverflowed = true;
+                } else {
+                    $currentIdx = $key + 1;
+                }
+            } elseif (($intKey = self::extractStaticIntKey($item->key)) !== null) {
+                $key = $intKey;
+                if ($currentIdx === null || $key >= $currentIdx) {
+                    if ($key === PHP_INT_MAX) {
+                        $nextIdxOverflowed = true;
+                    } else {
+                        $currentIdx = $key + 1;
+                    }
+                }
             } elseif ($item->key instanceof String_) {
-                $key = $item->key->value;
+                $rawKey = $item->key->value;
+                if ($rawKey !== '' && (string) (int) $rawKey === $rawKey) {
+                    $key = (int) $rawKey;
+                    if ($currentIdx === null || $key >= $currentIdx) {
+                        if ($key === PHP_INT_MAX) {
+                            $nextIdxOverflowed = true;
+                        } else {
+                            $currentIdx = $key + 1;
+                        }
+                    }
+                } else {
+                    $key = $rawKey;
+                }
             } else {
                 return false;
             }
@@ -348,6 +422,49 @@ final class ArrayLiteralEvaluator
         }
 
         return true;
+    }
+
+    /**
+     * Evaluates a static integer array key expression (e.g. 5, -5, 1 + 2), returning null for floats or dynamic expressions.
+     */
+    private static function extractStaticIntKey(Expr $expr): ?int
+    {
+        if ($expr instanceof LNumber) {
+            return $expr->value;
+        }
+
+        $folded = ArithmeticEvaluator::evaluate($expr);
+
+        return \is_int($folded) ? $folded : null;
+    }
+
+    /**
+     * Checks whether a string concatenation or interpolation contains a static fragment that
+     * guarantees the resulting key can never coerce into a PHP canonical integer key.
+     */
+    private static function isGuaranteedNonNumericStringExpr(Expr $expr): bool
+    {
+        if ($expr instanceof String_) {
+            return preg_match('/[^0-9\-]|[\s\S]-/', $expr->value) === 1;
+        }
+
+        if ($expr instanceof Concat) {
+            return self::isGuaranteedNonNumericStringExpr($expr->left)
+                || self::isGuaranteedNonNumericStringExpr($expr->right);
+        }
+
+        if ($expr instanceof Encapsed) {
+            foreach ($expr->parts as $part) {
+                if ($part instanceof EncapsedStringPart && preg_match('/[^0-9\-]|[\s\S]-/', $part->value) === 1) {
+                    return true;
+                }
+                if ($part instanceof String_ && preg_match('/[^0-9\-]|[\s\S]-/', $part->value) === 1) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
