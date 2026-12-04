@@ -16,7 +16,9 @@ use PHPStan\PhpDocParser\Ast\Type\ConstTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
+use ReflectionClass;
 use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use UnitEnum;
 
 /**
@@ -120,6 +122,18 @@ final class ConstantAndEnumEvaluator
             if ($inner instanceof ConstTypeNode && $inner->constExpr instanceof ConstFetchNode) {
                 if (! self::classesMatch($targetClassNode, $inner->constExpr->className, $currentFile, $currentNamespace)) {
                     return false;
+                }
+
+                $isSyntheticSelf = $currentFile === ''
+                    && ! $targetClassNode->isFullyQualified()
+                    && ! $targetClassNode->isRelative()
+                    && strtolower($targetClassNode->toString()) === 'self';
+
+                if (! $isSyntheticSelf) {
+                    $resolvedClass = self::resolveClassForReflection($targetClassNode, $currentFile, $currentNamespace);
+                    if (! self::isLoadedIntConstant($resolvedClass, $constName)) {
+                        return false;
+                    }
                 }
 
                 $pattern = $inner->constExpr->name;
@@ -235,15 +249,53 @@ final class ConstantAndEnumEvaluator
         if (
             ! $classNode->isFullyQualified()
             && ! $classNode->isRelative()
-            && ! enum_exists($resolved, false)
+            && ! self::isLoadedSymbol($resolved)
         ) {
             $raw = $classNode->toString();
-            if (str_contains($raw, '\\') && enum_exists($raw, false)) {
+            if (str_contains($raw, '\\') && self::isLoadedSymbol($raw)) {
                 return $raw;
             }
         }
 
         return $resolved;
+    }
+
+    /**
+     * Checks whether a class, interface, or enum is already loaded without triggering autoloading.
+     */
+    private static function isLoadedSymbol(string $symbol): bool
+    {
+        return $symbol !== '' && (
+            class_exists($symbol, false)
+            || interface_exists($symbol, false)
+            || enum_exists($symbol, false)
+        );
+    }
+
+    /**
+     * Verifies via non-autoloading reflection that a constant exists, is not an enum case,
+     * and evaluates to a concrete integer.
+     */
+    private static function isLoadedIntConstant(string $resolvedClass, string $constName): bool
+    {
+        if (! self::isLoadedSymbol($resolvedClass)) {
+            return false;
+        }
+
+        try {
+            /** @var class-string<object> $resolvedClass */
+            $refClass = new ReflectionClass($resolvedClass);
+            $refConst = $refClass->getReflectionConstant($constName);
+            if ($refConst === false || $refConst->isEnumCase()) {
+                return false;
+            }
+
+            return \is_int($refConst->getValue());
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return false;
+        }
     }
 
     /**
@@ -265,12 +317,12 @@ final class ConstantAndEnumEvaluator
     }
 
     /**
-     * Compares a constant name against a wildcard pattern prefix (e.g. 'STATUS_PAID' vs 'STATUS_*').
+     * Compares a constant name against a wildcard pattern (e.g. 'STATUS_PAID' vs 'STATUS_*').
      */
     private static function matchesWildcard(string $actualName, string $pattern): bool
     {
-        $prefix = rtrim($pattern, '*');
+        $regex = '/^' . str_replace('\*', '.*', preg_quote($pattern, '/')) . '$/i';
 
-        return str_starts_with(strtoupper($actualName), strtoupper($prefix));
+        return preg_match($regex, $actualName) === 1;
     }
 }
