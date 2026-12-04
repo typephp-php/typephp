@@ -1112,8 +1112,36 @@ final class FunctionContractInjector
     }
 
     /**
+     * Checks whether an expression can legally appear on the right-hand side of a reference assignment (`=&`).
+     */
+    private static function isReferenceableExpr(Node\Expr $expr): bool
+    {
+        if ($expr instanceof Node\Expr\Variable || $expr instanceof Node\Expr\StaticPropertyFetch) {
+            return true;
+        }
+
+        if ($expr instanceof Node\Expr\PropertyFetch) {
+            return $expr->var instanceof Node\Expr\New_ || self::isReferenceableExpr($expr->var);
+        }
+
+        if ($expr instanceof Node\Expr\ArrayDimFetch) {
+            return $expr->dim !== null && self::isReferenceableExpr($expr->var);
+        }
+
+        if (
+            $expr instanceof Node\Expr\FuncCall
+            || $expr instanceof Node\Expr\MethodCall
+            || $expr instanceof Node\Expr\StaticCall
+        ) {
+            return ! $expr->isFirstClassCallable();
+        }
+
+        return false;
+    }
+
+    /**
      * Hoists a non-trivial return expression into a temporary variable so that it executes
-     * before @self-out and @param-out post-conditions are checked.
+     * once and before @self-out, @param-out, or by-reference return checks.
      *
      * @return list<Node\Stmt>
      */
@@ -1125,7 +1153,7 @@ final class FunctionContractInjector
         }
 
         $retVar = new Node\Expr\Variable('__typephpRetVal');
-        $assign = $byRef
+        $assign = ($byRef && self::isReferenceableExpr($originalExpr))
             ? new Node\Expr\AssignRef($retVar, $originalExpr)
             : new Node\Expr\Assign($retVar, $originalExpr);
 
@@ -2250,7 +2278,7 @@ final class FunctionContractInjector
                     }
 
                     $originalExpr = $n->expr;
-                    $preEvalStmts = $exitStmts !== []
+                    $preEvalStmts = ($exitStmts !== [] || ($this->isByRefReturn && $this->hasReturn))
                         ? FunctionContractInjector::hoistReturnExprForExitChecks($n, $this->isByRefReturn)
                         : [];
 
