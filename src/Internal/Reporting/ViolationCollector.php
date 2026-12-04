@@ -13,6 +13,7 @@ use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Io\StreamWrapper;
 use TypePHP\Internal\Resolver\HierarchyResolver;
 use TypePHP\Internal\Util\Config;
+use TypePHP\Internal\Util\PathMatcher;
 
 /**
  * @internal Manages violation reporting, deduplication, warning dispatch, and parallel test sharding.
@@ -825,8 +826,7 @@ final class ViolationCollector
 
             $normalizedFile = str_replace('\\', '/', $frame['file']);
             if (
-                str_contains($normalizedFile, 'src/Internal/')
-                || str_contains($normalizedFile, 'bin/typephp')
+                PathMatcher::isLibraryInternal($normalizedFile)
                 || str_contains($normalizedFile, 'vendor/phpunit/')
                 || str_contains($normalizedFile, 'vendor/pestphp/')
                 || str_contains($normalizedFile, 'vendor/composer/')

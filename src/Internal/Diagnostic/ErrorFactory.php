@@ -6,17 +6,13 @@ namespace TypePHP\Internal\Diagnostic;
 
 use ReflectionClass;
 use TypeError;
+use TypePHP\Internal\Util\PathMatcher;
 
 /**
  * @internal Factory creating ErrorMessage value objects and preparing TypeError instances with exact caller traces.
  */
 final class ErrorFactory
 {
-    private const INTERNAL_DIR_PATTERNS = [
-        'src/Internal/',
-        'bin/typephp',
-    ];
-
     private const CALL_SITE_KEYWORDS = [
         'argument $',
         'argument #',
@@ -136,13 +132,7 @@ final class ErrorFactory
             return false;
         }
 
-        foreach (self::INTERNAL_DIR_PATTERNS as $pattern) {
-            if (str_contains($normalizedFile, $pattern)) {
-                return true;
-            }
-        }
-
-        return false;
+        return PathMatcher::isLibraryInternal($normalizedFile);
     }
 
     /**
