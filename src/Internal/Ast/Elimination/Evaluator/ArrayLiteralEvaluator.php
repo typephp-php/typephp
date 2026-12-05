@@ -7,7 +7,6 @@ namespace TypePHP\Internal\Ast\Elimination\Evaluator;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\Array_;
 use PhpParser\Node\Expr\BinaryOp\Concat;
-use PhpParser\Node\Expr\UnaryMinus;
 use PhpParser\Node\Scalar\Encapsed;
 use PhpParser\Node\Scalar\EncapsedStringPart;
 use PhpParser\Node\Scalar\LNumber;
@@ -18,7 +17,9 @@ use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
+use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
 
 /**
@@ -50,6 +51,23 @@ final class ArrayLiteralEvaluator
         'array' => true,
         'list' => true,
         'iterable' => true,
+    ];
+
+    /**
+     * O(1) hash map of identifier types satisfied by every possible PHP integer.
+     *
+     * @var array<string, true>
+     */
+    private const ANY_INT_ALLOWED_IDENTIFIERS = [
+        'int' => true,
+        'integer' => true,
+        'array-key' => true,
+        'scalar' => true,
+        'numeric' => true,
+        'number' => true,
+        'float' => true,
+        'double' => true,
+        'mixed' => true,
     ];
 
     /**
@@ -285,14 +303,8 @@ final class ArrayLiteralEvaluator
                 return false;
             }
 
-            if ($mayCoerceToInt) {
-                if (
-                    ! StaticTypeEvaluator::satisfies(new LNumber(0), $keyType, $currentFile, $trustedVariableTypes, $currentNamespace)
-                    || ! StaticTypeEvaluator::satisfies(new LNumber(1), $keyType, $currentFile, $trustedVariableTypes, $currentNamespace)
-                    || ! StaticTypeEvaluator::satisfies(new UnaryMinus(new LNumber(1)), $keyType, $currentFile, $trustedVariableTypes, $currentNamespace)
-                ) {
-                    return false;
-                }
+            if ($mayCoerceToInt && ! self::acceptsAnyInt($keyType)) {
+                return false;
             }
 
             if (! StaticTypeEvaluator::satisfies($item->value, $valueType, $currentFile, $trustedVariableTypes, $currentNamespace)) {
@@ -498,6 +510,61 @@ final class ArrayLiteralEvaluator
             if ($item !== null && ! $item->unpack) {
                 return true;
             }
+        }
+
+        return false;
+    }
+
+    /**
+     * Determines whether a key TypeNode deterministically accepts every possible PHP integer
+     * (PHP_INT_MIN .. PHP_INT_MAX), preventing false static proofs for narrow ranges or literal unions.
+     */
+    private static function acceptsAnyInt(TypeNode $typeNode): bool
+    {
+        while ($typeNode instanceof NullableTypeNode) {
+            $typeNode = $typeNode->type;
+        }
+
+        if ($typeNode instanceof UnionTypeNode) {
+            foreach ($typeNode->types as $member) {
+                if (self::acceptsAnyInt($member)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($typeNode instanceof IdentifierTypeNode) {
+            return isset(self::ANY_INT_ALLOWED_IDENTIFIERS[strtolower($typeNode->name)]);
+        }
+
+        if ($typeNode instanceof GenericTypeNode) {
+            $base = strtolower((string) $typeNode->type);
+            if ($base !== 'int' && $base !== 'integer') {
+                return false;
+            }
+
+            return self::isUnboundedRangeBound($typeNode->genericTypes[0] ?? null, 'min')
+                && self::isUnboundedRangeBound($typeNode->genericTypes[1] ?? null, 'max');
+        }
+
+        return false;
+    }
+
+    /**
+     * Checks whether a range bound node is omitted or explicitly unbounded ('min'/'max'/'*').
+     */
+    private static function isUnboundedRangeBound(?TypeNode $boundNode, string $unboundedKeyword): bool
+    {
+        if ($boundNode === null) {
+            return true;
+        }
+
+        if ($boundNode instanceof IdentifierTypeNode) {
+            $lower = strtolower($boundNode->name);
+
+            return $lower === $unboundedKeyword || $lower === '*';
         }
 
         return false;
