@@ -48,14 +48,16 @@ PHP;
     });
 
     describe('2. Runtime Generic Type Preservation via WeakMap', function () {
-        test('preserves generic template bindings when cloning an object with cloneWith helper', function () {
+        test('preserves generic template bindings when cloning an object with executeCloneWith helper', function () {
             /** @var GenericBox<Dog> $original */
             $original = new GenericBox();
             $original->set(new Dog());
 
-            $cloned = clone $original;
-
-            RuntimeTypeChecker::cloneWith($cloned, $original);
+            $cloned = RuntimeTypeChecker::executeCloneWith(
+                $original,
+                [],
+                static fn (): object => new GenericBox()
+            );
 
             expect(TypePHP::getGenericType($cloned))->toBe(Dog::class);
 
@@ -73,10 +75,10 @@ PHP;
             $user = new CloneWithModelFixture();
             $cloned = clone $user;
 
-            $result = RuntimeTypeChecker::cloneWith(
-                $cloned,
+            $result = RuntimeTypeChecker::executeCloneWith(
                 $user,
                 ['score' => 50, 'name' => 'Bob'],
+                static fn (): object => $cloned,
                 __FILE__,
                 __LINE__
             );
@@ -89,10 +91,10 @@ PHP;
             $cloned = clone $user;
 
             expect(function () use ($cloned, $user) {
-                RuntimeTypeChecker::cloneWith(
-                    $cloned,
+                RuntimeTypeChecker::executeCloneWith(
                     $user,
                     ['score' => -5],
+                    static fn (): object => $cloned,
                     __FILE__,
                     __LINE__
                 );
@@ -104,25 +106,25 @@ PHP;
             $cloned = clone $user;
 
             expect(function () use ($cloned, $user) {
-                RuntimeTypeChecker::cloneWith(
-                    $cloned,
+                RuntimeTypeChecker::executeCloneWith(
                     $user,
                     ['name' => ''],
+                    static fn (): object => $cloned,
                     __FILE__,
                     __LINE__
                 );
             })->toThrow(TypeError::class, 'non-empty-string');
         });
 
-        test('validates overridden properties on readonly classes during cloneWith', function () {
+        test('validates overridden properties on readonly classes during executeCloneWith', function () {
             $order = new CloneWithReadonlyOrder(100, 'SKU-ORIGINAL');
             $cloned = clone $order;
 
             expect(function () use ($cloned, $order) {
-                RuntimeTypeChecker::cloneWith(
-                    $cloned,
+                RuntimeTypeChecker::executeCloneWith(
                     $order,
                     ['id' => -999],
+                    static fn (): object => $cloned,
                     __FILE__,
                     __LINE__
                 );

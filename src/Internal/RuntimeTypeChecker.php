@@ -3049,68 +3049,6 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * Registers a pending clone source object before clone execution.
-     */
-    public static function prepareClone(mixed $original): mixed
-    {
-        if (\is_object($original)) {
-            TemplateManager::pushPendingCloneSource($original);
-        }
-
-        return $original;
-    }
-
-    /**
-     * Copies generic template bindings from an original object to a cloned object instance.
-     */
-    public static function cloneInstance(mixed $cloned, mixed $original = null): mixed
-    {
-        $popped = TemplateManager::popPendingCloneSource();
-        $source = \is_object($original) ? $original : $popped;
-
-        if (\is_object($cloned) && \is_object($source)) {
-            TemplateManager::copyInstanceBindings($source, $cloned);
-        }
-
-        return $cloned;
-    }
-
-    /**
-     * PHP 8.5: Copies generic bindings and validates overridden properties on clone($obj, [...]).
-     *
-     * @param array<string, mixed>|null $overriddenProperties
-     */
-    public static function cloneWith(
-        mixed $cloned,
-        mixed $original = null,
-        ?array $overriddenProperties = null,
-        string $file = '',
-        ?int $line = null,
-    ): mixed {
-        $popped = TemplateManager::popPendingCloneSource();
-        $source = \is_object($original) ? $original : $popped;
-
-        if (! \is_object($cloned) || ! \is_object($source)) {
-            return $cloned;
-        }
-
-        TemplateManager::copyInstanceBindings($source, $cloned);
-
-        if ($overriddenProperties !== null && $overriddenProperties !== [] && self::$isEnabled && Config::isInlinePropertiesEnabled()) {
-            foreach ($overriddenProperties as $propName => $propValue) {
-                $res = self::checkProperty($propValue, $cloned, (string) $propName, $file);
-                if ($res instanceof ErrorMessage) {
-                    $typeError = new \TypePHP\Exception\TypeError($res->getMessage());
-
-                    throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
-                }
-            }
-        }
-
-        return $cloned;
-    }
-
-    /**
      * Evaluates PHP's native increment (++) semantics without mutating the caller's slot.
      */
     public static function computeInc(mixed $value): mixed
