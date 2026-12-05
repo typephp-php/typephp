@@ -19,6 +19,7 @@ use PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 
@@ -48,6 +49,7 @@ final class EliminationSafetyPolicy
         'array' => true,
         'non-empty-array' => true,
         'iterable' => true,
+        'class-string-map' => true,
     ];
 
     /**
@@ -174,6 +176,10 @@ final class EliminationSafetyPolicy
     {
         while ($typeNode instanceof NullableTypeNode || $typeNode instanceof ArrayTypeNode) {
             $typeNode = $typeNode->type;
+        }
+
+        if ($typeNode instanceof TemplateDeclarationTypeNode) {
+            return self::containsObjectGeneric($typeNode->bound);
         }
 
         if ($typeNode instanceof GenericTypeNode) {

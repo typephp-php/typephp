@@ -19,6 +19,7 @@ use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeItemNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use ReflectionClass;
@@ -55,6 +56,10 @@ final class ConditionalChecker
             return true;
         }
 
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            return self::containsConditional($node->bound);
+        }
+
         self::$containsConditionalCache ??= new \WeakMap();
         if (isset(self::$containsConditionalCache[$node])) {
             return self::$containsConditionalCache[$node];
@@ -71,6 +76,10 @@ final class ConditionalChecker
 
         if ($node instanceof ConditionalTypeNode || $node instanceof ConditionalTypeForParameterNode) {
             return true;
+        }
+
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            return self::containsConditional($node->bound);
         }
 
         if ($node instanceof GenericTypeNode) {
@@ -142,20 +151,22 @@ final class ConditionalChecker
      *
      * @param array<int|string, mixed> $vars
      * @param array<string, TypeNode> $boundTemplates
+     * @param array<string, true> $deferredTemplates
      */
     public static function resolve(
         TypeNode $typeNode,
         array $vars,
         array $boundTemplates,
         TypeValidatorRegistry $registry,
-        string $function = ''
+        string $function = '',
+        array $deferredTemplates = []
     ): TypeNode {
         if ($typeNode instanceof ConditionalTypeForParameterNode) {
-            return self::resolveParameterConditional($typeNode, $vars, $boundTemplates, $registry, $function);
+            return self::resolveParameterConditional($typeNode, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
         }
 
         if ($typeNode instanceof ConditionalTypeNode) {
-            return self::resolveTemplateConditional($typeNode, $vars, $boundTemplates, $registry, $function);
+            return self::resolveTemplateConditional($typeNode, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
         }
 
         if (! self::containsConditional($typeNode)) {
@@ -163,18 +174,42 @@ final class ConditionalChecker
         }
 
         if ($typeNode instanceof NullableTypeNode) {
-            return new NullableTypeNode(self::resolve($typeNode->type, $vars, $boundTemplates, $registry, $function));
+            return new NullableTypeNode(self::resolve($typeNode->type, $vars, $boundTemplates, $registry, $function, $deferredTemplates));
         }
 
         if ($typeNode instanceof ArrayTypeNode) {
-            return new ArrayTypeNode(self::resolve($typeNode->type, $vars, $boundTemplates, $registry, $function));
+            return new ArrayTypeNode(self::resolve($typeNode->type, $vars, $boundTemplates, $registry, $function, $deferredTemplates));
+        }
+
+        if ($typeNode instanceof TemplateDeclarationTypeNode) {
+            $resolvedBound = self::resolve($typeNode->bound, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
+
+            return $resolvedBound === $typeNode->bound
+                ? $typeNode
+                : new TemplateDeclarationTypeNode($typeNode->name, $resolvedBound);
         }
 
         if ($typeNode instanceof GenericTypeNode) {
-            $genericType = self::resolve($typeNode->type, $vars, $boundTemplates, $registry, $function);
+            $genericType = self::resolve($typeNode->type, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
+            $isClassStringMap = $genericType instanceof IdentifierTypeNode
+                && strtolower($genericType->name) === 'class-string-map';
+
+            $argBound = $boundTemplates;
+            $argDeferred = $deferredTemplates;
             $genericTypes = [];
-            foreach ($typeNode->genericTypes as $gt) {
-                $genericTypes[] = self::resolve($gt, $vars, $boundTemplates, $registry, $function);
+
+            foreach ($typeNode->genericTypes as $idx => $gt) {
+                if ($idx === 0 && $gt instanceof TemplateDeclarationTypeNode) {
+                    $genericTypes[] = self::resolve($gt, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
+                    unset($argBound[$gt->name]);
+                    $argDeferred[$gt->name] = true;
+                } elseif ($idx === 0 && $isClassStringMap && $gt instanceof IdentifierTypeNode) {
+                    $genericTypes[] = $gt;
+                    unset($argBound[$gt->name]);
+                    $argDeferred[$gt->name] = true;
+                } else {
+                    $genericTypes[] = self::resolve($gt, $vars, $argBound, $registry, $function, $argDeferred);
+                }
             }
 
             return new GenericTypeNode(
@@ -187,7 +222,7 @@ final class ConditionalChecker
         if ($typeNode instanceof UnionTypeNode) {
             $types = [];
             foreach ($typeNode->types as $t) {
-                $types[] = self::resolve($t, $vars, $boundTemplates, $registry, $function);
+                $types[] = self::resolve($t, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
             }
 
             return new UnionTypeNode($types);
@@ -196,7 +231,7 @@ final class ConditionalChecker
         if ($typeNode instanceof IntersectionTypeNode) {
             $types = [];
             foreach ($typeNode->types as $t) {
-                $types[] = self::resolve($t, $vars, $boundTemplates, $registry, $function);
+                $types[] = self::resolve($t, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
             }
 
             return new IntersectionTypeNode($types);
@@ -208,16 +243,22 @@ final class ConditionalChecker
                 $newItems[] = new ArrayShapeItemNode(
                     $item->keyName,
                     $item->optional,
-                    self::resolve($item->valueType, $vars, $boundTemplates, $registry, $function)
+                    self::resolve($item->valueType, $vars, $boundTemplates, $registry, $function, $deferredTemplates)
                 );
             }
 
             $newUnsealed = null;
             if ($typeNode->unsealedType !== null) {
+                $valBound = $boundTemplates;
+                $valDeferred = $deferredTemplates;
                 $unsealedKey = $typeNode->unsealedType->keyType !== null
-                    ? self::resolve($typeNode->unsealedType->keyType, $vars, $boundTemplates, $registry, $function)
+                    ? self::resolve($typeNode->unsealedType->keyType, $vars, $boundTemplates, $registry, $function, $deferredTemplates)
                     : null;
-                $unsealedVal = self::resolve($typeNode->unsealedType->valueType, $vars, $boundTemplates, $registry, $function);
+                if ($typeNode->unsealedType->keyType instanceof TemplateDeclarationTypeNode) {
+                    unset($valBound[$typeNode->unsealedType->keyType->name]);
+                    $valDeferred[$typeNode->unsealedType->keyType->name] = true;
+                }
+                $unsealedVal = self::resolve($typeNode->unsealedType->valueType, $vars, $valBound, $registry, $function, $valDeferred);
                 $newUnsealed = new ArrayShapeUnsealedTypeNode($unsealedVal, $unsealedKey);
             }
 
@@ -234,7 +275,7 @@ final class ConditionalChecker
                 $newItems[] = new ObjectShapeItemNode(
                     $item->keyName,
                     $item->optional,
-                    self::resolve($item->valueType, $vars, $boundTemplates, $registry, $function)
+                    self::resolve($item->valueType, $vars, $boundTemplates, $registry, $function, $deferredTemplates)
                 );
             }
 
@@ -245,7 +286,7 @@ final class ConditionalChecker
             $parameters = [];
             foreach ($typeNode->parameters as $param) {
                 $parameters[] = new CallableTypeParameterNode(
-                    self::resolve($param->type, $vars, $boundTemplates, $registry, $function),
+                    self::resolve($param->type, $vars, $boundTemplates, $registry, $function, $deferredTemplates),
                     $param->isReference,
                     $param->isVariadic,
                     $param->parameterName,
@@ -253,7 +294,7 @@ final class ConditionalChecker
                 );
             }
 
-            $returnType = self::resolve($typeNode->returnType, $vars, $boundTemplates, $registry, $function);
+            $returnType = self::resolve($typeNode->returnType, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
 
             return new CallableTypeNode(
                 $typeNode->identifier,
@@ -265,8 +306,8 @@ final class ConditionalChecker
 
         if ($typeNode instanceof OffsetAccessTypeNode) {
             return new OffsetAccessTypeNode(
-                self::resolve($typeNode->type, $vars, $boundTemplates, $registry, $function),
-                self::resolve($typeNode->offset, $vars, $boundTemplates, $registry, $function)
+                self::resolve($typeNode->type, $vars, $boundTemplates, $registry, $function, $deferredTemplates),
+                self::resolve($typeNode->offset, $vars, $boundTemplates, $registry, $function, $deferredTemplates)
             );
         }
 
@@ -278,13 +319,15 @@ final class ConditionalChecker
      *
      * @param array<int|string, mixed> $vars
      * @param array<string, TypeNode> $boundTemplates
+     * @param array<string, true> $deferredTemplates
      */
     public static function resolveParameterConditional(
         ConditionalTypeForParameterNode $node,
         array $vars,
         array $boundTemplates,
         TypeValidatorRegistry $registry,
-        string $function = ''
+        string $function = '',
+        array $deferredTemplates = []
     ): TypeNode {
         $paramName = ltrim($node->parameterName, '$');
         $paramValue = null;
@@ -378,7 +421,7 @@ final class ConditionalChecker
 
         $selectedBranch = $isTargetMatch ? $node->if : $node->else;
 
-        return self::resolve($selectedBranch, $vars, $boundTemplates, $registry, $function);
+        return self::resolve($selectedBranch, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
     }
 
     /**
@@ -386,14 +429,31 @@ final class ConditionalChecker
      *
      * @param array<int|string, mixed> $vars
      * @param array<string, TypeNode> $boundTemplates
+     * @param array<string, true> $deferredTemplates
      */
     public static function resolveTemplateConditional(
         ConditionalTypeNode $node,
         array $vars,
         array $boundTemplates,
         TypeValidatorRegistry $registry,
-        string $function = ''
+        string $function = '',
+        array $deferredTemplates = []
     ): TypeNode {
+        if (
+            $deferredTemplates !== []
+            && (
+                DocblockParser::typeReferencesTemplate($node->subjectType, $deferredTemplates)
+                || DocblockParser::typeReferencesTemplate($node->targetType, $deferredTemplates)
+            )
+        ) {
+            return new ConditionalTypeNode(
+                self::resolve($node->subjectType, $vars, $boundTemplates, $registry, $function, $deferredTemplates),
+                self::resolve($node->targetType, $vars, $boundTemplates, $registry, $function, $deferredTemplates),
+                self::resolve($node->if, $vars, $boundTemplates, $registry, $function, $deferredTemplates),
+                self::resolve($node->else, $vars, $boundTemplates, $registry, $function, $deferredTemplates),
+                $node->negated
+            );
+        }
         $subjectTypeNode = $node->subjectType;
         if ($subjectTypeNode instanceof IdentifierTypeNode) {
             if (isset($boundTemplates[$subjectTypeNode->name])) {
@@ -437,7 +497,7 @@ final class ConditionalChecker
 
         $selectedBranch = $isTargetMatch ? $node->if : $node->else;
 
-        return self::resolve($selectedBranch, $vars, $boundTemplates, $registry, $function);
+        return self::resolve($selectedBranch, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
     }
 
     /**

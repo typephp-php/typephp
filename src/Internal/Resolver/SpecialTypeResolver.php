@@ -23,6 +23,7 @@ use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeItemNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ThisTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
@@ -103,6 +104,7 @@ final class SpecialTypeResolver
         'value-of' => true,
         'int-mask' => true,
         'int-mask-of' => true,
+        'class-string-map' => true,
         'new' => true,
         'number' => true,
         'numeric' => true,
@@ -309,12 +311,33 @@ final class SpecialTypeResolver
             return self::resolveConstType($node, $declaringClass, $ref);
         }
 
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            $resolvedBound = self::resolveWithContext($node->bound, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
+
+            return $resolvedBound === $node->bound
+                ? $node
+                : new TemplateDeclarationTypeNode($node->name, $resolvedBound);
+        }
+
         if ($node instanceof GenericTypeNode) {
             $genericType = self::resolveWithContext($node->type, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
             $changed = ($genericType !== $node->type);
+            $isClassStringMap = $genericType instanceof IdentifierTypeNode
+                && strtolower($genericType->name) === 'class-string-map';
+
+            $argIgnored = $ignoredTemplates;
             $innerTypes = [];
-            foreach ($node->genericTypes as $gt) {
-                $resGt = self::resolveWithContext($gt, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
+            foreach ($node->genericTypes as $idx => $gt) {
+                if ($idx === 0 && $gt instanceof TemplateDeclarationTypeNode) {
+                    $resGt = self::resolveWithContext($gt, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
+                    $argIgnored[$gt->name] = true;
+                } elseif ($idx === 0 && $isClassStringMap && $gt instanceof IdentifierTypeNode) {
+                    $resGt = $gt;
+                    $argIgnored[$gt->name] = true;
+                } else {
+                    $resGt = self::resolveWithContext($gt, $ref, $declaringClass, $context, $thisObj, $argIgnored);
+                }
+
                 if ($resGt !== $gt) {
                     $changed = true;
                 }
@@ -476,11 +499,31 @@ final class SpecialTypeResolver
             return self::resolveConstTypeForFile($node, $file, $namespace, $autoload);
         }
 
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            $resolvedBound = self::resolveForFile($node->bound, $file, $namespace, $autoload, $ignoredTemplates);
+
+            return $resolvedBound === $node->bound
+                ? $node
+                : new TemplateDeclarationTypeNode($node->name, $resolvedBound);
+        }
+
         if ($node instanceof GenericTypeNode) {
             $genericType = self::resolveForFile($node->type, $file, $namespace, $autoload, $ignoredTemplates);
+            $isClassStringMap = $genericType instanceof IdentifierTypeNode
+                && strtolower($genericType->name) === 'class-string-map';
+
+            $argIgnored = $ignoredTemplates;
             $innerTypes = [];
-            foreach ($node->genericTypes as $gt) {
-                $innerTypes[] = self::resolveForFile($gt, $file, $namespace, $autoload, $ignoredTemplates);
+            foreach ($node->genericTypes as $idx => $gt) {
+                if ($idx === 0 && $gt instanceof TemplateDeclarationTypeNode) {
+                    $innerTypes[] = self::resolveForFile($gt, $file, $namespace, $autoload, $ignoredTemplates);
+                    $argIgnored[$gt->name] = true;
+                } elseif ($idx === 0 && $isClassStringMap && $gt instanceof IdentifierTypeNode) {
+                    $innerTypes[] = $gt;
+                    $argIgnored[$gt->name] = true;
+                } else {
+                    $innerTypes[] = self::resolveForFile($gt, $file, $namespace, $autoload, $argIgnored);
+                }
             }
 
             return new GenericTypeNode(
@@ -860,8 +903,13 @@ final class SpecialTypeResolver
 
         $unsealedType = null;
         if ($node->unsealedType !== null) {
-            $unsealedKey = $node->unsealedType->keyType !== null ? self::resolve($node->unsealedType->keyType, $context, $thisObj, $ignoredTemplates) : null;
-            $unsealedValue = self::resolve($node->unsealedType->valueType, $context, $thisObj, $ignoredTemplates);
+            $rawKey = $node->unsealedType->keyType;
+            $unsealedKey = $rawKey !== null ? self::resolve($rawKey, $context, $thisObj, $ignoredTemplates) : null;
+            $valIgnored = $ignoredTemplates;
+            if ($rawKey instanceof TemplateDeclarationTypeNode) {
+                $valIgnored[$rawKey->name] = true;
+            }
+            $unsealedValue = self::resolve($node->unsealedType->valueType, $context, $thisObj, $valIgnored);
             $unsealedType = new ArrayShapeUnsealedTypeNode($unsealedValue, $unsealedKey);
         }
 
@@ -1060,8 +1108,13 @@ final class SpecialTypeResolver
 
         $unsealedType = null;
         if ($node->unsealedType !== null) {
-            $unsealedKey = $node->unsealedType->keyType !== null ? self::resolveForFile($node->unsealedType->keyType, $file, $namespace, $autoload, $ignoredTemplates) : null;
-            $unsealedValue = self::resolveForFile($node->unsealedType->valueType, $file, $namespace, $autoload, $ignoredTemplates);
+            $rawKey = $node->unsealedType->keyType;
+            $unsealedKey = $rawKey !== null ? self::resolveForFile($rawKey, $file, $namespace, $autoload, $ignoredTemplates) : null;
+            $valIgnored = $ignoredTemplates;
+            if ($rawKey instanceof TemplateDeclarationTypeNode) {
+                $valIgnored[$rawKey->name] = true;
+            }
+            $unsealedValue = self::resolveForFile($node->unsealedType->valueType, $file, $namespace, $autoload, $valIgnored);
             $unsealedType = new ArrayShapeUnsealedTypeNode($unsealedValue, $unsealedKey);
         }
 
