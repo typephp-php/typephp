@@ -13,6 +13,7 @@ use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Io\StreamWrapper;
 use TypePHP\Internal\Resolver\HierarchyResolver;
 use TypePHP\Internal\Util\Config;
+use TypePHP\Internal\Util\PathMatcher;
 
 /**
  * @internal Manages violation reporting, deduplication, warning dispatch, and parallel test sharding.
@@ -825,8 +826,7 @@ final class ViolationCollector
 
             $normalizedFile = str_replace('\\', '/', $frame['file']);
             if (
-                str_contains($normalizedFile, 'src/Internal/')
-                || str_contains($normalizedFile, 'bin/typephp')
+                PathMatcher::isLibraryInternal($normalizedFile)
                 || str_contains($normalizedFile, 'vendor/phpunit/')
                 || str_contains($normalizedFile, 'vendor/pestphp/')
                 || str_contains($normalizedFile, 'vendor/composer/')
@@ -935,12 +935,12 @@ final class ViolationCollector
         if (preg_match('/Generic type argument (.+?) does not satisfy upper bound (.+?) of template ([a-zA-Z0-9_]+) in ([a-zA-Z0-9_\\\\]+)/', $message, $m) === 1) {
             return [trim($m[2]), 'type argument ' . trim($m[1]), trim($m[4])];
         }
-        if (preg_match('/must be of type (.+?),\s*(.+?)\s*(?:given|returned)$/', $message, $m) === 1) {
-            return [trim($m[1]), trim($m[2]), null];
+
+        $mustBeParsed = self::splitMustBePhrase($message);
+        if ($mustBeParsed !== null) {
+            return [$mustBeParsed[0], $mustBeParsed[1], null];
         }
-        if (preg_match('/must be (.+?),\s*(.+?)\s*(?:given|returned)$/', $message, $m) === 1) {
-            return [trim($m[1]), trim($m[2]), null];
-        }
+
         if (preg_match('/is missing required (?:key|property)\s*\'([^\']+)\'/', $message, $m) === 1) {
             return ["required '{$m[1]}'", 'missing', null];
         }
@@ -950,10 +950,153 @@ final class ViolationCollector
         if (preg_match('/contains unexpected property\s*\'([^\']+)\'/', $message, $m) === 1) {
             return ['sealed shape', "unexpected property '{$m[1]}'", null];
         }
-        if (preg_match('/expects (.+?),\s*but\s*(.+?)\s*was\s*(?:given|returned)/', $message, $m) === 1) {
-            return [trim($m[1]), trim($m[2]), null];
+
+        $expectsParsed = self::splitExpectsButPhrase($message);
+        if ($expectsParsed !== null) {
+            return [$expectsParsed[0], $expectsParsed[1], null];
         }
 
         return ['', '', null];
+    }
+
+    /**
+     * Splits "must be [of type] <expected>, <given> given|returned" at the top-level comma.
+     *
+     * @return array{0: string, 1: string}|null
+     */
+    private static function splitMustBePhrase(string $message): ?array
+    {
+        $pos = strpos($message, 'must be ');
+        if ($pos === false) {
+            return null;
+        }
+
+        $prefixLen = str_starts_with(substr($message, $pos), 'must be of type ') ? 16 : 8;
+        $tail = substr($message, $pos + $prefixLen);
+
+        if (preg_match('/\s+(?:given|returned)$/', $tail, $suffixMatch, PREG_OFFSET_CAPTURE) !== 1) {
+            return null;
+        }
+
+        $body = substr($tail, 0, $suffixMatch[0][1]);
+
+        return self::findTopLevelComma($body);
+    }
+
+    /**
+     * Splits "expects <expected>, but <given> was given|returned" at the top-level ", but " delimiter.
+     *
+     * @return array{0: string, 1: string}|null
+     */
+    private static function splitExpectsButPhrase(string $message): ?array
+    {
+        $pos = strpos($message, 'expects ');
+        if ($pos === false) {
+            return null;
+        }
+
+        $tail = substr($message, $pos + 8);
+
+        if (preg_match('/\s+was\s+(?:given|returned)$/', $tail, $suffixMatch, PREG_OFFSET_CAPTURE) !== 1) {
+            return null;
+        }
+
+        $body = substr($tail, 0, $suffixMatch[0][1]);
+
+        return self::findTopLevelComma($body, requireBut: true);
+    }
+
+    /**
+     * Scans a phrase for the first top-level comma outside quotes and balanced brackets/generics.
+     *
+     * @return array{0: string, 1: string}|null
+     */
+    private static function findTopLevelComma(string $body, bool $requireBut = false): ?array
+    {
+        $len = \strlen($body);
+        $parenDepth = 0;
+        $braceDepth = 0;
+        $angleDepth = 0;
+        $bracketDepth = 0;
+        $inQuote = null;
+
+        for ($i = 0; $i < $len; $i++) {
+            $char = $body[$i];
+
+            if ($inQuote !== null) {
+                if ($char === '\\' && $i + 1 < $len) {
+                    $i++;
+
+                    continue;
+                }
+
+                if ($char === $inQuote) {
+                    $inQuote = null;
+                }
+
+                continue;
+            }
+
+            if ($char === '\'' || $char === '"') {
+                $inQuote = $char;
+
+                continue;
+            }
+
+            if ($char === '(') {
+                $parenDepth++;
+            } elseif ($char === ')') {
+                if ($parenDepth > 0) {
+                    $parenDepth--;
+                }
+            } elseif ($char === '{') {
+                $braceDepth++;
+            } elseif ($char === '}') {
+                if ($braceDepth > 0) {
+                    $braceDepth--;
+                }
+            } elseif ($char === '[') {
+                $bracketDepth++;
+            } elseif ($char === ']') {
+                if ($bracketDepth > 0) {
+                    $bracketDepth--;
+                }
+            } elseif ($char === '<') {
+                if ($i + 1 < $len && $body[$i + 1] === '=') {
+                    $i++;
+
+                    continue;
+                }
+                $angleDepth++;
+            } elseif ($char === '>') {
+                $prev = $i > 0 ? $body[$i - 1] : '';
+                if ($prev !== '=' && $prev !== '-' && $angleDepth > 0) {
+                    $angleDepth--;
+                }
+            } elseif (
+                $char === ','
+                && $parenDepth === 0
+                && $braceDepth === 0
+                && $angleDepth === 0
+                && $bracketDepth === 0
+            ) {
+                $left = trim(substr($body, 0, $i));
+                $right = substr($body, $i + 1);
+
+                if (! $requireBut) {
+                    $rightTrimmed = trim($right);
+                    if ($left !== '' && $rightTrimmed !== '') {
+                        return [$left, $rightTrimmed];
+                    }
+                } elseif (preg_match('/^\s*but\s+(.+)$/s', $right, $m) === 1) {
+                    $rightTrimmed = trim($m[1]);
+                    if ($left !== '' && $rightTrimmed !== '') {
+                        return [$left, $rightTrimmed];
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 }

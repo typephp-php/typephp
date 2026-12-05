@@ -367,14 +367,29 @@ describe('RuntimeTypeChecker Unit Tests', function () {
         expect(RuntimeTypeChecker::wrapIterable('nonExistent', 'arg', $iter))->toBe($iter);
     });
 
-    test('prepareClone and cloneInstance clone generic bindings', function () {
-        $dog = new Dog();
-        expect(RuntimeTypeChecker::prepareClone($dog))->toBe($dog);
-        expect(RuntimeTypeChecker::prepareClone(123))->toBe(123);
+    test('executeClone propagates generic bindings and restores pending clone source on exception', function () {
+        $original = new Container(new Dog());
+        TemplateManager::bindInstance($original, Container::class . '<' . Dog::class . '>');
 
-        $cloned = new Dog();
-        expect(RuntimeTypeChecker::cloneInstance($cloned, $dog))->toBe($cloned);
-        expect(RuntimeTypeChecker::cloneInstance(123, 456))->toBe(123);
+        $cloned = RuntimeTypeChecker::executeClone($original, static fn (mixed $src): mixed => clone $src);
+
+        expect($cloned)->toBeInstanceOf(Container::class)
+            ->and($cloned)->not()->toBe($original)
+            ->and(TypePHP\TypePHP::getGenericType($cloned))->toBe(Dog::class)
+            ->and(TemplateManager::$pendingCloneSource)->toBeNull()
+        ;
+
+        expect(RuntimeTypeChecker::executeClone(123, static fn (mixed $src): mixed => $src))->toBe(123);
+
+        expect(function () use ($original) {
+            RuntimeTypeChecker::executeClone($original, static function () use ($original): never {
+                expect(TemplateManager::$pendingCloneSource)->toBe($original);
+
+                throw new RuntimeException('clone failed');
+            });
+        })->toThrow(RuntimeException::class, 'clone failed');
+
+        expect(TemplateManager::$pendingCloneSource)->toBeNull();
     });
 
     test('inferTypeFromValue and getRegistry helpers', function () {
@@ -566,37 +581,22 @@ PHP
         expect(RuntimeTypeChecker::checkReturn('runtimeUnconstrainedReturn', 100))->toBe(100);
     });
 
-    test('returns cloned value untouched when cloned or source is not an object', function () {
-        expect(RuntimeTypeChecker::cloneWith(123, new stdClass()))->toBe(123);
-        expect(RuntimeTypeChecker::cloneWith('string', null))->toBe('string');
-        expect(RuntimeTypeChecker::cloneWith(null, null))->toBeNull();
+    test('executeCloneWith returns value untouched when original or cloned result is not an object', function () {
+        expect(RuntimeTypeChecker::executeCloneWith(123, [], static fn (mixed $src): mixed => $src))->toBe(123);
+        expect(RuntimeTypeChecker::executeCloneWith('string', null, static fn (mixed $src): mixed => $src))->toBe('string');
+        expect(RuntimeTypeChecker::executeCloneWith(null, null, static fn (mixed $src): mixed => $src))->toBeNull();
 
-        TemplateManager::$pendingCloneSource = null;
         $obj = new stdClass();
-        expect(RuntimeTypeChecker::cloneWith($obj, null))->toBe($obj);
-        expect(RuntimeTypeChecker::cloneWith($obj, 456))->toBe($obj);
+        expect(RuntimeTypeChecker::executeCloneWith($obj, ['score' => -1], static fn (): int => 456))->toBe(456);
+        expect(TemplateManager::$pendingCloneSource)->toBeNull();
     });
 
-    test('copies generic bindings using explicit original object argument', function () {
+    test('executeCloneWith copies generic bindings to cloned object', function () {
         $original = new Container(new Dog());
         TemplateManager::bindInstance($original, Container::class . '<' . Dog::class . '>');
 
         $cloned = new Container(new Dog());
-        $result = RuntimeTypeChecker::cloneWith($cloned, $original);
-
-        expect($result)->toBe($cloned)
-            ->and(TypePHP\TypePHP::getGenericType($cloned))->toBe(Dog::class)
-        ;
-    });
-
-    test('falls back to TemplateManager::$pendingCloneSource and resets it to null', function () {
-        $original = new Container(new Dog());
-        TemplateManager::bindInstance($original, Container::class . '<' . Dog::class . '>');
-
-        TemplateManager::$pendingCloneSource = $original;
-
-        $cloned = new Container(new Dog());
-        $result = RuntimeTypeChecker::cloneWith($cloned, original: null);
+        $result = RuntimeTypeChecker::executeCloneWith($original, [], static fn (): object => $cloned);
 
         expect($result)->toBe($cloned)
             ->and(TypePHP\TypePHP::getGenericType($cloned))->toBe(Dog::class)
@@ -604,11 +604,38 @@ PHP
         ;
     });
 
-    test('skips property validation when overriddenProperties is null or empty array', function () {
+    test('executeCloneWith pushes pending clone source during cloner callback and resets it to null on exit or exception', function () {
+        $original = new Container(new Dog());
+        TemplateManager::bindInstance($original, Container::class . '<' . Dog::class . '>');
+
+        $seenDuringClone = null;
+        $cloned = new Container(new Dog());
+        $result = RuntimeTypeChecker::executeCloneWith($original, [], static function () use (&$seenDuringClone, $cloned): object {
+            $seenDuringClone = TemplateManager::$pendingCloneSource;
+
+            return $cloned;
+        });
+
+        expect($seenDuringClone)->toBe($original)
+            ->and($result)->toBe($cloned)
+            ->and(TypePHP\TypePHP::getGenericType($cloned))->toBe(Dog::class)
+            ->and(TemplateManager::$pendingCloneSource)->toBeNull()
+        ;
+
+        expect(function () use ($original) {
+            RuntimeTypeChecker::executeCloneWith($original, [], static function (): never {
+                throw new RuntimeException('clone-with failed');
+            });
+        })->toThrow(RuntimeException::class, 'clone-with failed');
+
+        expect(TemplateManager::$pendingCloneSource)->toBeNull();
+    });
+
+    test('executeCloneWith skips property validation when overriddenProperties is null or empty array', function () {
         $obj = new stdClass();
 
-        expect(RuntimeTypeChecker::cloneWith($obj, $obj, null))->toBe($obj)
-            ->and(RuntimeTypeChecker::cloneWith($obj, $obj, []))->toBe($obj)
+        expect(RuntimeTypeChecker::executeCloneWith($obj, null, static fn (mixed $src): mixed => $src))->toBe($obj)
+            ->and(RuntimeTypeChecker::executeCloneWith($obj, [], static fn (mixed $src): mixed => $src))->toBe($obj)
         ;
     });
 
@@ -622,10 +649,10 @@ PHP
         $model = new TypePHP\Tests\Fixtures\Php85\CloneWithModelFixture();
         $cloned = clone $model;
 
-        $result = RuntimeTypeChecker::cloneWith(
-            $cloned,
+        $result = RuntimeTypeChecker::executeCloneWith(
             $model,
             ['score' => 50, 'name' => 'Bob'],
+            static fn (): object => $cloned,
             __FILE__,
             100
         );
@@ -644,10 +671,10 @@ PHP
         $cloned = clone $model;
 
         expect(function () use ($cloned, $model) {
-            RuntimeTypeChecker::cloneWith(
-                $cloned,
+            RuntimeTypeChecker::executeCloneWith(
                 $model,
                 ['score' => -25],
+                static fn (): object => $cloned,
                 __FILE__,
                 42
             );
@@ -670,10 +697,10 @@ PHP
         $cloned = clone $model;
 
         expect(function () use ($cloned, $model) {
-            RuntimeTypeChecker::cloneWith(
-                $cloned,
+            RuntimeTypeChecker::executeCloneWith(
                 $model,
                 ['name' => ''],
+                static fn (): object => $cloned,
                 __FILE__,
                 50
             );
@@ -691,10 +718,10 @@ PHP
         $cloned = clone $order;
 
         expect(function () use ($cloned, $order) {
-            RuntimeTypeChecker::cloneWith(
-                $cloned,
+            RuntimeTypeChecker::executeCloneWith(
                 $order,
                 ['id' => -999],
+                static fn (): object => $cloned,
                 __FILE__,
                 60
             );
@@ -713,7 +740,7 @@ PHP
         $model = new TypePHP\Tests\Fixtures\Php85\CloneWithModelFixture();
         $cloned = clone $model;
 
-        $result = RuntimeTypeChecker::cloneWith($cloned, $model, ['score' => -50]);
+        $result = RuntimeTypeChecker::executeCloneWith($model, ['score' => -50], static fn (): object => $cloned);
 
         expect($result)->toBe($cloned);
     });

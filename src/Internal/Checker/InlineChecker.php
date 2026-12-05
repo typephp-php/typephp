@@ -147,6 +147,7 @@ final class InlineChecker
         'false' => true,
         'scalar' => true,
         'numeric' => true,
+        'number' => true,
         'positive-int' => true,
         'negative-int' => true,
         'non-positive-int' => true,
@@ -164,18 +165,43 @@ final class InlineChecker
         'non-empty-lowercase-string' => true,
         'uppercase-string' => true,
         'non-empty-uppercase-string' => true,
+        'literal-string' => true,
+        'truthy-string' => true,
+        'non-falsy-string' => true,
+        'class-string' => true,
+        'interface-string' => true,
+        'trait-string' => true,
+        'enum-string' => true,
+        'callable-string' => true,
         'truthy' => true,
         'falsy' => true,
+        'falsey' => true,
         'array-key' => true,
     ];
 
     /**
-     * Fast lookup set for iterable types.
+     * Fast lookup set for built-in generic types representing scalar refinements rather than generic objects.
+     */
+    private const SCALAR_GENERIC_TYPES = [
+        'int' => true,
+        'integer' => true,
+        'int-mask' => true,
+        'int-mask-of' => true,
+        'class-string' => true,
+        'key-of' => true,
+        'value-of' => true,
+    ];
+
+    /**
+     * Fast lookup set for iterable and collection array types.
      */
     private const ARRAY_TYPES = [
         'array' => true,
         'list' => true,
         'iterable' => true,
+        'non-empty-array' => true,
+        'non-empty-list' => true,
+        'non-empty-array-list' => true,
     ];
 
     /**
@@ -221,13 +247,15 @@ final class InlineChecker
 
             $context = ($varName === 'return') ? 'Return value' : "Variable \$$varName";
 
+            $isObjectGeneric = false;
             if ($typeNode instanceof GenericTypeNode) {
                 $baseName = strtolower((string) $typeNode->type);
-                $isCollection = isset(self::ARRAY_TYPES[$baseName]);
+                $isObjectGeneric = ! isset(self::ARRAY_TYPES[$baseName]) && ! isset(self::SCALAR_GENERIC_TYPES[$baseName]);
 
-                if (! $isCollection) {
+                if ($isObjectGeneric) {
                     if (! Config::isInlineGenericsEnabled() && Config::isInlineObjectsEnabled()) {
                         $typeNode = $typeNode->type;
+                        $isObjectGeneric = false;
                     } elseif (! Config::isInlineGenericsEnabled() && ! Config::isInlineObjectsEnabled()) {
                         return $value;
                     }
@@ -235,11 +263,11 @@ final class InlineChecker
             }
 
             $preExistingBindings = null;
-            if (($fallbackMeta[0] === -1 || $fallbackMeta[1] !== []) && \is_object($value) && $typeNode instanceof GenericTypeNode) {
+            if ($isObjectGeneric && ($fallbackMeta[0] === -1 || $fallbackMeta[1] !== []) && \is_object($value) && $typeNode instanceof GenericTypeNode) {
                 $preExistingBindings = TemplateManager::getConcreteInstanceBindings($value);
             }
 
-            if ($typeNode instanceof GenericTypeNode && Config::isInlineGenericsEnabled() && \is_object($value)) {
+            if ($isObjectGeneric && Config::isInlineGenericsEnabled() && \is_object($value) && $typeNode instanceof GenericTypeNode) {
                 $err = TemplateManager::bindInstanceFromNode($value, $typeNode, $context);
                 if ($err !== null) {
                     return $err;
@@ -255,16 +283,18 @@ final class InlineChecker
                 TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
             }
 
-            if ($typeNode instanceof CallableTypeNode || ($typeNode instanceof IdentifierTypeNode && strtolower($typeNode->name) === 'callable')) {
-                $cbPrefix = ($varName === 'return') ? 'Return value: Callback' : "Variable \$$varName: Callback";
+            if (Config::isInlineCallablesEnabled()) {
+                if ($typeNode instanceof CallableTypeNode || ($typeNode instanceof IdentifierTypeNode && strtolower($typeNode->name) === 'callable')) {
+                    $cbPrefix = ($varName === 'return') ? 'Return value: Callback' : "Variable \$$varName: Callback";
 
-                return CallableWrapper::wrapTypeNode($typeNode, $value, $cbPrefix, $registry);
-            }
+                    return CallableWrapper::wrapTypeNode($typeNode, $value, $cbPrefix, $registry);
+                }
 
-            if ($typeNode instanceof ArrayShapeNode && \is_array($value)) {
-                $value = self::wrapShapeCallables($typeNode, $value, $context, $registry);
-            } elseif (\is_array($value)) {
-                $value = self::wrapCollectionCallables($typeNode, $value, $context, $registry);
+                if ($typeNode instanceof ArrayShapeNode && \is_array($value)) {
+                    $value = self::wrapShapeCallables($typeNode, $value, $context, $registry);
+                } elseif (\is_array($value)) {
+                    $value = self::wrapCollectionCallables($typeNode, $value, $context, $registry);
+                }
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
@@ -441,8 +471,12 @@ final class InlineChecker
      */
     private static function wrapCollectionCallables(TypeNode $typeNode, array $value, string $context, TypeValidatorRegistry $registry): array
     {
+        while ($typeNode instanceof NullableTypeNode) {
+            $typeNode = $typeNode->type;
+        }
+
         $innerCallable = null;
-        if ($typeNode instanceof GenericTypeNode && \in_array(strtolower((string) $typeNode->type), ['list', 'array', 'iterable'], true)) {
+        if ($typeNode instanceof GenericTypeNode && isset(self::ARRAY_TYPES[strtolower((string) $typeNode->type)])) {
             $innerCallable = $typeNode->genericTypes[1] ?? $typeNode->genericTypes[0] ?? null;
         } elseif ($typeNode instanceof ArrayTypeNode) {
             $innerCallable = $typeNode->type;
@@ -1138,7 +1172,7 @@ final class InlineChecker
                 return false;
             }
 
-            if ($lower === 'callable') {
+            if ($lower === 'callable' || $lower === 'pure-callable' || $lower === 'static-closure' || $lower === 'static-pure-closure') {
                 return Config::isInlineCallablesEnabled();
             }
 
@@ -1157,6 +1191,10 @@ final class InlineChecker
             $lower = strtolower((string) $node->type);
             if (isset(self::ARRAY_TYPES[$lower])) {
                 return $checkArrays;
+            }
+
+            if (isset(self::SCALAR_GENERIC_TYPES[$lower])) {
+                return Config::isInlineScalarsEnabled();
             }
 
             if (Config::isInlineGenericsEnabled()) {

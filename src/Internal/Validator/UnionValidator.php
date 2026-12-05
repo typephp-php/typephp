@@ -5,18 +5,23 @@ declare(strict_types=1);
 namespace TypePHP\Internal\Validator;
 
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprFalseNode;
+use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprFloatNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprIntegerNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprNullNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprTrueNode;
+use PHPStan\PhpDocParser\Ast\ConstExpr\ConstFetchNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\ConstTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
-use Stringable;
+use ReflectionClass;
+use ReflectionProperty;
+use Throwable;
 use Traversable;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
@@ -52,6 +57,11 @@ final class UnionValidator implements TypeValidatorInterface
      * }>|null
      */
     private static ?WeakMap $compiledUnionCache = null;
+
+    public static function reset(): void
+    {
+        self::$compiledUnionCache = null;
+    }
 
     public function validate(mixed $value, TypeNode $node, string $context, TypeValidatorRegistry $registry, bool $isSensitive = false): ?ErrorMessage
     {
@@ -208,67 +218,263 @@ final class UnionValidator implements TypeValidatorInterface
     }
 
     /**
-     * Inspects a type branch to see if it defines a discriminator field and whether the input value matches it.
+     * Inspects a type branch to see if it defines literal discriminator fields and whether the input value matches all of them.
      *
      * @return array{hasDiscriminator: bool, isMatched: bool}
      */
     private static function checkDiscriminatorStatus(mixed $value, TypeNode $type): array
     {
         if (\is_array($value) && $type instanceof ArrayShapeNode) {
+            $foundAnyPresentKey = false;
+            $allMatched = true;
+            $nextAutoIndex = 0;
+
             foreach ($type->items as $item) {
-                if ($item->valueType instanceof ConstTypeNode) {
-                    $key = null;
-                    if ($item->keyName instanceof ConstExprStringNode) {
-                        $key = $item->keyName->value;
-                    } elseif ($item->keyName instanceof IdentifierTypeNode) {
-                        $key = $item->keyName->name;
-                    } elseif ($item->keyName instanceof ConstExprIntegerNode) {
-                        $key = (int) $item->keyName->value;
-                    }
-
-                    if ($key !== null) {
-                        $expectedVal = (string) $item->valueType->constExpr;
-                        $expectedVal = trim($expectedVal, '\'"');
-
-                        if (isset($value[$key])) {
-                            $actualVal = $value[$key];
-                            $actualStr = \is_scalar($actualVal) || $actualVal instanceof Stringable ? (string) $actualVal : null;
-
-                            if ($actualStr === $expectedVal) {
-                                return ['hasDiscriminator' => true, 'isMatched' => true];
-                            }
-
-                            return ['hasDiscriminator' => true, 'isMatched' => false];
-                        }
-                    }
+                $key = self::extractArrayShapeKey($item->keyName, $nextAutoIndex);
+                if ($item->optional || $key === null) {
+                    continue;
                 }
+
+                [$isLiteral, $expectedVal] = self::extractDiscriminatorLiteral($item->valueType);
+                if (! $isLiteral) {
+                    continue;
+                }
+
+                if (\array_key_exists($key, $value)) {
+                    $foundAnyPresentKey = true;
+                    if (! self::discriminatorValueMatches($value[$key], $expectedVal)) {
+                        $allMatched = false;
+                    }
+                } else {
+                    $allMatched = false;
+                }
+            }
+
+            if ($foundAnyPresentKey) {
+                return ['hasDiscriminator' => true, 'isMatched' => $allMatched];
             }
         }
 
         if (\is_object($value) && $type instanceof ObjectShapeNode) {
+            $foundAnyPresentProp = false;
+            $allMatched = true;
+
             foreach ($type->items as $item) {
-                if ($item->valueType instanceof ConstTypeNode) {
-                    $prop = (string) $item->keyName;
-                    $expectedVal = (string) $item->valueType->constExpr;
-                    $expectedVal = trim($expectedVal, '\'"');
-
-                    // @phpstan-ignore property.dynamicName
-                    if (isset($value->$prop)) {
-                        // @phpstan-ignore property.dynamicName
-                        $actualVal = $value->$prop;
-                        $actualStr = \is_scalar($actualVal) || $actualVal instanceof Stringable ? (string) $actualVal : null;
-
-                        if ($actualStr === $expectedVal) {
-                            return ['hasDiscriminator' => true, 'isMatched' => true];
-                        }
-
-                        return ['hasDiscriminator' => true, 'isMatched' => false];
-                    }
+                if ($item->optional) {
+                    continue;
                 }
+
+                [$isLiteral, $expectedVal] = self::extractDiscriminatorLiteral($item->valueType);
+                if (! $isLiteral) {
+                    continue;
+                }
+
+                $prop = self::extractObjectShapeKey($item->keyName);
+                if ($prop === '') {
+                    continue;
+                }
+
+                [$exists, $actualVal] = self::readObjectPropertyForDiscriminator($value, $prop);
+                if ($exists) {
+                    $foundAnyPresentProp = true;
+                    if (! self::discriminatorValueMatches($actualVal, $expectedVal)) {
+                        $allMatched = false;
+                    }
+                } else {
+                    $allMatched = false;
+                }
+            }
+
+            if ($foundAnyPresentProp) {
+                return ['hasDiscriminator' => true, 'isMatched' => $allMatched];
             }
         }
 
         return ['hasDiscriminator' => false, 'isMatched' => false];
+    }
+
+    /**
+     * Extracts a concrete literal value from a ConstTypeNode or true/false/null IdentifierTypeNode.
+     *
+     * @return array{0: bool, 1: mixed}
+     */
+    private static function extractDiscriminatorLiteral(TypeNode $type): array
+    {
+        if ($type instanceof IdentifierTypeNode) {
+            return match (strtolower($type->name)) {
+                'true' => [true, true],
+                'false' => [true, false],
+                'null' => [true, null],
+                default => [false, null],
+            };
+        }
+
+        if (! ($type instanceof ConstTypeNode)) {
+            return [false, null];
+        }
+
+        $constExpr = $type->constExpr;
+
+        if ($constExpr instanceof ConstExprStringNode) {
+            return [true, $constExpr->value];
+        }
+
+        if ($constExpr instanceof ConstExprIntegerNode) {
+            return [true, (int) $constExpr->value];
+        }
+
+        if ($constExpr instanceof ConstExprFloatNode) {
+            return [true, (float) $constExpr->value];
+        }
+
+        if ($constExpr instanceof ConstExprTrueNode) {
+            return [true, true];
+        }
+
+        if ($constExpr instanceof ConstExprFalseNode) {
+            return [true, false];
+        }
+
+        if ($constExpr instanceof ConstExprNullNode) {
+            return [true, null];
+        }
+
+        if ($constExpr instanceof ConstFetchNode) {
+            return self::resolveConstantDiscriminatorValue($constExpr->className, $constExpr->name);
+        }
+
+        return [false, null];
+    }
+
+    /**
+     * Resolves a single class, interface, enum, or global constant discriminator value.
+     *
+     * @return array{0: bool, 1: mixed}
+     */
+    private static function resolveConstantDiscriminatorValue(string $className, string $constName): array
+    {
+        if ($constName === '' || str_contains($constName, '*')) {
+            return [false, null];
+        }
+
+        if ($className !== '') {
+            $lowerClass = strtolower($className);
+            if ($lowerClass === 'self' || $lowerClass === 'static' || $lowerClass === 'parent' || $lowerClass === '$this') {
+                return [false, null];
+            }
+
+            if (
+                ClassNameValidator::isValid($className)
+                && (
+                    class_exists($className, false)
+                    || class_exists($className)
+                    || interface_exists($className, false)
+                    || interface_exists($className)
+                    || enum_exists($className, false)
+                    || enum_exists($className)
+                )
+            ) {
+                try {
+                    /** @var class-string<object> $className */
+                    $refClass = new ReflectionClass($className);
+                    if ($refClass->hasConstant($constName)) {
+                        return [true, $refClass->getConstant($constName)];
+                    }
+                } catch (Throwable $e) {
+                    DebugLog::swallowed($e); // @codeCoverageIgnore
+                }
+            }
+
+            return [false, null];
+        }
+
+        if (\defined($constName)) {
+            return [true, \constant($constName)];
+        }
+
+        return [false, null];
+    }
+
+    private static function discriminatorValueMatches(mixed $actual, mixed $expected): bool
+    {
+        if (\is_float($expected)) {
+            return (\is_float($actual) || \is_int($actual)) && abs((float) $actual - $expected) <= 1e-9;
+        }
+
+        return $actual === $expected;
+    }
+
+    private static function extractArrayShapeKey(
+        ConstExprIntegerNode|ConstExprStringNode|ConstFetchNode|IdentifierTypeNode|null $keyName,
+        int &$nextAutoIndex
+    ): string|int|null {
+        if ($keyName instanceof ConstExprStringNode) {
+            return $keyName->value;
+        }
+
+        if ($keyName instanceof IdentifierTypeNode) {
+            return $keyName->name;
+        }
+
+        if ($keyName instanceof ConstExprIntegerNode) {
+            $key = (int) $keyName->value;
+            $nextAutoIndex = max($nextAutoIndex, $key + 1);
+
+            return $key;
+        }
+
+        if ($keyName === null) {
+            $key = $nextAutoIndex;
+            $nextAutoIndex++;
+
+            return $key;
+        }
+
+        return null;
+    }
+
+    private static function extractObjectShapeKey(ConstExprStringNode|IdentifierTypeNode $keyName): string
+    {
+        if ($keyName instanceof ConstExprStringNode) {
+            return $keyName->value;
+        }
+
+        return $keyName->name;
+    }
+
+    /**
+     * Reads an object property value safely, distinguishing null properties from missing/uninitialized ones.
+     *
+     * @return array{0: bool, 1: mixed}
+     */
+    private static function readObjectPropertyForDiscriminator(object $value, string $prop): array
+    {
+        if ($value instanceof \stdClass) {
+            if (property_exists($value, $prop)) {
+                return [true, $value->$prop];
+            }
+
+            return [false, null];
+        }
+
+        // @phpstan-ignore property.dynamicName
+        if (isset($value->$prop)) {
+            // @phpstan-ignore property.dynamicName
+            return [true, $value->$prop];
+        }
+
+        if (property_exists($value, $prop)) {
+            try {
+                $refProp = new ReflectionProperty($value, $prop);
+                if ($refProp->isInitialized($value)) {
+                    return [true, $refProp->getValue($value)];
+                }
+            } catch (Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+        }
+
+        return [false, null];
     }
 
     /**

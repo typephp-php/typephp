@@ -291,16 +291,26 @@ final class DocblockParser
     }
 
     /**
-     * Checks if a TypeNode represents an unconstrained type (mixed or array).
+     * Checks if a native PHP reflection type is a non-nullable `array`.
      */
-    private static function isUnconstrainedType(TypeNode $typeNode): bool
+    private static function isNativeNonNullArrayType(?\ReflectionType $type): bool
+    {
+        return $type instanceof \ReflectionNamedType
+            && strtolower($type->getName()) === 'array'
+            && ! $type->allowsNull();
+    }
+
+    /**
+     * Checks if a TypeNode represents an unconstrained type (mixed, or bare array when natively guaranteed).
+     */
+    private static function isUnconstrainedType(TypeNode $typeNode, bool $isNativelyNonNullArray = false): bool
     {
         if (! ($typeNode instanceof IdentifierTypeNode)) {
             return false;
         }
         $lower = strtolower($typeNode->name);
 
-        return $lower === 'mixed' || $lower === 'array';
+        return $lower === 'mixed' || ($isNativelyNonNullArray && $lower === 'array');
     }
 
     /**
@@ -308,6 +318,7 @@ final class DocblockParser
      * @param array<string, TypeNode> $aliases
      * @param array<string, TemplateTagValueNode> $methodTemplates
      * @param array<string, TemplateTagValueNode> $allTemplates
+     * @param array<string, true> $nativeArrayParams
      *
      * @return array{
      *     constrainedTypes: array<string, TypeNode>,
@@ -331,7 +342,9 @@ final class DocblockParser
         array $methodTemplates,
         bool $paramsAreDynamic = false,
         array $allTemplates = [],
-        bool $returnIsThis = false
+        bool $returnIsThis = false,
+        array $nativeArrayParams = [],
+        bool $isNativeArrayReturn = false
     ): array {
         $constrainedTypes = [];
         $paramConditionals = [];
@@ -341,7 +354,7 @@ final class DocblockParser
             if (! ($tNode instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($tNode)) {
                 $paramConditionals[$paramName] = true;
                 $constrainedTypes[$paramName] = $tNode;
-            } elseif (! self::isUnconstrainedType($tNode)) {
+            } elseif (! self::isUnconstrainedType($tNode, isset($nativeArrayParams[$paramName]))) {
                 $constrainedTypes[$paramName] = $tNode;
             }
 
@@ -368,8 +381,7 @@ final class DocblockParser
         $returnUnconstrained = false;
         $returnHasConditional = false;
         if ($returnType instanceof IdentifierTypeNode) {
-            $lower = strtolower($returnType->name);
-            $returnUnconstrained = ($lower === 'mixed' || $lower === 'array');
+            $returnUnconstrained = self::isUnconstrainedType($returnType, $isNativeArrayReturn);
         } elseif ($returnType !== null) {
             $returnHasConditional = ConditionalChecker::containsConditional($returnType);
         }
@@ -1128,6 +1140,15 @@ final class DocblockParser
             $returnIsDynamic = $returnIsThis || str_contains($retStr, 'static') || str_contains($retStr, '$this');
         }
 
+        /** @var array<string, true> $nativeArrayParams */
+        $nativeArrayParams = [];
+        foreach ($ref->getParameters() as $p) {
+            if (! $p->isVariadic() && self::isNativeNonNullArrayType($p->getType())) {
+                $nativeArrayParams[$p->getName()] = true;
+            }
+        }
+        $isNativeArrayReturn = self::isNativeNonNullArrayType($ref->getReturnType());
+
         $flags = self::computeContractFlags(
             $types,
             $returnType,
@@ -1137,7 +1158,9 @@ final class DocblockParser
             $methodTemplates,
             $paramsAreDynamic,
             $allTemplates,
-            $returnIsThis
+            $returnIsThis,
+            $nativeArrayParams,
+            $isNativeArrayReturn
         );
 
         return [
@@ -1195,14 +1218,21 @@ final class DocblockParser
         $baseParamNames = [];
         $baseParamVariadic = [];
         $baseParamObjects = [];
+        /** @var array<string, true> $nativeArrayParams */
+        $nativeArrayParams = [];
         foreach ($baseParams as $idx => $p) {
-            $baseParamNames[$idx] = $p->getName();
-            $baseParamVariadic[$p->getName()] = $p->isVariadic();
-            $baseParamObjects[$p->getName()] = $p;
+            $pName = $p->getName();
+            $baseParamNames[$idx] = $pName;
+            $baseParamVariadic[$pName] = $p->isVariadic();
+            $baseParamObjects[$pName] = $p;
+            if (! $p->isVariadic() && self::isNativeNonNullArrayType($p->getType())) {
+                $nativeArrayParams[$pName] = true;
+            }
             if (self::hasSensitiveAttribute($p)) {
-                $sensitiveParams[$p->getName()] = true;
+                $sensitiveParams[$pName] = true;
             }
         }
+        $isNativeArrayReturn = self::isNativeNonNullArrayType($ref->getReturnType());
 
         if ($doc === false || self::shouldIgnoreDoc($doc)) {
             return [
@@ -1346,7 +1376,9 @@ final class DocblockParser
             $templates,
             false,
             $templates,
-            $returnIsThis
+            $returnIsThis,
+            $nativeArrayParams,
+            $isNativeArrayReturn
         );
 
         return [

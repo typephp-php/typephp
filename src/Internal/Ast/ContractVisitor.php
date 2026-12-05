@@ -53,7 +53,6 @@ final class ContractVisitor extends NodeVisitorAbstract
         Node\Expr\AssignOp\BitwiseXor::class => Node\Expr\BinaryOp\BitwiseXor::class,
         Node\Expr\AssignOp\ShiftLeft::class => Node\Expr\BinaryOp\ShiftLeft::class,
         Node\Expr\AssignOp\ShiftRight::class => Node\Expr\BinaryOp\ShiftRight::class,
-        Node\Expr\AssignOp\Coalesce::class => Node\Expr\BinaryOp\Coalesce::class,
     ];
 
     private const BY_REF_BUILTIN_FUNCTIONS = [
@@ -801,38 +800,90 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private function wrapCloneFunction(Node\Expr\FuncCall $node): ?Node\Expr
     {
-        if ($node->getAttribute('typephp_wrapped') === true) {
+        if ($node->getAttribute('typephp_wrapped') === true || $node->isFirstClassCallable()) {
             return null;
         }
 
-        $firstArg = $node->args[0] ?? null;
-        if (! $firstArg instanceof Node\Arg) {
+        $originalExpr = null;
+        $propertiesExpr = null;
+        $positionalIndex = 0;
+
+        foreach ($node->args as $arg) {
+            if (! ($arg instanceof Node\Arg) || $arg->unpack) {
+                return null;
+            }
+
+            if ($arg->name !== null) {
+                $argName = $arg->name->toString();
+                if ($argName === 'object') {
+                    $originalExpr = $arg->value;
+                } elseif ($argName === 'withProperties') {
+                    $propertiesExpr = $arg->value;
+                } else {
+                    return null;
+                }
+            } else {
+                if ($positionalIndex === 0) {
+                    $originalExpr = $arg->value;
+                } elseif ($positionalIndex === 1) {
+                    $propertiesExpr = $arg->value;
+                } else {
+                    return null;
+                }
+                $positionalIndex++;
+            }
+        }
+
+        if ($originalExpr === null) {
             return null;
         }
 
         $node->setAttribute('typephp_wrapped', true);
 
-        $originalExpr = $firstArg->value;
+        if ($propertiesExpr === null) {
+            $innerClone = new Node\Expr\Clone_(new Node\Expr\Variable('__typephpCloneSrc'));
+            $innerClone->setAttribute('typephp_wrapped', true);
 
-        $secondArg = $node->args[1] ?? null;
-        $propertiesExpr = $secondArg instanceof Node\Arg
-            ? $secondArg->value
-            : new Node\Expr\ConstFetch(new Node\Name('null'));
+            $clonerArrow = new Node\Expr\ArrowFunction([
+                'static' => true,
+                'params' => [new Node\Param(new Node\Expr\Variable('__typephpCloneSrc'))],
+                'expr' => $innerClone,
+            ]);
 
-        $node->args[0] = new Node\Arg(
-            new Node\Expr\FuncCall(
-                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::prepareClone'),
-                [new Node\Arg($originalExpr)],
-            ),
+            return new Node\Expr\FuncCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::executeClone'),
+                [
+                    new Node\Arg($originalExpr),
+                    new Node\Arg($clonerArrow),
+                ]
+            );
+        }
+
+        $innerCloneCall = new Node\Expr\FuncCall(
+            new Node\Name('clone'),
+            [
+                new Node\Arg(new Node\Expr\Variable('__typephpCloneSrc')),
+                new Node\Arg(new Node\Expr\Variable('__typephpCloneProps')),
+            ]
         );
+        $innerCloneCall->setAttribute('typephp_wrapped', true);
+
+        $clonerArrow = new Node\Expr\ArrowFunction([
+            'static' => true,
+            'params' => [
+                new Node\Param(new Node\Expr\Variable('__typephpCloneSrc')),
+                new Node\Param(new Node\Expr\Variable('__typephpCloneProps')),
+            ],
+            'expr' => $innerCloneCall,
+        ]);
 
         return new Node\Expr\StaticCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
-            'cloneWith',
+            'executeCloneWith',
             [
-                new Node\Arg($node),
                 new Node\Arg($originalExpr),
                 new Node\Arg($propertiesExpr),
+                new Node\Arg($clonerArrow),
                 new Node\Arg(new Node\Scalar\MagicConst\File()),
                 new Node\Arg(new Node\Scalar\LNumber($node->getStartLine())),
             ],
@@ -1984,6 +2035,14 @@ final class ContractVisitor extends NodeVisitorAbstract
                             ]
                         );
 
+                        if ($expr->getEndLine() > $expr->getStartLine() && $expr->getStartLine() > 0) {
+                            $wrappedNew->setAttribute('typephp_multiline_call', [
+                                'startLine' => $expr->getStartLine(),
+                                'endLine' => $expr->getEndLine(),
+                                'forwardedStartIndex' => 3,
+                            ]);
+                        }
+
                         $node->expr = $this->wrapVariableCheck($wrappedNew, $typeString, $varName, $node->var->getStartLine());
 
                         return null;
@@ -2341,6 +2400,10 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private function handleAssignOp(Node\Expr\AssignOp $node): ?Node\Expr
     {
+        if ($node instanceof Node\Expr\AssignOp\Coalesce) {
+            return $this->handleCoalesceAssign($node);
+        }
+
         $binaryOpClass = self::ASSIGN_OP_MAP[$node::class] ?? null;
         if ($binaryOpClass === null) {
             return null;
@@ -2379,6 +2442,55 @@ final class ContractVisitor extends NodeVisitorAbstract
         return new Node\Expr\Assign($node->var, $wrapped);
     }
 
+    private function handleCoalesceAssign(Node\Expr\AssignOp\Coalesce $node): ?Node\Expr
+    {
+        $isStandalone = $node->getAttribute('typephp_is_standalone') === true;
+        $line = $node->var->getStartLine();
+
+        if ($this->targetHasSideEffects($node->var)) {
+            $preAssignments = [];
+            $cleanTarget = $this->hoistImpureTarget($node->var, $preAssignments);
+            $wrappedRhs = $this->wrapTargetMutation(clone $cleanTarget, $node->expr, $line);
+
+            if ($wrappedRhs === null) {
+                return null;
+            }
+
+            $this->markWriteContext($cleanTarget);
+            $assign = new Node\Expr\Assign(clone $cleanTarget, $wrappedRhs);
+            $assign->setAttribute('typephp_wrapped', true);
+            $assign->setAttribute('typephp_needs_parens', true);
+
+            $expr = $this->wrapWithPreEvaluations(
+                $preAssignments,
+                new Node\Expr\BinaryOp\Coalesce($cleanTarget, $assign)
+            );
+
+            if (! $isStandalone) {
+                $expr->setAttribute('typephp_needs_parens', true);
+            }
+
+            return $expr;
+        }
+
+        $wrappedRhs = $this->wrapTargetMutation(clone $node->var, $node->expr, $line);
+        if ($wrappedRhs === null) {
+            return null;
+        }
+
+        $assign = new Node\Expr\Assign(clone $node->var, $wrappedRhs);
+        $assign->setAttribute('typephp_wrapped', true);
+        $assign->setAttribute('typephp_needs_parens', true);
+
+        $expr = new Node\Expr\BinaryOp\Coalesce($node->var, $assign);
+
+        if (! $isStandalone) {
+            $expr->setAttribute('typephp_needs_parens', true);
+        }
+
+        return $expr;
+    }
+
     private static function rhsNeedsParensInBinaryOp(Node\Expr $expr): bool
     {
         return $expr instanceof Node\Expr\BinaryOp
@@ -2406,7 +2518,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         $isInc = $node instanceof Node\Expr\PreInc || $node instanceof Node\Expr\PostInc;
         $isPost = $node instanceof Node\Expr\PostInc || $node instanceof Node\Expr\PostDec;
         $isStandalone = $node->getAttribute('typephp_is_standalone') === true;
-        $binaryClass = $isInc ? Node\Expr\BinaryOp\Plus::class : Node\Expr\BinaryOp\Minus::class;
+        $computeMethod = $isInc ? 'computeInc' : 'computeDec';
 
         /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
         $preAssignments = [];
@@ -2421,8 +2533,11 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
 
             $oldVar = new Node\Expr\Variable('__typephpOld' . $this->hoistTempCounter);
-            $binaryExpr = new $binaryClass(clone $oldVar, new Node\Scalar\LNumber(1));
-            $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $binaryExpr, $node->var->getStartLine());
+            $stepExpr = new Node\Expr\FuncCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::' . $computeMethod),
+                [new Node\Arg(clone $oldVar)]
+            );
+            $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $stepExpr, $node->var->getStartLine());
 
             if ($wrapped === null) {
                 return null;
@@ -2439,8 +2554,11 @@ final class ContractVisitor extends NodeVisitorAbstract
             return $expr;
         }
 
-        $binaryExpr = new $binaryClass(clone $cleanTarget, new Node\Scalar\LNumber(1));
-        $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $binaryExpr, $node->var->getStartLine());
+        $stepExpr = new Node\Expr\FuncCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::' . $computeMethod),
+            [new Node\Arg(clone $cleanTarget)]
+        );
+        $wrapped = $this->wrapTargetMutation(clone $cleanTarget, $stepExpr, $node->var->getStartLine());
 
         if ($wrapped === null) {
             return null;
@@ -3002,18 +3120,20 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $node->setAttribute('typephp_wrapped', true);
 
+        $innerClone = new Node\Expr\Clone_(new Node\Expr\Variable('__typephpCloneSrc'));
+        $innerClone->setAttribute('typephp_wrapped', true);
+
+        $clonerArrow = new Node\Expr\ArrowFunction([
+            'static' => true,
+            'params' => [new Node\Param(new Node\Expr\Variable('__typephpCloneSrc'))],
+            'expr' => $innerClone,
+        ]);
+
         return new Node\Expr\FuncCall(
-            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::cloneInstance'),
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::executeClone'),
             [
-                new Node\Arg(
-                    new Node\Expr\Clone_(
-                        new Node\Expr\FuncCall(
-                            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::prepareClone'),
-                            [new Node\Arg($node->expr)]
-                        )
-                    )
-                ),
                 new Node\Arg($node->expr),
+                new Node\Arg($clonerArrow),
             ]
         );
     }

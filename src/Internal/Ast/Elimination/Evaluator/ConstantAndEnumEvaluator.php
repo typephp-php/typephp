@@ -16,7 +16,9 @@ use PHPStan\PhpDocParser\Ast\Type\ConstTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
-use TypePHP\Internal\Resolver\SpecialTypeResolver;
+use ReflectionClass;
+use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use UnitEnum;
 
 /**
@@ -86,10 +88,10 @@ final class ConstantAndEnumEvaluator
             return false;
         }
 
-        $targetClassName = $fetch->class->toString();
+        $targetClassNode = $fetch->class;
 
         if ($typeNode instanceof ConstTypeNode && $typeNode->constExpr instanceof ConstFetchNode) {
-            if (! self::classesMatch($targetClassName, $typeNode->constExpr->className, $currentFile, $currentNamespace)) {
+            if (! self::classesMatch($targetClassNode, $typeNode->constExpr->className, $currentFile, $currentNamespace)) {
                 return false;
             }
 
@@ -103,11 +105,11 @@ final class ConstantAndEnumEvaluator
         }
 
         if ($typeNode instanceof IdentifierTypeNode) {
-            if (! self::classesMatch($targetClassName, $typeNode->name, $currentFile, $currentNamespace)) {
+            if (! self::classesMatch($targetClassNode, $typeNode->name, $currentFile, $currentNamespace)) {
                 return false;
             }
 
-            $resolvedEnum = self::resolveClassForReflection($targetClassName, $currentFile, $currentNamespace);
+            $resolvedEnum = self::resolveClassForReflection($targetClassNode, $currentFile, $currentNamespace);
             if ($resolvedEnum === '' || ! enum_exists($resolvedEnum, false)) {
                 return false;
             }
@@ -118,8 +120,20 @@ final class ConstantAndEnumEvaluator
         if ($typeNode instanceof GenericTypeNode && strtolower((string) $typeNode->type) === 'int-mask-of') {
             $inner = $typeNode->genericTypes[0] ?? null;
             if ($inner instanceof ConstTypeNode && $inner->constExpr instanceof ConstFetchNode) {
-                if (! self::classesMatch($targetClassName, $inner->constExpr->className, $currentFile, $currentNamespace)) {
+                if (! self::classesMatch($targetClassNode, $inner->constExpr->className, $currentFile, $currentNamespace)) {
                     return false;
+                }
+
+                $isSyntheticSelf = $currentFile === ''
+                    && ! $targetClassNode->isFullyQualified()
+                    && ! $targetClassNode->isRelative()
+                    && strtolower($targetClassNode->toString()) === 'self';
+
+                if (! $isSyntheticSelf) {
+                    $resolvedClass = self::resolveClassForReflection($targetClassNode, $currentFile, $currentNamespace);
+                    if (! self::isLoadedIntConstant($resolvedClass, $constName)) {
+                        return false;
+                    }
                 }
 
                 $pattern = $inner->constExpr->name;
@@ -177,18 +191,18 @@ final class ConstantAndEnumEvaluator
             return false;
         }
 
-        $enumClassName = $fetch->var->class->toString();
+        $enumClassNode = $fetch->var->class;
         $caseName = $fetch->var->name->toString();
 
         if (strtolower($caseName) === 'class') {
             return false;
         }
 
-        if (! self::classesMatch($enumClassName, $enumTarget->name, $currentFile, $currentNamespace)) {
+        if (! self::classesMatch($enumClassNode, $enumTarget->name, $currentFile, $currentNamespace)) {
             return false;
         }
 
-        $resolvedEnum = self::resolveClassForReflection($enumClassName, $currentFile, $currentNamespace);
+        $resolvedEnum = self::resolveClassForReflection($enumClassNode, $currentFile, $currentNamespace);
         if ($resolvedEnum === '' || ! enum_exists($resolvedEnum, false) || ! is_subclass_of($resolvedEnum, BackedEnum::class)) {
             return false;
         }
@@ -197,49 +211,91 @@ final class ConstantAndEnumEvaluator
     }
 
     /**
-     * Verifies whether two class references deterministically denote the same class/enum.
+     * Verifies whether an AST class Name node and a PHPDoc class name deterministically denote the same class/enum.
      */
-    private static function classesMatch(string $fetchClass, string $docClass, string $currentFile, ?string $currentNamespace = null): bool
+    private static function classesMatch(Name $fetchClassNode, string $docClass, string $currentFile, ?string $currentNamespace = null): bool
     {
         if ($docClass === '') {
             return false;
         }
 
-        $lowerFetch = strtolower($fetchClass);
+        $lowerFetch = strtolower($fetchClassNode->toString());
         $lowerDoc = strtolower($docClass);
 
-        if ($lowerFetch === 'self' && $lowerDoc === 'self') {
-            return true;
+        if (! $fetchClassNode->isFullyQualified() && ! $fetchClassNode->isRelative()) {
+            if ($lowerFetch === 'self' && $lowerDoc === 'self') {
+                return true;
+            }
+
+            if (isset(self::RELATIVE_CLASS_KEYWORDS[$lowerFetch])) {
+                return false;
+            }
         }
 
-        if (isset(self::RELATIVE_CLASS_KEYWORDS[$lowerFetch]) || isset(self::RELATIVE_CLASS_KEYWORDS[$lowerDoc])) {
+        if (isset(self::RELATIVE_CLASS_KEYWORDS[$lowerDoc])) {
             return false;
         }
 
-        if ($fetchClass === $docClass) {
-            return true;
-        }
-
-        if ($currentFile !== '') {
-            $resolvedFetchClass = SpecialTypeResolver::resolveFqcnForFile($fetchClass, $currentFile, false, $currentNamespace);
-            $resolvedTypeClass = SpecialTypeResolver::resolveFqcnForFile($docClass, $currentFile, false, $currentNamespace);
-
-            return $resolvedFetchClass !== '' && $resolvedFetchClass === $resolvedTypeClass;
-        }
-
-        return false;
+        return StaticTypeEvaluator::classNamesMatch($fetchClassNode, $docClass, $currentFile, $currentNamespace);
     }
 
     /**
-     * Resolves a class name without invoking autoloading.
+     * Resolves an AST class Name node to its FQCN without invoking autoloading.
      */
-    private static function resolveClassForReflection(string $rawClass, string $currentFile, ?string $currentNamespace = null): string
+    private static function resolveClassForReflection(Name $classNode, string $currentFile, ?string $currentNamespace = null): string
     {
-        if ($currentFile !== '') {
-            return SpecialTypeResolver::resolveFqcnForFile($rawClass, $currentFile, false, $currentNamespace);
+        $resolved = StaticTypeEvaluator::resolveAstClassName($classNode, $currentFile, $currentNamespace);
+
+        if (
+            ! $classNode->isFullyQualified()
+            && ! $classNode->isRelative()
+            && ! self::isLoadedSymbol($resolved)
+        ) {
+            $raw = $classNode->toString();
+            if (str_contains($raw, '\\') && self::isLoadedSymbol($raw)) {
+                return $raw;
+            }
         }
 
-        return ltrim($rawClass, '\\');
+        return $resolved;
+    }
+
+    /**
+     * Checks whether a class, interface, or enum is already loaded without triggering autoloading.
+     */
+    private static function isLoadedSymbol(string $symbol): bool
+    {
+        return $symbol !== '' && (
+            class_exists($symbol, false)
+            || interface_exists($symbol, false)
+            || enum_exists($symbol, false)
+        );
+    }
+
+    /**
+     * Verifies via non-autoloading reflection that a constant exists, is not an enum case,
+     * and evaluates to a concrete integer.
+     */
+    private static function isLoadedIntConstant(string $resolvedClass, string $constName): bool
+    {
+        if (! self::isLoadedSymbol($resolvedClass)) {
+            return false;
+        }
+
+        try {
+            /** @var class-string<object> $resolvedClass */
+            $refClass = new ReflectionClass($resolvedClass);
+            $refConst = $refClass->getReflectionConstant($constName);
+            if ($refConst === false || $refConst->isEnumCase()) {
+                return false;
+            }
+
+            return \is_int($refConst->getValue());
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return false;
+        }
     }
 
     /**
@@ -261,12 +317,12 @@ final class ConstantAndEnumEvaluator
     }
 
     /**
-     * Compares a constant name against a wildcard pattern prefix (e.g. 'STATUS_PAID' vs 'STATUS_*').
+     * Compares a constant name against a wildcard pattern (e.g. 'STATUS_PAID' vs 'STATUS_*').
      */
     private static function matchesWildcard(string $actualName, string $pattern): bool
     {
-        $prefix = rtrim($pattern, '*');
+        $regex = '/^' . str_replace('\*', '.*', preg_quote($pattern, '/')) . '$/i';
 
-        return str_starts_with(strtoupper($actualName), strtoupper($prefix));
+        return preg_match($regex, $actualName) === 1;
     }
 }

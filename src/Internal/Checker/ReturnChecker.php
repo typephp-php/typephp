@@ -19,6 +19,7 @@ use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\Config;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
 use TypePHP\Internal\Wrapper\CallableWrapper;
+use TypePHP\Internal\Wrapper\IterableWrapper;
 
 /**
  * Evaluates function and method return contracts, including dynamic `@method` returns
@@ -289,17 +290,8 @@ final class ReturnChecker
             return ErrorFactory::createError($msg);
         }
 
-        if ($value instanceof Traversable) {
-            $baseName = '';
-            if ($typeNode instanceof IdentifierTypeNode) {
-                $baseName = strtolower(ltrim($typeNode->name, '\\'));
-            } elseif ($typeNode instanceof GenericTypeNode) {
-                $baseName = strtolower(ltrim((string) $typeNode->type, '\\'));
-            }
-
-            if (isset(self::GENERIC_ITERABLES[$baseName])) {
-                return $wrapIterableCallback($effectiveFunction, 'return', $value);
-            }
+        if ($value instanceof Traversable && IterableWrapper::containsTraversableIterable($typeNode)) {
+            return $wrapIterableCallback($effectiveFunction, 'return', $value, $thisObj, $typeNode);
         }
 
         return $value;
@@ -409,7 +401,10 @@ final class ReturnChecker
 
             if ($resolvedType instanceof IdentifierTypeNode) {
                 $name = $resolvedType->name;
-                if ($name === 'mixed' || $name === 'array' || strtolower($name) === 'mixed' || strtolower($name) === 'array') {
+                if ($name === 'mixed' || strtolower($name) === 'mixed') {
+                    return $value;
+                }
+                if (($name === 'array' || strtolower($name) === 'array') && \is_array($value)) {
                     return $value;
                 }
             }
@@ -419,17 +414,8 @@ final class ReturnChecker
                 return ErrorFactory::createError($function . '(): ' . $err->getMessage());
             }
 
-            if ($value instanceof Traversable) {
-                $baseName = '';
-                if ($resolvedType instanceof IdentifierTypeNode) {
-                    $baseName = strtolower(ltrim($resolvedType->name, '\\'));
-                } elseif ($resolvedType instanceof GenericTypeNode) {
-                    $baseName = strtolower(ltrim((string) $resolvedType->type, '\\'));
-                }
-
-                if (isset(self::GENERIC_ITERABLES[$baseName])) {
-                    return $wrapIterableCallback($function, 'return', $value);
-                }
+            if ($value instanceof Traversable && IterableWrapper::containsTraversableIterable($resolvedType)) {
+                return $wrapIterableCallback($function, 'return', $value, $thisObj, $resolvedType);
             }
 
             return $value;
@@ -553,7 +539,7 @@ final class ReturnChecker
 
         if ($resolvedType instanceof IdentifierTypeNode) {
             $lower = strtolower($resolvedType->name);
-            if ($lower === 'mixed' || $lower === 'array') {
+            if ($lower === 'mixed' || ($lower === 'array' && \is_array($value))) {
                 return $value;
             }
         }
@@ -576,17 +562,8 @@ final class ReturnChecker
             return CallableWrapper::wrapTypeNode($resolvedType, $value, $function . '(): Return value', $registry);
         }
 
-        if ($value instanceof Traversable) {
-            $baseName = '';
-            if ($resolvedType instanceof IdentifierTypeNode) {
-                $baseName = strtolower(ltrim($resolvedType->name, '\\'));
-            } elseif ($resolvedType instanceof GenericTypeNode) {
-                $baseName = strtolower(ltrim((string) $resolvedType->type, '\\'));
-            }
-
-            if (isset(self::GENERIC_ITERABLES[$baseName])) {
-                return $wrapIterableCallback($function, 'return', $value);
-            }
+        if ($value instanceof Traversable && IterableWrapper::containsTraversableIterable($resolvedType)) {
+            return $wrapIterableCallback($function, 'return', $value, $thisObj, $resolvedType);
         }
 
         return $value;

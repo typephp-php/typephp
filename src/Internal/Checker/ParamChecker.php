@@ -243,16 +243,11 @@ final class ParamChecker
     }
 
     /**
-     * Checks if a TypeNode represents an unconstrained type (mixed or array).
+     * Checks if a TypeNode represents an unconstrained type (mixed).
      */
     private static function isUnconstrained(TypeNode $typeNode): bool
     {
-        if (! ($typeNode instanceof IdentifierTypeNode)) {
-            return false;
-        }
-        $lower = strtolower($typeNode->name);
-
-        return $lower === 'mixed' || $lower === 'array';
+        return $typeNode instanceof IdentifierTypeNode && strtolower($typeNode->name) === 'mixed';
     }
 
     /**

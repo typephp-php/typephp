@@ -2370,9 +2370,9 @@ final class RuntimeTypeChecker
                         || ($tName === 'string' && \is_string($value))
                         || ($tName === 'bool' && \is_bool($value))
                         || ($tName === 'float' && (\is_float($value) || \is_int($value)))
+                        || ($tName === 'array' && \is_array($value))
                         || (\is_object($value) && ($value instanceof $tName) && ! ($value instanceof Traversable))
                         || $tName === 'mixed'
-                        || $tName === 'array'
                     ) {
                         return $value;
                     }
@@ -2478,7 +2478,7 @@ final class RuntimeTypeChecker
 
             if ($resolvedType instanceof IdentifierTypeNode) {
                 $lowerName = strtolower($resolvedType->name);
-                if ($lowerName === 'mixed' || $lowerName === 'array') {
+                if ($lowerName === 'mixed') {
                     ReturnChecker::$noReturnContractCache[$effectiveFunction] = true;
                     $unconstrainedPlan = [
                         'class' => $declaringClass,
@@ -2502,14 +2502,7 @@ final class RuntimeTypeChecker
                 }
             }
 
-            $isTraversableIterable = false;
-            if ($resolvedType instanceof IdentifierTypeNode) {
-                $baseName = strtolower(ltrim($resolvedType->name, '\\'));
-                $isTraversableIterable = isset(ReturnChecker::GENERIC_ITERABLES[$baseName]);
-            } elseif ($resolvedType instanceof GenericTypeNode) {
-                $baseName = strtolower(ltrim((string) $resolvedType->type, '\\'));
-                $isTraversableIterable = isset(ReturnChecker::GENERIC_ITERABLES[$baseName]);
-            }
+            $isTraversableIterable = IterableWrapper::containsTraversableIterable($resolvedType);
 
             if (! $isTraversableIterable && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])) {
                 [$op, $extra] = self::compileSimpleReturnOp($resolvedType);
@@ -2544,7 +2537,7 @@ final class RuntimeTypeChecker
             }
 
             if ($isTraversableIterable && $value instanceof Traversable) {
-                return self::wrapIterable($effectiveFunction, 'return', $value);
+                return self::wrapIterable($effectiveFunction, 'return', $value, $thisObj, $resolvedType);
             }
 
             return $value;
@@ -2955,8 +2948,13 @@ final class RuntimeTypeChecker
     /**
      * Wraps an iterable or generator parameter to lazily validate items during iteration.
      */
-    public static function wrapIterable(string $function, string $paramName, mixed $iterable, object|string|null $thisOrClass = null): mixed
-    {
+    public static function wrapIterable(
+        string $function,
+        string $paramName,
+        mixed $iterable,
+        object|string|null $thisOrClass = null,
+        ?TypeNode $resolvedTypeNode = null
+    ): mixed {
         if (! self::$isEnabled || (\is_array($iterable) && $paramName !== 'return') || ! is_iterable($iterable)) {
             return $iterable;
         }
@@ -2968,57 +2966,75 @@ final class RuntimeTypeChecker
             return $iterable;
         }
 
-        return IterableWrapper::wrap($function, $paramName, $iterable, self::$registry ??= new TypeValidatorRegistry(), $thisOrClass);
-    }
+        $registry = self::$registry ??= new TypeValidatorRegistry();
 
-    /**
-     * Registers a pending clone source object before clone execution.
-     */
-    public static function prepareClone(mixed $original): mixed
-    {
-        if (\is_object($original)) {
-            TemplateManager::$pendingCloneSource = $original;
+        if ($resolvedTypeNode !== null && $iterable instanceof Traversable) {
+            $prefix = ($paramName === 'return') ? "$effectiveFunction(): Return iterator" : "$effectiveFunction(): Iterator \$$paramName";
+
+            return IterableWrapper::wrapTypeNode($resolvedTypeNode, $iterable, $prefix, $registry, $effectiveFunction);
         }
 
-        return $original;
+        return IterableWrapper::wrap($function, $paramName, $iterable, $registry, $thisOrClass);
     }
 
     /**
-     * Copies generic template bindings from an original object to a cloned object instance.
+     * Executes a clone expression with single operand evaluation and exception-safe generic binding propagation.
+     *
+     * @param \Closure(mixed): mixed $cloner
      */
-    public static function cloneInstance(mixed $cloned, mixed $original): mixed
+    public static function executeClone(mixed $original, \Closure $cloner): mixed
     {
-        if (\is_object($cloned) && \is_object($original)) {
+        if (! \is_object($original)) {
+            return $cloner($original);
+        }
+
+        TemplateManager::pushPendingCloneSource($original);
+
+        try {
+            $cloned = $cloner($original);
+        } finally {
+            TemplateManager::popPendingCloneSource();
+        }
+
+        if (\is_object($cloned)) {
             TemplateManager::copyInstanceBindings($original, $cloned);
         }
-
-        TemplateManager::$pendingCloneSource = null;
 
         return $cloned;
     }
 
     /**
-     * PHP 8.5: Copies generic bindings and validates overridden properties on clone($obj, [...]).
+     * PHP 8.5: Executes clone($object, $withProperties) with single argument evaluation,
+     * exception-safe generic binding propagation, and overridden property validation.
      *
-     * @param array<string, mixed>|null $overriddenProperties
+     * @param \Closure(mixed, mixed): mixed $cloner
      */
-    public static function cloneWith(
-        mixed $cloned,
-        mixed $original = null,
-        ?array $overriddenProperties = null,
+    public static function executeCloneWith(
+        mixed $original,
+        mixed $overriddenProperties,
+        \Closure $cloner,
         string $file = '',
         ?int $line = null,
     ): mixed {
-        $source = \is_object($original) ? $original : TemplateManager::$pendingCloneSource;
-        TemplateManager::$pendingCloneSource = null;
+        if (! \is_object($original)) {
+            return $cloner($original, $overriddenProperties);
+        }
 
-        if (! \is_object($cloned) || ! \is_object($source)) {
+        TemplateManager::pushPendingCloneSource($original);
+
+        try {
+            $cloned = $cloner($original, $overriddenProperties);
+        } finally {
+            TemplateManager::popPendingCloneSource();
+        }
+
+        if (! \is_object($cloned)) {
             return $cloned;
         }
 
-        TemplateManager::copyInstanceBindings($source, $cloned);
+        TemplateManager::copyInstanceBindings($original, $cloned);
 
-        if ($overriddenProperties !== null && $overriddenProperties !== [] && Config::isInlinePropertiesEnabled()) {
+        if (\is_array($overriddenProperties) && $overriddenProperties !== [] && self::$isEnabled && Config::isInlinePropertiesEnabled()) {
             foreach ($overriddenProperties as $propName => $propValue) {
                 $res = self::checkProperty($propValue, $cloned, (string) $propName, $file);
                 if ($res instanceof ErrorMessage) {
@@ -3030,6 +3046,38 @@ final class RuntimeTypeChecker
         }
 
         return $cloned;
+    }
+
+    /**
+     * Evaluates PHP's native increment (++) semantics without mutating the caller's slot.
+     */
+    public static function computeInc(mixed $value): mixed
+    {
+        if (\is_int($value) || \is_float($value)) {
+            return $value + 1;
+        }
+
+        $copy = $value;
+        /** @phpstan-ignore preInc.type */
+        ++$copy;
+
+        return $copy;
+    }
+
+    /**
+     * Evaluates PHP's native decrement (--) semantics without mutating the caller's slot.
+     */
+    public static function computeDec(mixed $value): mixed
+    {
+        if (\is_int($value) || \is_float($value)) {
+            return $value - 1;
+        }
+
+        $copy = $value;
+        /** @phpstan-ignore preDec.type */
+        --$copy;
+
+        return $copy;
     }
 
     /**

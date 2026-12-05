@@ -47,6 +47,11 @@ final class PathMatcher
     private static ?string $cachedLibSrcDir = null;
 
     /**
+     * Cached lowercase TypePHP CLI binary path.
+     */
+    private static ?string $cachedLibBinPath = null;
+
+    /**
      * Cache for canonicalized paths.
      *
      * @var array<string, string>
@@ -64,6 +69,7 @@ final class PathMatcher
         self::$canonicalPathCache = [];
         self::$cachedCacheDir = null;
         self::$cachedLibSrcDir = null;
+        self::$cachedLibBinPath = null;
         CacheManager::reset();
     }
 
@@ -204,6 +210,9 @@ final class PathMatcher
         if (self::$cachedLibSrcDir === null) {
             $parentDir = realpath(\dirname(__DIR__, 2));
             self::$cachedLibSrcDir = $parentDir !== false ? rtrim(self::normalizePath($parentDir), '/') . '/' : '';
+            self::$cachedLibBinPath = $parentDir !== false
+                ? strtolower(rtrim(self::normalizePath(\dirname($parentDir)), '/') . '/bin/typephp')
+                : '';
         }
 
         $libSrcDir = self::$cachedLibSrcDir;
@@ -214,6 +223,14 @@ final class PathMatcher
         $canon = self::canonicalizePath($normalizedPath);
         $lowerCanon = strtolower($canon);
         $lowerLibSrcDir = strtolower($libSrcDir);
+
+        if (
+            (self::$cachedLibBinPath !== null && self::$cachedLibBinPath !== '' && $lowerCanon === self::$cachedLibBinPath)
+            || str_ends_with($lowerCanon, '/vendor/bin/typephp')
+            || $lowerCanon === 'vendor/bin/typephp'
+        ) {
+            return true;
+        }
 
         if (str_contains($lowerLibSrcDir, '/vendor/')) {
             return str_starts_with($lowerCanon, $lowerLibSrcDir);

@@ -93,8 +93,8 @@ PHP;
 
         $transformed = $this->printer->prettyPrint($newStmts);
 
-        expect($transformed)->toContain('RuntimeTypeChecker::checkVariable($val + 1, \'positive-int\', \'val\'')
-            ->and($transformed)->toContain('RuntimeTypeChecker::checkVariable($val - 1, \'positive-int\', \'val\'')
+        expect($transformed)->toContain('RuntimeTypeChecker::checkVariable(\TypePHP\Internal\RuntimeTypeChecker::computeInc($val), \'positive-int\', \'val\'')
+            ->and($transformed)->toContain('RuntimeTypeChecker::checkVariable(\TypePHP\Internal\RuntimeTypeChecker::computeDec($val), \'positive-int\', \'val\'')
         ;
     });
 
@@ -142,7 +142,7 @@ PHP;
         ;
     });
 
-    test('transforms clone expressions into prepareClone and cloneInstance wrappers', function () {
+    test('transforms clone expressions into executeClone wrappers', function () {
         $code = <<<'PHP'
 <?php
 $copy = clone $original;
@@ -155,8 +155,8 @@ PHP;
 
         $transformed = $this->printer->prettyPrint($newStmts);
 
-        expect($transformed)->toContain('RuntimeTypeChecker::cloneInstance')
-            ->and($transformed)->toContain('RuntimeTypeChecker::prepareClone($original)')
+        expect($transformed)->toContain('RuntimeTypeChecker::executeClone($original,')
+            ->and($transformed)->toContain('clone $__typephpCloneSrc')
         ;
     });
 
@@ -398,8 +398,8 @@ PHP;
 
         expect($transformed)->toContain("RuntimeTypeChecker::checkProperty(\$className::\$staticCount + 5, \$className, 'staticCount'")
             ->and($transformed)->toContain('$__typephpTgt0 = $getObj()')
-            ->and($transformed)->toContain("RuntimeTypeChecker::checkProperty(\$__typephpTgt0::\$staticCount + 1, \$__typephpTgt0, 'staticCount'")
-            ->and($transformed)->toContain("RuntimeTypeChecker::checkProperty(\$className::\$staticCount2 - 1, \$className, 'staticCount2'")
+            ->and($transformed)->toContain("RuntimeTypeChecker::checkProperty(\\TypePHP\\Internal\\RuntimeTypeChecker::computeInc(\$__typephpTgt0::\$staticCount), \$__typephpTgt0, 'staticCount'")
+            ->and($transformed)->toContain("RuntimeTypeChecker::checkProperty(\\TypePHP\\Internal\\RuntimeTypeChecker::computeDec(\$className::\$staticCount2), \$className, 'staticCount2'")
         ;
     });
 

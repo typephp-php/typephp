@@ -1204,5 +1204,78 @@ PHP;
                 ->and($transAfterIdx)->toBe($origAfterIdx)
             ;
         });
+
+        test('preserves exact internal line numbers for multi-line generic constructor calls with multiple arguments', function () {
+            $source = <<<'PHP'
+<?php
+
+/**
+ * @template T
+ * @template U
+ */
+class Pair
+{
+    /**
+     * @param T $first
+     * @param U $second
+     */
+    public function __construct(
+        public mixed $first,
+        public mixed $second
+    ) {}
+}
+
+/**
+ * @var Pair<int, int>
+ */
+$pair = new Pair(1, 1);
+
+/**
+ * @var Pair<int, string>
+ */
+$pair = new Pair(
+    1,
+    2,
+);
+
+$afterMultiLinePair = true;
+PHP;
+
+            $transformed = StreamWrapper::transformSource($source, 'test_multiline_generic_pair.php');
+
+            $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+            $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
+
+            expect(\count($transLines))->toBe(\count($origLines));
+
+            $findLineIndex = static function (string $needle, array $lines): int {
+                foreach ($lines as $idx => $line) {
+                    if (str_contains($line, $needle)) {
+                        return $idx;
+                    }
+                }
+
+                return -1;
+            };
+
+            expect($findLineIndex('public function __construct(', $transLines))
+                ->toBe($findLineIndex('public function __construct(', $origLines))
+            ;
+            expect($findLineIndex('@var Pair<int, int>', $transLines))
+                ->toBe($findLineIndex('@var Pair<int, int>', $origLines))
+            ;
+            expect($findLineIndex('$pair = new Pair(1, 1);', $origLines))->toBe(21);
+            expect($transLines[21])->toContain("withPendingGeneric('Pair<int, int>'");
+            expect($findLineIndex('@var Pair<int, string>', $transLines))
+                ->toBe($findLineIndex('@var Pair<int, string>', $origLines))
+            ;
+            expect($transLines[26])->toContain("withPendingGeneric('Pair<int, string>'");
+            expect(trim($transLines[27]))->toBe('1,');
+            expect(trim($transLines[28]))->toBe('2');
+            expect($transLines[29])->toStartWith('),');
+            expect($findLineIndex('$afterMultiLinePair = true;', $transLines))
+                ->toBe($findLineIndex('$afterMultiLinePair = true;', $origLines))
+            ;
+        });
     });
 });
