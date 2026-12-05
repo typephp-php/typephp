@@ -138,6 +138,41 @@ function testAcceptCountableArrayAccessBox(InvariantVarianceBox $box): void
 }
 
 /**
+ * @param InvariantVarianceBox<Countable> $box
+ */
+function testAcceptInvariantCountableBox(InvariantVarianceBox $box): void
+{
+}
+
+/**
+ * @param InvariantVarianceBox<(Countable&ArrayAccess)|null> $box
+ */
+function testAcceptNullableCountableArrayAccessBox(InvariantVarianceBox $box): void
+{
+}
+
+/**
+ * @param CovariantVarianceBox<Countable&ArrayAccess> $box
+ */
+function testAcceptCovariantCountableArrayAccessBox(CovariantVarianceBox $box): void
+{
+}
+
+/**
+ * @param CovariantVarianceBox<Countable> $box
+ */
+function testAcceptCovariantCountableBox(CovariantVarianceBox $box): void
+{
+}
+
+/**
+ * @param ContravariantVarianceBox<Countable&ArrayAccess> $box
+ */
+function testAcceptContravariantCountableArrayAccessBox(ContravariantVarianceBox $box): void
+{
+}
+
+/**
  * @param InvariantVarianceBox<covariant Animal|null> $box
  */
 function testAcceptUseSiteCovariantNullableAnimalBox(InvariantVarianceBox $box): void
@@ -210,6 +245,26 @@ describe('Invariant Class Hierarchy Enforcement Inside Nullable, Union, and Inte
                 return $animalBox;
             })->toThrow(TypeError::class, 'expects ' . InvariantVarianceBox::class);
         });
+
+        test('rejects invariant intersection widening (A&B&C -> A&B and A&B -> A)', function () {
+            /** @var InvariantVarianceBox<Countable&ArrayAccess&Iterator> $wideIntersectionBox */
+            $wideIntersectionBox = new InvariantVarianceBox();
+
+            expect(fn () => testAcceptCountableArrayAccessBox($wideIntersectionBox))
+                ->toThrow(TypeError::class, 'expects ' . InvariantVarianceBox::class)
+            ;
+
+            expect(fn () => testAcceptNullableCountableArrayAccessBox($wideIntersectionBox))
+                ->toThrow(TypeError::class, 'expects ' . InvariantVarianceBox::class)
+            ;
+
+            /** @var InvariantVarianceBox<Countable&ArrayAccess> $intersectionBox */
+            $intersectionBox = new InvariantVarianceBox();
+
+            expect(fn () => testAcceptInvariantCountableBox($intersectionBox))
+                ->toThrow(TypeError::class, 'expects ' . InvariantVarianceBox::class)
+            ;
+        });
     });
 
     describe('Preserves Pragmatic Subset Widening & Explicit Covariance/Contravariance', function () {
@@ -240,9 +295,11 @@ describe('Invariant Class Hierarchy Enforcement Inside Nullable, Union, and Inte
             $strBox = new InvariantVarianceBox();
             testAcceptNullableArrayKeyBox($strBox);
 
-            /** @var InvariantVarianceBox<Countable&ArrayAccess&Iterator> $wideIntersectionBox */
-            $wideIntersectionBox = new InvariantVarianceBox();
-            testAcceptCountableArrayAccessBox($wideIntersectionBox);
+            /** @var InvariantVarianceBox<ArrayAccess&Countable> $reorderedIntersectionBox */
+            $reorderedIntersectionBox = new InvariantVarianceBox();
+            testAcceptCountableArrayAccessBox($reorderedIntersectionBox);
+            testAcceptNullableCountableArrayAccessBox($reorderedIntersectionBox);
+            testAcceptBroadUpperBoundUnionBox($reorderedIntersectionBox);
         });
 
         test('still permits class covariance under @template-covariant, use-site <covariant ?Animal>, and @template-contravariant', function () {
@@ -257,6 +314,15 @@ describe('Invariant Class Hierarchy Enforcement Inside Nullable, Union, and Inte
             /** @var ContravariantVarianceBox<?Animal> $contraAnimalBox */
             $contraAnimalBox = new ContravariantVarianceBox(static fn (?Animal $a): mixed => null);
             testAcceptContravariantDogBox($contraAnimalBox);
+
+            /** @var CovariantVarianceBox<Countable&ArrayAccess&Iterator> $covWideIntersectionBox */
+            $covWideIntersectionBox = new CovariantVarianceBox();
+            testAcceptCovariantCountableArrayAccessBox($covWideIntersectionBox);
+            testAcceptCovariantCountableBox($covWideIntersectionBox);
+
+            /** @var ContravariantVarianceBox<Countable> $contraCountableBox */
+            $contraCountableBox = new ContravariantVarianceBox(static fn (Countable $c): mixed => null);
+            testAcceptContravariantCountableArrayAccessBox($contraCountableBox);
 
             expect(true)->toBeTrue();
         });

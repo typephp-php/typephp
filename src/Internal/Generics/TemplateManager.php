@@ -3732,12 +3732,16 @@ final class TemplateManager
             return false;
         }
 
-        if ($expected instanceof IntersectionTypeNode) {
-            return self::checkExpectedIntersection($existing, $expected, $variance);
+        if ($existing instanceof IntersectionTypeNode && $expected instanceof IntersectionTypeNode) {
+            return self::checkInvariantIntersectionEquality($existing, $expected);
         }
 
         if ($existing instanceof IntersectionTypeNode) {
-            return self::checkExistingIntersection($existing, $expected, $variance);
+            return $expected instanceof IdentifierTypeNode && strtolower($expected->name) === 'object';
+        }
+
+        if ($expected instanceof IntersectionTypeNode) {
+            return false;
         }
 
         $existingStr = (string) $existing;
@@ -3962,6 +3966,63 @@ final class TemplateManager
         }
 
         return false;
+    }
+
+    private static function checkInvariantIntersectionEquality(IntersectionTypeNode $existing, IntersectionTypeNode $expected): bool
+    {
+        $existingMembers = self::flattenIntersectionMembers($existing);
+        $expectedMembers = self::flattenIntersectionMembers($expected);
+
+        foreach ($expectedMembers as $expectedMember) {
+            $matched = false;
+            foreach ($existingMembers as $existingMember) {
+                if (self::checkVariance($existingMember, $expectedMember, GenericTypeNode::VARIANCE_INVARIANT)) {
+                    $matched = true;
+
+                    break;
+                }
+            }
+
+            if (! $matched) {
+                return false;
+            }
+        }
+
+        foreach ($existingMembers as $existingMember) {
+            $matched = false;
+            foreach ($expectedMembers as $expectedMember) {
+                if (self::checkVariance($existingMember, $expectedMember, GenericTypeNode::VARIANCE_INVARIANT)) {
+                    $matched = true;
+
+                    break;
+                }
+            }
+
+            if (! $matched) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @return list<TypeNode>
+     */
+    private static function flattenIntersectionMembers(IntersectionTypeNode $node): array
+    {
+        $members = [];
+        foreach ($node->types as $member) {
+            if ($member instanceof IntersectionTypeNode) {
+                foreach (self::flattenIntersectionMembers($member) as $nested) {
+                    $members[] = $nested;
+                }
+            } else {
+                $members[] = $member;
+            }
+        }
+
+        return $members;
     }
 
     private static function checkNestedGenericVariance(GenericTypeNode $existing, GenericTypeNode $expected): bool

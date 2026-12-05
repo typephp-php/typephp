@@ -114,6 +114,17 @@ class TypeSetHolder
     public array $items = [];
 }
 
+/**
+ * @template-covariant T
+ */
+class CovariantTypeSetHolder
+{
+    /**
+     * @var array<int, T>
+     */
+    public array $items = [];
+}
+
 describe('Complex Union, Intersection, and DNF Subtyping Guarantees', function () {
     describe('Union Subset Assignability', function () {
         test('allows assigning subset class union into superset class union (Dog|Cat into Dog|Cat|Bird)', function () {
@@ -171,15 +182,33 @@ describe('Complex Union, Intersection, and DNF Subtyping Guarantees', function (
             expect($expected)->toBeInstanceOf(TripleInterfaceObject::class);
         });
 
-        test('allows generic container of triple-interface objects into container expecting double-interface intersection', function () {
+        test('allows covariant generic container of triple-interface objects into container expecting double-interface intersection', function () {
+            /** @var CovariantTypeSetHolder<Countable&ArrayAccess> $container */
+            $container = new CovariantTypeSetHolder();
+
+            /** @var CovariantTypeSetHolder<Countable&ArrayAccess&Iterator> $tripleContainer */
+            $tripleContainer = new CovariantTypeSetHolder();
+
+            $container = $tripleContainer;
+            expect($container)->toBe($tripleContainer);
+        });
+
+        test('rejects invariant generic container of triple-interface objects into double-interface intersection while allowing reordered exact match', function () {
             /** @var TypeSetHolder<Countable&ArrayAccess> $container */
             $container = new TypeSetHolder();
+
+            /** @var TypeSetHolder<ArrayAccess&Countable> $reorderedContainer */
+            $reorderedContainer = new TypeSetHolder();
+
+            $container = $reorderedContainer;
+            expect($container)->toBe($reorderedContainer);
 
             /** @var TypeSetHolder<Countable&ArrayAccess&Iterator> $tripleContainer */
             $tripleContainer = new TypeSetHolder();
 
-            $container = $tripleContainer;
-            expect($container)->toBe($tripleContainer);
+            expect(function () use (&$container, $tripleContainer) {
+                $container = $tripleContainer;
+            })->toThrow(TypeError::class);
         });
 
         test('strictly rejects object missing one required interface of the intersection', function () {
@@ -198,15 +227,33 @@ describe('Complex Union, Intersection, and DNF Subtyping Guarantees', function (
             expect($dnfTarget)->toBeInstanceOf(TripleInterfaceObject::class);
         });
 
-        test('allows generic container of triple-interface objects into container expecting DNF union', function () {
+        test('allows covariant generic container of triple-interface objects into container expecting DNF union', function () {
+            /** @var CovariantTypeSetHolder<(Countable&ArrayAccess)|(Iterator&Countable)> $dnfContainer */
+            $dnfContainer = new CovariantTypeSetHolder();
+
+            /** @var CovariantTypeSetHolder<Countable&ArrayAccess&Iterator> $tripleContainer */
+            $tripleContainer = new CovariantTypeSetHolder();
+
+            $dnfContainer = $tripleContainer;
+            expect($dnfContainer)->toBe($tripleContainer);
+        });
+
+        test('allows exact intersection branch into invariant DNF union while rejecting strict intersection subtype', function () {
             /** @var TypeSetHolder<(Countable&ArrayAccess)|(Iterator&Countable)> $dnfContainer */
             $dnfContainer = new TypeSetHolder();
+
+            /** @var TypeSetHolder<Countable&ArrayAccess> $exactBranchContainer */
+            $exactBranchContainer = new TypeSetHolder();
+
+            $dnfContainer = $exactBranchContainer;
+            expect($dnfContainer)->toBe($exactBranchContainer);
 
             /** @var TypeSetHolder<Countable&ArrayAccess&Iterator> $tripleContainer */
             $tripleContainer = new TypeSetHolder();
 
-            $dnfContainer = $tripleContainer;
-            expect($dnfContainer)->toBe($tripleContainer);
+            expect(function () use (&$dnfContainer, $tripleContainer) {
+                $dnfContainer = $tripleContainer;
+            })->toThrow(TypeError::class);
         });
 
         test('strictly rejects object failing all branches of the DNF union', function () {
