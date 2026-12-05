@@ -25,6 +25,7 @@ use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
+use TypePHP\Internal\Docblock\DocblockParser;
 
 /**
  * @internal Recursively substitutes template placeholders (like T) with their bound concrete types (like int).
@@ -43,7 +44,10 @@ final class TemplateSubstitutor
             return $node;
         }
 
-        return self::substituteNode($node, $boundTemplates, $declaredTemplates, []);
+        /** @var array<int, IdentifierTypeNode> $recursiveMemo */
+        $recursiveMemo = [];
+
+        return self::substituteNode($node, $boundTemplates, $declaredTemplates, [], $recursiveMemo);
     }
 
     /**
@@ -143,41 +147,43 @@ final class TemplateSubstitutor
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
     private static function substituteNode(
         TypeNode $node,
         array $boundTemplates,
         array $declaredTemplates,
-        array $visited
+        array $visited,
+        array &$recursiveMemo
     ): TypeNode {
         if ($node instanceof IdentifierTypeNode) {
-            return self::substituteIdentifier($node, $boundTemplates, $declaredTemplates, $visited);
+            return self::substituteIdentifier($node, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }
 
         if ($node instanceof CallableTypeNode) {
-            return self::substituteCallable($node, $boundTemplates, $declaredTemplates, $visited);
+            return self::substituteCallable($node, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }
 
         if ($node instanceof ConditionalTypeNode) {
-            return self::substituteConditional($node, $boundTemplates, $declaredTemplates, $visited);
+            return self::substituteConditional($node, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }
 
         if ($node instanceof ConditionalTypeForParameterNode) {
-            return self::substituteParameterConditional($node, $boundTemplates, $declaredTemplates, $visited);
+            return self::substituteParameterConditional($node, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }
 
         if ($node instanceof ArrayTypeNode) {
-            $inner = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited);
+            $inner = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
 
             return $inner === $node->type ? $node : new ArrayTypeNode($inner);
         }
 
         if ($node instanceof GenericTypeNode) {
-            return self::substituteGeneric($node, $boundTemplates, $declaredTemplates, $visited);
+            return self::substituteGeneric($node, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }
 
         if ($node instanceof NullableTypeNode) {
-            $inner = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited);
+            $inner = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
 
             return $inner === $node->type ? $node : new NullableTypeNode($inner);
         }
@@ -186,7 +192,7 @@ final class TemplateSubstitutor
             $types = [];
             $changed = false;
             foreach ($node->types as $t) {
-                $sub = self::substituteNode($t, $boundTemplates, $declaredTemplates, $visited);
+                $sub = self::substituteNode($t, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
                 if ($sub !== $t) {
                     $changed = true;
                 }
@@ -200,7 +206,7 @@ final class TemplateSubstitutor
             $types = [];
             $changed = false;
             foreach ($node->types as $t) {
-                $sub = self::substituteNode($t, $boundTemplates, $declaredTemplates, $visited);
+                $sub = self::substituteNode($t, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
                 if ($sub !== $t) {
                     $changed = true;
                 }
@@ -211,15 +217,15 @@ final class TemplateSubstitutor
         }
 
         if ($node instanceof ArrayShapeNode) {
-            return self::substituteArrayShape($node, $boundTemplates, $declaredTemplates, $visited);
+            return self::substituteArrayShape($node, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }
 
         if ($node instanceof ObjectShapeNode) {
-            return self::substituteObjectShape($node, $boundTemplates, $declaredTemplates, $visited);
+            return self::substituteObjectShape($node, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }
 
         if ($node instanceof OffsetAccessTypeNode) {
-            return self::substituteOffsetAccess($node, $boundTemplates, $declaredTemplates, $visited);
+            return self::substituteOffsetAccess($node, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }
 
         return $node;
@@ -229,15 +235,43 @@ final class TemplateSubstitutor
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
     private static function substituteIdentifier(
         IdentifierTypeNode $node,
         array $boundTemplates,
         array $declaredTemplates,
-        array $visited
+        array $visited,
+        array &$recursiveMemo
     ): TypeNode {
         if (isset($boundTemplates[$node->name])) {
             return $boundTemplates[$node->name];
+        }
+
+        $recursiveTarget = $node->getAttribute('typephp_recursive_alias');
+        if ($recursiveTarget instanceof TypeNode) {
+            $allTemplateKeys = $declaredTemplates === []
+                ? $boundTemplates
+                : ($boundTemplates === [] ? $declaredTemplates : [...$declaredTemplates, ...$boundTemplates]);
+
+            if (! DocblockParser::typeReferencesTemplate($recursiveTarget, $allTemplateKeys)) {
+                return $node;
+            }
+
+            $targetId = spl_object_id($recursiveTarget);
+            if (isset($recursiveMemo[$targetId])) {
+                return $recursiveMemo[$targetId];
+            }
+
+            $placeholder = new IdentifierTypeNode($node->name);
+            $placeholder->setAttribute('typephp_recursive_alias_name', $node->getAttribute('typephp_recursive_alias_name') ?? $node->name);
+            $placeholder->setAttribute('typephp_resolved', true);
+            $recursiveMemo[$targetId] = $placeholder;
+
+            $substitutedTarget = self::substituteNode($recursiveTarget, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
+            $placeholder->setAttribute('typephp_recursive_alias', $substitutedTarget);
+
+            return $placeholder;
         }
 
         if (isset($declaredTemplates[$node->name])) {
@@ -249,7 +283,7 @@ final class TemplateSubstitutor
             $templateTag = $declaredTemplates[$node->name];
             $fallback = $templateTag->default ?? $templateTag->bound ?? new IdentifierTypeNode('mixed');
 
-            return self::substituteNode($fallback, $boundTemplates, $declaredTemplates, $visited);
+            return self::substituteNode($fallback, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }
 
         return $node;
@@ -259,12 +293,14 @@ final class TemplateSubstitutor
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
     private static function substituteCallable(
         CallableTypeNode $node,
         array $boundTemplates,
         array $declaredTemplates,
-        array $visited
+        array $visited,
+        array &$recursiveMemo
     ): CallableTypeNode {
         $localTemplateNames = [];
         foreach ($node->templateTypes as $tTag) {
@@ -279,7 +315,7 @@ final class TemplateSubstitutor
         $parameters = [];
         foreach ($node->parameters as $param) {
             $parameters[] = new CallableTypeParameterNode(
-                self::substituteNode($param->type, $boundTemplates, $effectiveDeclared, $visited),
+                self::substituteNode($param->type, $boundTemplates, $effectiveDeclared, $visited, $recursiveMemo),
                 $param->isReference,
                 $param->isVariadic,
                 $param->parameterName,
@@ -287,7 +323,7 @@ final class TemplateSubstitutor
             );
         }
 
-        $returnType = self::substituteNode($node->returnType, $boundTemplates, $effectiveDeclared, $visited);
+        $returnType = self::substituteNode($node->returnType, $boundTemplates, $effectiveDeclared, $visited, $recursiveMemo);
 
         return new CallableTypeNode(
             $node->identifier,
@@ -301,18 +337,20 @@ final class TemplateSubstitutor
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
     private static function substituteConditional(
         ConditionalTypeNode $node,
         array $boundTemplates,
         array $declaredTemplates,
-        array $visited
+        array $visited,
+        array &$recursiveMemo
     ): ConditionalTypeNode {
         return new ConditionalTypeNode(
-            self::substituteNode($node->subjectType, $boundTemplates, $declaredTemplates, $visited),
-            self::substituteNode($node->targetType, $boundTemplates, $declaredTemplates, $visited),
-            self::substituteNode($node->if, $boundTemplates, $declaredTemplates, $visited),
-            self::substituteNode($node->else, $boundTemplates, $declaredTemplates, $visited),
+            self::substituteNode($node->subjectType, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo),
+            self::substituteNode($node->targetType, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo),
+            self::substituteNode($node->if, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo),
+            self::substituteNode($node->else, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo),
             $node->negated
         );
     }
@@ -321,18 +359,20 @@ final class TemplateSubstitutor
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
     private static function substituteParameterConditional(
         ConditionalTypeForParameterNode $node,
         array $boundTemplates,
         array $declaredTemplates,
-        array $visited
+        array $visited,
+        array &$recursiveMemo
     ): ConditionalTypeForParameterNode {
         return new ConditionalTypeForParameterNode(
             $node->parameterName,
-            self::substituteNode($node->targetType, $boundTemplates, $declaredTemplates, $visited),
-            self::substituteNode($node->if, $boundTemplates, $declaredTemplates, $visited),
-            self::substituteNode($node->else, $boundTemplates, $declaredTemplates, $visited),
+            self::substituteNode($node->targetType, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo),
+            self::substituteNode($node->if, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo),
+            self::substituteNode($node->else, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo),
             $node->negated
         );
     }
@@ -341,18 +381,20 @@ final class TemplateSubstitutor
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
     private static function substituteGeneric(
         GenericTypeNode $node,
         array $boundTemplates,
         array $declaredTemplates,
-        array $visited
+        array $visited,
+        array &$recursiveMemo
     ): GenericTypeNode {
-        $type = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited);
+        $type = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         $changed = ($type !== $node->type);
         $genericTypes = [];
         foreach ($node->genericTypes as $gt) {
-            $sub = self::substituteNode($gt, $boundTemplates, $declaredTemplates, $visited);
+            $sub = self::substituteNode($gt, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
             if ($sub !== $gt) {
                 $changed = true;
             }
@@ -374,28 +416,30 @@ final class TemplateSubstitutor
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
     private static function substituteArrayShape(
         ArrayShapeNode $node,
         array $boundTemplates,
         array $declaredTemplates,
-        array $visited
+        array $visited,
+        array &$recursiveMemo
     ): ArrayShapeNode {
         $newItems = [];
         foreach ($node->items as $item) {
             $newItems[] = new ArrayShapeItemNode(
                 $item->keyName,
                 $item->optional,
-                self::substituteNode($item->valueType, $boundTemplates, $declaredTemplates, $visited)
+                self::substituteNode($item->valueType, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo)
             );
         }
 
         $newUnsealed = null;
         if ($node->unsealedType !== null) {
             $unsealedKey = $node->unsealedType->keyType !== null
-                ? self::substituteNode($node->unsealedType->keyType, $boundTemplates, $declaredTemplates, $visited)
+                ? self::substituteNode($node->unsealedType->keyType, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo)
                 : null;
-            $unsealedVal = self::substituteNode($node->unsealedType->valueType, $boundTemplates, $declaredTemplates, $visited);
+            $unsealedVal = self::substituteNode($node->unsealedType->valueType, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
             $newUnsealed = new ArrayShapeUnsealedTypeNode($unsealedVal, $unsealedKey);
         }
 
@@ -410,19 +454,21 @@ final class TemplateSubstitutor
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
     private static function substituteObjectShape(
         ObjectShapeNode $node,
         array $boundTemplates,
         array $declaredTemplates,
-        array $visited
+        array $visited,
+        array &$recursiveMemo
     ): ObjectShapeNode {
         $newItems = [];
         foreach ($node->items as $item) {
             $newItems[] = new ObjectShapeItemNode(
                 $item->keyName,
                 $item->optional,
-                self::substituteNode($item->valueType, $boundTemplates, $declaredTemplates, $visited)
+                self::substituteNode($item->valueType, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo)
             );
         }
 
@@ -433,15 +479,17 @@ final class TemplateSubstitutor
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
     private static function substituteOffsetAccess(
         OffsetAccessTypeNode $node,
         array $boundTemplates,
         array $declaredTemplates,
-        array $visited
+        array $visited,
+        array &$recursiveMemo
     ): TypeNode {
-        $baseType = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited);
-        $offsetType = self::substituteNode($node->offset, $boundTemplates, $declaredTemplates, $visited);
+        $baseType = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
+        $offsetType = self::substituteNode($node->offset, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
 
         if ($baseType instanceof ArrayShapeNode) {
             $offsetKey = null;

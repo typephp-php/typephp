@@ -20,6 +20,7 @@ use PHPStan\PhpDocParser\Ast\Type\CallableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\InvalidTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
@@ -29,6 +30,7 @@ use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\GenericTypeAlias;
 use TypePHP\Internal\Io\StreamWrapper;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
@@ -100,7 +102,7 @@ final class ContractVisitor extends NodeVisitorAbstract
     /**
      * In-memory cache of class-level aliases resolved from AST without invoking PHP autoloading.
      *
-     * @var array<string, array<string, TypeNode>>
+     * @var array<string, array<string, TypeNode|GenericTypeAlias>>
      */
     private static array $astClassAliasesCache = [];
 
@@ -115,7 +117,7 @@ final class ContractVisitor extends NodeVisitorAbstract
     private array $localClassPropertyTypes = [];
 
     /**
-     * @var array<string, array<string, TypeNode>>
+     * @var array<string, array<string, TypeNode|GenericTypeAlias>>
      */
     private array $localClassAliases = [];
 
@@ -124,7 +126,7 @@ final class ContractVisitor extends NodeVisitorAbstract
     private string $currentNamespace = '';
 
     /**
-     * @var list<array{name: ?string, isAnonymous: bool, hasInheritance: bool, hasRealInheritance: bool, hasPropertyWithDoc: bool, isReadonly: bool, isFinal: bool, hasTemplates: bool, isTrait?: bool, aliases?: array<string, TypeNode>, templates?: array<string, TemplateTagValueNode>, unannotatedProps?: array<string, true>}>
+     * @var list<array{name: ?string, isAnonymous: bool, hasInheritance: bool, hasRealInheritance: bool, hasPropertyWithDoc: bool, isReadonly: bool, isFinal: bool, hasTemplates: bool, isTrait?: bool, aliases?: array<string, TypeNode|GenericTypeAlias>, templates?: array<string, TemplateTagValueNode>, unannotatedProps?: array<string, true>}>
      */
     private array $classStack = [];
 
@@ -1307,14 +1309,14 @@ final class ContractVisitor extends NodeVisitorAbstract
      * Extracts class-level and inherited @phpstan-type / @psalm-type / @phpstan-import-type aliases at AST transform time
      * without invoking PHP's autoloader/compiler.
      *
-     * @return array<string, TypeNode>
+     * @return array<string, TypeNode|GenericTypeAlias>
      */
     private function extractClassLikeAliases(
         Node\Stmt\Class_|Node\Stmt\Interface_|Node\Stmt\Trait_|Node\Stmt\Enum_ $node,
         ?\PhpParser\Comment\Doc $doc,
         ?string $typeName
     ): array {
-        /** @var array<string, TypeNode> $aliases */
+        /** @var array<string, TypeNode|GenericTypeAlias> $aliases */
         $aliases = [];
         $visited = $typeName !== null ? [$typeName => true] : [];
 
@@ -1367,9 +1369,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
-        foreach ($aliases as $aName => $aType) {
-            $aliases[$aName] = DocblockParser::substituteAliases($aType, $aliases, [$aName => true]);
-        }
+        $aliases = self::finalizeAstAliases($aliases);
 
         if ($typeName !== null && $aliases !== []) {
             $this->localClassAliases[$typeName] = $aliases;
@@ -1379,7 +1379,7 @@ final class ContractVisitor extends NodeVisitorAbstract
     }
 
     /**
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, true> $visited
      */
     private function collectAliasesFromPhpDocInFile(
@@ -1390,14 +1390,14 @@ final class ContractVisitor extends NodeVisitorAbstract
         array $visited
     ): void {
         foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
-            if ($tag->value instanceof TypeAliasTagValueNode) {
-                $aliases[$tag->value->alias] = $tag->value->type;
+            if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
+                $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
             }
         }
 
         foreach ($phpDocNode->getTagsByName('@phpstan-type') as $tag) {
-            if ($tag->value instanceof TypeAliasTagValueNode) {
-                $aliases[$tag->value->alias] = $tag->value->type;
+            if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
+                $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
             }
         }
 
@@ -1428,10 +1428,10 @@ final class ContractVisitor extends NodeVisitorAbstract
     /**
      * Resolves class-level aliases for an FQCN without invoking PHP autoloading/compilation.
      *
-     * @param array<string, array<string, TypeNode>> $localClassAliases
+     * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
      * @param array<string, true> $visited
      *
-     * @return array<string, TypeNode>
+     * @return array<string, TypeNode|GenericTypeAlias>
      */
     public static function resolveClassAliasesNoAutoload(
         string $fqcn,
@@ -1540,10 +1540,10 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     /**
      * @param array<Node\Stmt> $stmts
-     * @param array<string, array<string, TypeNode>> $localClassAliases
+     * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
      * @param array<string, true> $visited
      *
-     * @return array<string, TypeNode>
+     * @return array<string, TypeNode|GenericTypeAlias>
      */
     private static function extractTargetClassAliasesFromStmts(
         array $stmts,
@@ -1571,10 +1571,10 @@ final class ContractVisitor extends NodeVisitorAbstract
     /**
      * @param array<Node\Stmt> $stmts
      * @param array<string, string> $imports
-     * @param array<string, array<string, TypeNode>> $localClassAliases
+     * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
      * @param array<string, true> $visited
      *
-     * @return array<string, TypeNode>|null
+     * @return array<string, TypeNode|GenericTypeAlias>|null
      */
     private static function scanClassLikesForAliases(
         array $stmts,
@@ -1653,23 +1653,16 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
             }
 
-            foreach ($aliases as $aName => $aType) {
-                $substituted = DocblockParser::substituteAliases($aType, $aliases, [$aName => true]);
-                $aliases[$aName] = $filePath !== ''
-                    ? SpecialTypeResolver::resolveForFile($substituted, $filePath, $namespace, false)
-                    : $substituted;
-            }
-
-            return $aliases;
+            return self::finalizeAstAliases($aliases, $filePath, $namespace);
         }
 
         return null;
     }
 
     /**
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, string> $imports
-     * @param array<string, array<string, TypeNode>> $localClassAliases
+     * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
      * @param array<string, true> $visited
      */
     private static function collectRawAliasesFromAstDoc(
@@ -1682,14 +1675,14 @@ final class ContractVisitor extends NodeVisitorAbstract
         array $visited
     ): void {
         foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
-            if ($tag->value instanceof TypeAliasTagValueNode) {
-                $aliases[$tag->value->alias] = $tag->value->type;
+            if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
+                $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
             }
         }
 
         foreach ($phpDocNode->getTagsByName('@phpstan-type') as $tag) {
-            if ($tag->value instanceof TypeAliasTagValueNode) {
-                $aliases[$tag->value->alias] = $tag->value->type;
+            if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
+                $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
             }
         }
 
@@ -1719,10 +1712,82 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         if ($filePath !== '') {
+            /** @var array<string, true> $allAliasNames */
+            $allAliasNames = [];
+            foreach (array_keys($aliases) as $k) {
+                $allAliasNames[$k] = true;
+            }
+
             foreach ($aliases as $aName => $aType) {
-                $aliases[$aName] = SpecialTypeResolver::resolveForFile($aType, $filePath, $namespace, false);
+                if ($aType instanceof GenericTypeAlias) {
+                    $localTemplateNames = [];
+                    foreach ($aType->templateTypes as $tTag) {
+                        $localTemplateNames[$tTag->name] = true;
+                    }
+                    $ignoredForBody = [...$allAliasNames, ...$localTemplateNames];
+                    $resolvedTemplates = [];
+                    $declaredSoFar = [];
+                    foreach ($aType->templateTypes as $tTag) {
+                        $ignoredForParam = [...$allAliasNames, ...$declaredSoFar, $tTag->name => true];
+                        $bound = $tTag->bound !== null ? SpecialTypeResolver::resolveForFile($tTag->bound, $filePath, $namespace, false, $ignoredForParam) : null;
+                        $default = $tTag->default !== null ? SpecialTypeResolver::resolveForFile($tTag->default, $filePath, $namespace, false, $ignoredForParam) : null;
+                        $lowerBound = $tTag->lowerBound !== null ? SpecialTypeResolver::resolveForFile($tTag->lowerBound, $filePath, $namespace, false, $ignoredForParam) : null;
+                        $declaredSoFar[$tTag->name] = true;
+                        $resolvedTemplates[] = new TemplateTagValueNode($tTag->name, $bound, $tTag->description, $default, $lowerBound);
+                    }
+                    $resolvedBody = SpecialTypeResolver::resolveForFile($aType->type, $filePath, $namespace, false, $ignoredForBody);
+                    $aliases[$aName] = new GenericTypeAlias($resolvedBody, $resolvedTemplates, $aType->originalName ?? $aName);
+                } else {
+                    $aliases[$aName] = SpecialTypeResolver::resolveForFile($aType, $filePath, $namespace, false);
+                }
             }
         }
+    }
+
+    /**
+     * Wires generic alias scopes, expands plain aliases, and pre-expands plain references
+     * inside generic alias bodies while preserving local template parameters.
+     *
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    private static function finalizeAstAliases(array $aliases, string $filePath = '', string $namespace = ''): array
+    {
+        DocblockExtractor::wireGenericAliasScopes($aliases);
+
+        /** @var array<string, TypeNode> $plainScopeAliases */
+        $plainScopeAliases = [];
+        foreach ($aliases as $aName => $aType) {
+            if ($aType instanceof TypeNode) {
+                $plainScopeAliases[$aName] = $aType;
+            }
+        }
+
+        foreach ($aliases as $aName => $aType) {
+            if ($aType instanceof GenericTypeAlias) {
+                $localTemplateNames = [];
+                foreach ($aType->templateTypes as $tTag) {
+                    $localTemplateNames[$tTag->name] = true;
+                }
+                $scopedPlain = array_diff_key($plainScopeAliases, $localTemplateNames);
+                if ($scopedPlain !== []) {
+                    $expandedBody = DocblockParser::substituteAliases($aType->type, $scopedPlain, [$aName => true]);
+                    $aliases[$aName] = new GenericTypeAlias($expandedBody, $aType->templateTypes, $aType->originalName ?? $aName);
+                }
+
+                continue;
+            }
+
+            $substituted = DocblockParser::substituteAliases($aType, $aliases, [$aName => true]);
+            $aliases[$aName] = $filePath !== ''
+                ? SpecialTypeResolver::resolveForFile($substituted, $filePath, $namespace, false)
+                : $substituted;
+        }
+
+        DocblockExtractor::wireGenericAliasScopes($aliases);
+
+        return $aliases;
     }
 
     /**

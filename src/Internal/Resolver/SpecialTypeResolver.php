@@ -232,11 +232,16 @@ final class SpecialTypeResolver
      * Recursively resolves special type identifiers in a TypeNode AST using Reflection context.
      *
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|string $context
+     * @param array<string, true> $ignoredTemplates
      */
-    public static function resolve(TypeNode $node, \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context, ?object $thisObj = null): TypeNode
-    {
+    public static function resolve(
+        TypeNode $node,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context,
+        ?object $thisObj = null,
+        array $ignoredTemplates = []
+    ): TypeNode {
         if ($node instanceof IdentifierTypeNode) {
-            if ($node->getAttribute(self::RESOLVED_ATTRIBUTE) === true) {
+            if ($node->getAttribute(self::RESOLVED_ATTRIBUTE) === true || isset($ignoredTemplates[$node->name])) {
                 return $node;
             }
 
@@ -253,22 +258,24 @@ final class SpecialTypeResolver
             ? $ref->getDeclaringClass()->getName()
             : ($ref instanceof \ReflectionClass ? $ref->getName() : null);
 
-        return self::resolveWithContext($node, $ref, $declaringClass, $context, $thisObj);
+        return self::resolveWithContext($node, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
     }
 
     /**
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod $ref
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|string $context
+     * @param array<string, true> $ignoredTemplates
      */
     private static function resolveWithContext(
         TypeNode $node,
         \ReflectionClass|\ReflectionFunction|\ReflectionMethod $ref,
         ?string $declaringClass,
         \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context,
-        ?object $thisObj = null
+        ?object $thisObj = null,
+        array $ignoredTemplates = []
     ): TypeNode {
         if ($node instanceof IdentifierTypeNode) {
-            if ($node->getAttribute(self::RESOLVED_ATTRIBUTE) === true) {
+            if ($node->getAttribute(self::RESOLVED_ATTRIBUTE) === true || isset($ignoredTemplates[$node->name])) {
                 return $node;
             }
 
@@ -302,11 +309,11 @@ final class SpecialTypeResolver
         }
 
         if ($node instanceof GenericTypeNode) {
-            $genericType = self::resolveWithContext($node->type, $ref, $declaringClass, $context, $thisObj);
+            $genericType = self::resolveWithContext($node->type, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
             $changed = ($genericType !== $node->type);
             $innerTypes = [];
             foreach ($node->genericTypes as $gt) {
-                $resGt = self::resolveWithContext($gt, $ref, $declaringClass, $context, $thisObj);
+                $resGt = self::resolveWithContext($gt, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
                 if ($resGt !== $gt) {
                     $changed = true;
                 }
@@ -325,27 +332,27 @@ final class SpecialTypeResolver
         }
 
         if ($node instanceof OffsetAccessTypeNode) {
-            return self::resolveOffsetAccess($node, $context, $thisObj);
+            return self::resolveOffsetAccess($node, $context, $thisObj, $ignoredTemplates);
         }
 
         if ($node instanceof ArrayShapeNode) {
-            return self::resolveArrayShape($node, $context, $thisObj);
+            return self::resolveArrayShape($node, $context, $thisObj, $ignoredTemplates);
         }
 
         if ($node instanceof ObjectShapeNode) {
-            return self::resolveObjectShape($node, $context, $thisObj);
+            return self::resolveObjectShape($node, $context, $thisObj, $ignoredTemplates);
         }
 
         if ($node instanceof CallableTypeNode) {
-            return self::resolveCallable($node, $context, $thisObj);
+            return self::resolveCallable($node, $context, $thisObj, $ignoredTemplates);
         }
 
         if ($node instanceof ConditionalTypeNode) {
             return new ConditionalTypeNode(
-                self::resolveWithContext($node->subjectType, $ref, $declaringClass, $context, $thisObj),
-                self::resolveWithContext($node->targetType, $ref, $declaringClass, $context, $thisObj),
-                self::resolveWithContext($node->if, $ref, $declaringClass, $context, $thisObj),
-                self::resolveWithContext($node->else, $ref, $declaringClass, $context, $thisObj),
+                self::resolveWithContext($node->subjectType, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates),
+                self::resolveWithContext($node->targetType, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates),
+                self::resolveWithContext($node->if, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates),
+                self::resolveWithContext($node->else, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates),
                 $node->negated
             );
         }
@@ -353,21 +360,21 @@ final class SpecialTypeResolver
         if ($node instanceof ConditionalTypeForParameterNode) {
             return new ConditionalTypeForParameterNode(
                 $node->parameterName,
-                self::resolveWithContext($node->targetType, $ref, $declaringClass, $context, $thisObj),
-                self::resolveWithContext($node->if, $ref, $declaringClass, $context, $thisObj),
-                self::resolveWithContext($node->else, $ref, $declaringClass, $context, $thisObj),
+                self::resolveWithContext($node->targetType, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates),
+                self::resolveWithContext($node->if, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates),
+                self::resolveWithContext($node->else, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates),
                 $node->negated
             );
         }
 
         if ($node instanceof NullableTypeNode) {
-            $resInner = self::resolveWithContext($node->type, $ref, $declaringClass, $context, $thisObj);
+            $resInner = self::resolveWithContext($node->type, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
 
             return $resInner === $node->type ? $node : new NullableTypeNode($resInner);
         }
 
         if ($node instanceof ArrayTypeNode) {
-            $resInner = self::resolveWithContext($node->type, $ref, $declaringClass, $context, $thisObj);
+            $resInner = self::resolveWithContext($node->type, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
 
             return $resInner === $node->type ? $node : new ArrayTypeNode($resInner);
         }
@@ -376,7 +383,7 @@ final class SpecialTypeResolver
             $types = [];
             $changed = false;
             foreach ($node->types as $t) {
-                $resT = self::resolveWithContext($t, $ref, $declaringClass, $context, $thisObj);
+                $resT = self::resolveWithContext($t, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
                 if ($resT !== $t) {
                     $changed = true;
                 }
@@ -390,7 +397,7 @@ final class SpecialTypeResolver
             $types = [];
             $changed = false;
             foreach ($node->types as $t) {
-                $resT = self::resolveWithContext($t, $ref, $declaringClass, $context, $thisObj);
+                $resT = self::resolveWithContext($t, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
                 if ($resT !== $t) {
                     $changed = true;
                 }
@@ -405,9 +412,16 @@ final class SpecialTypeResolver
 
     /**
      * Recursively resolves type identifiers in a TypeNode AST using file context (use imports and namespace).
+     *
+     * @param array<string, true> $ignoredTemplates
      */
-    public static function resolveForFile(TypeNode $node, string $file, ?string $namespace = null, bool $autoload = true): TypeNode
-    {
+    public static function resolveForFile(
+        TypeNode $node,
+        string $file,
+        ?string $namespace = null,
+        bool $autoload = true,
+        array $ignoredTemplates = []
+    ): TypeNode {
         $file = str_replace('\\', '/', $file);
 
         if ($node instanceof ThisTypeNode) {
@@ -415,7 +429,7 @@ final class SpecialTypeResolver
         }
 
         if ($node instanceof IdentifierTypeNode) {
-            if ($node->getAttribute(self::RESOLVED_ATTRIBUTE) === true) {
+            if ($node->getAttribute(self::RESOLVED_ATTRIBUTE) === true || isset($ignoredTemplates[$node->name])) {
                 return clone $node;
             }
 
@@ -462,10 +476,10 @@ final class SpecialTypeResolver
         }
 
         if ($node instanceof GenericTypeNode) {
-            $genericType = self::resolveForFile($node->type, $file, $namespace, $autoload);
+            $genericType = self::resolveForFile($node->type, $file, $namespace, $autoload, $ignoredTemplates);
             $innerTypes = [];
             foreach ($node->genericTypes as $gt) {
-                $innerTypes[] = self::resolveForFile($gt, $file, $namespace, $autoload);
+                $innerTypes[] = self::resolveForFile($gt, $file, $namespace, $autoload, $ignoredTemplates);
             }
 
             return new GenericTypeNode(
@@ -476,27 +490,27 @@ final class SpecialTypeResolver
         }
 
         if ($node instanceof OffsetAccessTypeNode) {
-            return self::resolveOffsetAccessForFile($node, $file, $namespace, $autoload);
+            return self::resolveOffsetAccessForFile($node, $file, $namespace, $autoload, $ignoredTemplates);
         }
 
         if ($node instanceof ArrayShapeNode) {
-            return self::resolveArrayShapeForFile($node, $file, $namespace, $autoload);
+            return self::resolveArrayShapeForFile($node, $file, $namespace, $autoload, $ignoredTemplates);
         }
 
         if ($node instanceof ObjectShapeNode) {
-            return self::resolveObjectShapeForFile($node, $file, $namespace, $autoload);
+            return self::resolveObjectShapeForFile($node, $file, $namespace, $autoload, $ignoredTemplates);
         }
 
         if ($node instanceof CallableTypeNode) {
-            return self::resolveCallableForFile($node, $file, $namespace, $autoload);
+            return self::resolveCallableForFile($node, $file, $namespace, $autoload, $ignoredTemplates);
         }
 
         if ($node instanceof ConditionalTypeNode) {
             return new ConditionalTypeNode(
-                self::resolveForFile($node->subjectType, $file, $namespace, $autoload),
-                self::resolveForFile($node->targetType, $file, $namespace, $autoload),
-                self::resolveForFile($node->if, $file, $namespace, $autoload),
-                self::resolveForFile($node->else, $file, $namespace, $autoload),
+                self::resolveForFile($node->subjectType, $file, $namespace, $autoload, $ignoredTemplates),
+                self::resolveForFile($node->targetType, $file, $namespace, $autoload, $ignoredTemplates),
+                self::resolveForFile($node->if, $file, $namespace, $autoload, $ignoredTemplates),
+                self::resolveForFile($node->else, $file, $namespace, $autoload, $ignoredTemplates),
                 $node->negated
             );
         }
@@ -504,25 +518,25 @@ final class SpecialTypeResolver
         if ($node instanceof ConditionalTypeForParameterNode) {
             return new ConditionalTypeForParameterNode(
                 $node->parameterName,
-                self::resolveForFile($node->targetType, $file, $namespace, $autoload),
-                self::resolveForFile($node->if, $file, $namespace, $autoload),
-                self::resolveForFile($node->else, $file, $namespace, $autoload),
+                self::resolveForFile($node->targetType, $file, $namespace, $autoload, $ignoredTemplates),
+                self::resolveForFile($node->if, $file, $namespace, $autoload, $ignoredTemplates),
+                self::resolveForFile($node->else, $file, $namespace, $autoload, $ignoredTemplates),
                 $node->negated
             );
         }
 
         if ($node instanceof NullableTypeNode) {
-            return new NullableTypeNode(self::resolveForFile($node->type, $file, $namespace, $autoload));
+            return new NullableTypeNode(self::resolveForFile($node->type, $file, $namespace, $autoload, $ignoredTemplates));
         }
 
         if ($node instanceof ArrayTypeNode) {
-            return new ArrayTypeNode(self::resolveForFile($node->type, $file, $namespace, $autoload));
+            return new ArrayTypeNode(self::resolveForFile($node->type, $file, $namespace, $autoload, $ignoredTemplates));
         }
 
         if ($node instanceof UnionTypeNode) {
             $types = [];
             foreach ($node->types as $t) {
-                $types[] = self::resolveForFile($t, $file, $namespace, $autoload);
+                $types[] = self::resolveForFile($t, $file, $namespace, $autoload, $ignoredTemplates);
             }
 
             return new UnionTypeNode($types);
@@ -531,7 +545,7 @@ final class SpecialTypeResolver
         if ($node instanceof IntersectionTypeNode) {
             $types = [];
             foreach ($node->types as $t) {
-                $types[] = self::resolveForFile($t, $file, $namespace, $autoload);
+                $types[] = self::resolveForFile($t, $file, $namespace, $autoload, $ignoredTemplates);
             }
 
             return new IntersectionTypeNode($types);
@@ -748,10 +762,18 @@ final class SpecialTypeResolver
     /**
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|string $context
      */
-    private static function resolveOffsetAccess(OffsetAccessTypeNode $node, \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context, ?object $thisObj): TypeNode
-    {
-        $baseType = self::resolve($node->type, $context, $thisObj);
-        $offsetType = self::resolve($node->offset, $context, $thisObj);
+    /**
+     * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|string $context
+     * @param array<string, true> $ignoredTemplates
+     */
+    private static function resolveOffsetAccess(
+        OffsetAccessTypeNode $node,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context,
+        ?object $thisObj,
+        array $ignoredTemplates = []
+    ): TypeNode {
+        $baseType = self::resolve($node->type, $context, $thisObj, $ignoredTemplates);
+        $offsetType = self::resolve($node->offset, $context, $thisObj, $ignoredTemplates);
 
         $offsetKey = self::extractOffsetKey($offsetType);
 
@@ -778,9 +800,14 @@ final class SpecialTypeResolver
 
     /**
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|string $context
+     * @param array<string, true> $ignoredTemplates
      */
-    private static function resolveArrayShape(ArrayShapeNode $node, \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context, ?object $thisObj): ArrayShapeNode
-    {
+    private static function resolveArrayShape(
+        ArrayShapeNode $node,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context,
+        ?object $thisObj,
+        array $ignoredTemplates = []
+    ): ArrayShapeNode {
         $ref = self::getReflectionContext($context);
         $items = [];
 
@@ -822,7 +849,7 @@ final class SpecialTypeResolver
             $items[] = new ArrayShapeItemNode(
                 $keyName,
                 $item->optional,
-                self::resolve($item->valueType, $context, $thisObj)
+                self::resolve($item->valueType, $context, $thisObj, $ignoredTemplates)
             );
         }
 
@@ -832,8 +859,8 @@ final class SpecialTypeResolver
 
         $unsealedType = null;
         if ($node->unsealedType !== null) {
-            $unsealedKey = $node->unsealedType->keyType !== null ? self::resolve($node->unsealedType->keyType, $context, $thisObj) : null;
-            $unsealedValue = self::resolve($node->unsealedType->valueType, $context, $thisObj);
+            $unsealedKey = $node->unsealedType->keyType !== null ? self::resolve($node->unsealedType->keyType, $context, $thisObj, $ignoredTemplates) : null;
+            $unsealedValue = self::resolve($node->unsealedType->valueType, $context, $thisObj, $ignoredTemplates);
             $unsealedType = new ArrayShapeUnsealedTypeNode($unsealedValue, $unsealedKey);
         }
 
@@ -842,15 +869,20 @@ final class SpecialTypeResolver
 
     /**
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|string $context
+     * @param array<string, true> $ignoredTemplates
      */
-    private static function resolveObjectShape(ObjectShapeNode $node, \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context, ?object $thisObj): ObjectShapeNode
-    {
+    private static function resolveObjectShape(
+        ObjectShapeNode $node,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context,
+        ?object $thisObj,
+        array $ignoredTemplates = []
+    ): ObjectShapeNode {
         $items = [];
         foreach ($node->items as $item) {
             $items[] = new ObjectShapeItemNode(
                 $item->keyName,
                 $item->optional,
-                self::resolve($item->valueType, $context, $thisObj)
+                self::resolve($item->valueType, $context, $thisObj, $ignoredTemplates)
             );
         }
 
@@ -859,35 +891,43 @@ final class SpecialTypeResolver
 
     /**
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|string $context
+     * @param array<string, true> $ignoredTemplates
      */
-    private static function resolveCallable(CallableTypeNode $node, \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context, ?object $thisObj): CallableTypeNode
-    {
-        $localTemplates = [];
+    private static function resolveCallable(
+        CallableTypeNode $node,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod|string $context,
+        ?object $thisObj,
+        array $ignoredTemplates = []
+    ): CallableTypeNode {
+        $innerIgnored = $ignoredTemplates;
+        foreach ($node->templateTypes as $tTag) {
+            $innerIgnored[$tTag->name] = true;
+        }
+
         $resolvedTemplateTypes = [];
         foreach ($node->templateTypes as $tTag) {
-            $localTemplates[$tTag->name] = true;
             $resolvedBound = $tTag->bound !== null
-                ? self::resolve($tTag->bound, $context, $thisObj)
+                ? self::resolve($tTag->bound, $context, $thisObj, $innerIgnored)
                 : null;
             $resolvedDefault = $tTag->default !== null
-                ? self::resolve($tTag->default, $context, $thisObj)
+                ? self::resolve($tTag->default, $context, $thisObj, $innerIgnored)
+                : null;
+            $resolvedLowerBound = $tTag->lowerBound !== null
+                ? self::resolve($tTag->lowerBound, $context, $thisObj, $innerIgnored)
                 : null;
             $resolvedTemplateTypes[] = new \PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode(
                 $tTag->name,
                 $resolvedBound,
                 $tTag->description,
-                $resolvedDefault
+                $resolvedDefault,
+                $resolvedLowerBound
             );
         }
 
         $resolvedParameters = [];
         foreach ($node->parameters as $param) {
-            $paramType = ($param->type instanceof IdentifierTypeNode && isset($localTemplates[(string) $param->type]))
-                ? $param->type
-                : self::resolve($param->type, $context, $thisObj);
-
             $resolvedParameters[] = new CallableTypeParameterNode(
-                $paramType,
+                self::resolve($param->type, $context, $thisObj, $innerIgnored),
                 $param->isReference,
                 $param->isVariadic,
                 $param->parameterName,
@@ -895,9 +935,7 @@ final class SpecialTypeResolver
             );
         }
 
-        $resolvedReturnType = ($node->returnType instanceof IdentifierTypeNode && isset($localTemplates[$node->returnType->name]))
-            ? $node->returnType
-            : self::resolve($node->returnType, $context, $thisObj);
+        $resolvedReturnType = self::resolve($node->returnType, $context, $thisObj, $innerIgnored);
 
         return new CallableTypeNode($node->identifier, $resolvedParameters, $resolvedReturnType, $resolvedTemplateTypes);
     }
@@ -933,10 +971,18 @@ final class SpecialTypeResolver
         return clone $node;
     }
 
-    private static function resolveOffsetAccessForFile(OffsetAccessTypeNode $node, string $file, ?string $namespace = null, bool $autoload = true): TypeNode
-    {
-        $baseType = self::resolveForFile($node->type, $file, $namespace, $autoload);
-        $offsetType = self::resolveForFile($node->offset, $file, $namespace, $autoload);
+    /**
+     * @param array<string, true> $ignoredTemplates
+     */
+    private static function resolveOffsetAccessForFile(
+        OffsetAccessTypeNode $node,
+        string $file,
+        ?string $namespace = null,
+        bool $autoload = true,
+        array $ignoredTemplates = []
+    ): TypeNode {
+        $baseType = self::resolveForFile($node->type, $file, $namespace, $autoload, $ignoredTemplates);
+        $offsetType = self::resolveForFile($node->offset, $file, $namespace, $autoload, $ignoredTemplates);
 
         $offsetKey = self::extractOffsetKey($offsetType);
 
@@ -961,8 +1007,16 @@ final class SpecialTypeResolver
         return new OffsetAccessTypeNode($baseType, $offsetType);
     }
 
-    private static function resolveArrayShapeForFile(ArrayShapeNode $node, string $file, ?string $namespace = null, bool $autoload = true): ArrayShapeNode
-    {
+    /**
+     * @param array<string, true> $ignoredTemplates
+     */
+    private static function resolveArrayShapeForFile(
+        ArrayShapeNode $node,
+        string $file,
+        ?string $namespace = null,
+        bool $autoload = true,
+        array $ignoredTemplates = []
+    ): ArrayShapeNode {
         $items = [];
         foreach ($node->items as $item) {
             /** @var ConstExprIntegerNode|ConstExprStringNode|ConstFetchNode|IdentifierTypeNode|null $keyName */
@@ -995,7 +1049,7 @@ final class SpecialTypeResolver
             $items[] = new ArrayShapeItemNode(
                 $keyName,
                 $item->optional,
-                self::resolveForFile($item->valueType, $file, $namespace, $autoload)
+                self::resolveForFile($item->valueType, $file, $namespace, $autoload, $ignoredTemplates)
             );
         }
 
@@ -1005,56 +1059,75 @@ final class SpecialTypeResolver
 
         $unsealedType = null;
         if ($node->unsealedType !== null) {
-            $unsealedKey = $node->unsealedType->keyType !== null ? self::resolveForFile($node->unsealedType->keyType, $file, $namespace, $autoload) : null;
-            $unsealedValue = self::resolveForFile($node->unsealedType->valueType, $file, $namespace, $autoload);
+            $unsealedKey = $node->unsealedType->keyType !== null ? self::resolveForFile($node->unsealedType->keyType, $file, $namespace, $autoload, $ignoredTemplates) : null;
+            $unsealedValue = self::resolveForFile($node->unsealedType->valueType, $file, $namespace, $autoload, $ignoredTemplates);
             $unsealedType = new ArrayShapeUnsealedTypeNode($unsealedValue, $unsealedKey);
         }
 
         return ArrayShapeNode::createUnsealed($items, $unsealedType, $node->kind);
     }
 
-    private static function resolveObjectShapeForFile(ObjectShapeNode $node, string $file, ?string $namespace = null, bool $autoload = true): ObjectShapeNode
-    {
+    /**
+     * @param array<string, true> $ignoredTemplates
+     */
+    private static function resolveObjectShapeForFile(
+        ObjectShapeNode $node,
+        string $file,
+        ?string $namespace = null,
+        bool $autoload = true,
+        array $ignoredTemplates = []
+    ): ObjectShapeNode {
         $items = [];
         foreach ($node->items as $item) {
             $items[] = new ObjectShapeItemNode(
                 $item->keyName,
                 $item->optional,
-                self::resolveForFile($item->valueType, $file, $namespace, $autoload)
+                self::resolveForFile($item->valueType, $file, $namespace, $autoload, $ignoredTemplates)
             );
         }
 
         return new ObjectShapeNode($items);
     }
 
-    private static function resolveCallableForFile(CallableTypeNode $node, string $file, ?string $namespace = null, bool $autoload = true): CallableTypeNode
-    {
-        $localTemplates = [];
+    /**
+     * @param array<string, true> $ignoredTemplates
+     */
+    private static function resolveCallableForFile(
+        CallableTypeNode $node,
+        string $file,
+        ?string $namespace = null,
+        bool $autoload = true,
+        array $ignoredTemplates = []
+    ): CallableTypeNode {
+        $innerIgnored = $ignoredTemplates;
+        foreach ($node->templateTypes as $tTag) {
+            $innerIgnored[$tTag->name] = true;
+        }
+
         $resolvedTemplateTypes = [];
         foreach ($node->templateTypes as $tTag) {
-            $localTemplates[$tTag->name] = true;
             $resolvedBound = $tTag->bound !== null
-                ? self::resolveForFile($tTag->bound, $file, $namespace, $autoload)
+                ? self::resolveForFile($tTag->bound, $file, $namespace, $autoload, $innerIgnored)
                 : null;
             $resolvedDefault = $tTag->default !== null
-                ? self::resolveForFile($tTag->default, $file, $namespace, $autoload)
+                ? self::resolveForFile($tTag->default, $file, $namespace, $autoload, $innerIgnored)
+                : null;
+            $resolvedLowerBound = $tTag->lowerBound !== null
+                ? self::resolveForFile($tTag->lowerBound, $file, $namespace, $autoload, $innerIgnored)
                 : null;
             $resolvedTemplateTypes[] = new \PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode(
                 $tTag->name,
                 $resolvedBound,
                 $tTag->description,
-                $resolvedDefault
+                $resolvedDefault,
+                $resolvedLowerBound
             );
         }
 
         $resolvedParameters = [];
         foreach ($node->parameters as $param) {
-            $paramType = ($param->type instanceof IdentifierTypeNode && isset($localTemplates[(string) $param->type]))
-                ? clone $param->type
-                : self::resolveForFile($param->type, $file, $namespace, $autoload);
-
             $resolvedParameters[] = new CallableTypeParameterNode(
-                $paramType,
+                self::resolveForFile($param->type, $file, $namespace, $autoload, $innerIgnored),
                 $param->isReference,
                 $param->isVariadic,
                 $param->parameterName,
@@ -1062,9 +1135,7 @@ final class SpecialTypeResolver
             );
         }
 
-        $resolvedReturnType = ($node->returnType instanceof IdentifierTypeNode && isset($localTemplates[$node->returnType->name]))
-            ? clone $node->returnType
-            : self::resolveForFile($node->returnType, $file, $namespace, $autoload);
+        $resolvedReturnType = self::resolveForFile($node->returnType, $file, $namespace, $autoload, $innerIgnored);
 
         return new CallableTypeNode($node->identifier, $resolvedParameters, $resolvedReturnType, $resolvedTemplateTypes);
     }

@@ -26,8 +26,11 @@ use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use TypePHP\Internal\Checker\ConditionalChecker;
 use TypePHP\Internal\Checker\InlineChecker;
 use TypePHP\Internal\Diagnostic\DebugLog;
+use TypePHP\Internal\Generics\TemplateManager;
+use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\HierarchyResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
+use TypePHP\Internal\Util\ClassNameValidator;
 use TypePHP\Internal\Util\Config;
 use TypePHP\Internal\Util\FileFilter;
 use TypePHP\Internal\Util\StubManager;
@@ -44,7 +47,7 @@ use TypePHP\Internal\Validator\TypeValidatorRegistry;
  *     classTemplates: array<string, TemplateTagValueNode>,
  *     allTemplates?: array<string, TemplateTagValueNode>,
  *     return: ?TypeNode,
- *     aliases: array<string, TypeNode>,
+ *     aliases: array<string, TypeNode|GenericTypeAlias>,
  *     sensitiveParams: array<string, bool>,
  *     hasParamContract: bool,
  *     hasParamOutContract: bool,
@@ -87,16 +90,18 @@ final class DocblockParser
     /**
      * 2D Cache for resolved magic method contracts: [$className][$methodName] => ?array{...}.
      *
-     * @var array<string, array<string, ?array{return: ?TypeNode, parameters: array<int, array{name: string, type: ?TypeNode, isVariadic: bool, isOptional: bool}>, aliases: array<string, TypeNode>, templates: array<string, TemplateTagValueNode>}>>
+     * @var array<string, array<string, ?array{return: ?TypeNode, parameters: array<int, array{name: string, type: ?TypeNode, isVariadic: bool, isOptional: bool}>, aliases: array<string, TypeNode|GenericTypeAlias>, templates: array<string, TemplateTagValueNode>}>>
      */
     private static array $magicMethodCache = [];
 
     /**
      * In-memory cache for class-level templates and aliases per class name.
      *
-     * @var array<string, array{templates: array<string, TemplateTagValueNode>, aliases: array<string, TypeNode>}>
+     * @var array<string, array{templates: array<string, TemplateTagValueNode>, aliases: array<string, TypeNode|GenericTypeAlias>}>
      */
     private static array $classLevelDocCache = [];
+
+    private const MAX_GENERIC_ALIAS_EXPANSION_DEPTH = 12;
 
     /**
      * Fast O(1) lookup matrix for scalar refinements compatible with PHP native built-in types.
@@ -317,7 +322,7 @@ final class DocblockParser
 
     /**
      * @param array<string, TypeNode> $types
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, TemplateTagValueNode> $methodTemplates
      * @param array<string, TemplateTagValueNode> $allTemplates
      * @param array<string, true> $nativeArrayParams
@@ -647,7 +652,7 @@ final class DocblockParser
                 DocblockExtractor::extractAliases($phpDocNode, $aliases, $declaringClass);
             }
 
-            $typeNode = self::substituteAliases($typeNode, $aliases);
+            $typeNode = self::substituteAliases($typeNode, $aliases, [], $declaringClass);
             $resolvedNode = SpecialTypeResolver::resolve($typeNode, $declaringClass);
 
             return self::$propertyCache[$className][$propertyName] = $resolvedNode;
@@ -697,14 +702,14 @@ final class DocblockParser
 
                         if ($contract['readType'] !== null) {
                             $contract['readType'] = SpecialTypeResolver::resolve(
-                                self::substituteAliases($contract['readType'], $aliases),
+                                self::substituteAliases($contract['readType'], $aliases, [], $hierClass),
                                 $hierClass
                             );
                         }
 
                         if ($contract['writeType'] !== null) {
                             $contract['writeType'] = SpecialTypeResolver::resolve(
-                                self::substituteAliases($contract['writeType'], $aliases),
+                                self::substituteAliases($contract['writeType'], $aliases, [], $hierClass),
                                 $hierClass
                             );
                         }
@@ -839,7 +844,7 @@ final class DocblockParser
     /**
      * Parses and resolves a class-level @method docblock for __call / __callStatic with zero-allocation 2D caching.
      *
-     * @return array{return: ?TypeNode, parameters: array<int, array{name: string, type: ?TypeNode, isVariadic: bool, isOptional: bool}>, aliases: array<string, TypeNode>, templates: array<string, TemplateTagValueNode>}|null
+     * @return array{return: ?TypeNode, parameters: array<int, array{name: string, type: ?TypeNode, isVariadic: bool, isOptional: bool}>, aliases: array<string, TypeNode|GenericTypeAlias>, templates: array<string, TemplateTagValueNode>}|null
      */
     public static function parseMagicMethod(string $className, string $methodName): ?array
     {
@@ -877,7 +882,7 @@ final class DocblockParser
 
             $resolvedReturn = null;
             if ($methodTag->returnType !== null) {
-                $subReturn = self::substituteAliases($methodTag->returnType, $aliases);
+                $subReturn = self::substituteAliases($methodTag->returnType, $aliases, [], $declaringClass);
                 $resolvedReturn = SpecialTypeResolver::resolve($subReturn, $declaringClass);
             }
 
@@ -932,7 +937,7 @@ final class DocblockParser
 
     /**
      * @param \ReflectionClass<object> $declaringClass
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      *
      * @return array<int, array{name: string, type: ?TypeNode, isVariadic: bool, isOptional: bool}>
      */
@@ -946,7 +951,7 @@ final class DocblockParser
         foreach ($methodTag->parameters as $p) {
             $pType = $p->type ?? null;
             if ($pType !== null) {
-                $subType = self::substituteAliases($pType, $aliases);
+                $subType = self::substituteAliases($pType, $aliases, [], $declaringClass);
                 $pType = SpecialTypeResolver::resolve($subType, $declaringClass);
             }
 
@@ -1011,7 +1016,7 @@ final class DocblockParser
     /**
      * Extracts and returns all class-level type aliases for a given class.
      *
-     * @return array<string, TypeNode>
+     * @return array<string, TypeNode|GenericTypeAlias>
      */
     public static function parseClassAliases(string $className): array
     {
@@ -1057,7 +1062,7 @@ final class DocblockParser
         $classTemplates = [];
         $returnType = null;
         $selfOut = null;
-        /** @var array<string, TypeNode> $aliases */
+        /** @var array<string, TypeNode|GenericTypeAlias> $aliases */
         $aliases = [];
         /** @var array<string, bool> $sensitiveParams */
         $sensitiveParams = [];
@@ -1276,8 +1281,8 @@ final class DocblockParser
 
         foreach (DocblockExtractor::extractTemplates($phpDocNode) as $name => $tag) {
             if ($tag->bound !== null || $tag->default !== null) {
-                $bound = $tag->bound !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->bound, $aliases), $ref) : null;
-                $default = $tag->default !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->default, $aliases), $ref) : null;
+                $bound = $tag->bound !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->bound, $aliases, [], $ref), $ref) : null;
+                $default = $tag->default !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->default, $aliases, [], $ref), $ref) : null;
                 $tag = new TemplateTagValueNode($tag->name, $bound, $tag->description, $default);
             }
             $templates[$name] = $tag;
@@ -1304,7 +1309,7 @@ final class DocblockParser
                 $type = new NullableTypeNode($type);
             }
 
-            $substitutedType = self::substituteAliases($type, $aliases);
+            $substitutedType = self::substituteAliases($type, $aliases, [], $ref);
             $resolvedType = SpecialTypeResolver::resolve($substitutedType, $ref);
 
             if ($resolvedType instanceof IdentifierTypeNode && strtolower($resolvedType->name) === 'mixed') {
@@ -1316,14 +1321,14 @@ final class DocblockParser
 
         foreach (DocblockExtractor::getParamOutTags($phpDocNode) as $paramName => $paramOutTag) {
             $type = $paramOutTag->type;
-            $substitutedType = self::substituteAliases($type, $aliases);
+            $substitutedType = self::substituteAliases($type, $aliases, [], $ref);
             $resolvedType = SpecialTypeResolver::resolve($substitutedType, $ref);
             $paramOuts[$paramName] = $resolvedType;
         }
 
         $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
         if ($returnTag !== null) {
-            $substitutedReturn = self::substituteAliases($returnTag->type, $aliases);
+            $substitutedReturn = self::substituteAliases($returnTag->type, $aliases, [], $ref);
             $returnType = SpecialTypeResolver::resolve($substitutedReturn, $ref);
 
             if (
@@ -1421,7 +1426,7 @@ final class DocblockParser
      *
      * @param \ReflectionClass<object> $declaringClass
      * @param array<string, TemplateTagValueNode> $templates
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      */
     private static function parseClassLevelDocs(\ReflectionClass $declaringClass, array &$templates, array &$aliases): void
     {
@@ -1445,7 +1450,7 @@ final class DocblockParser
         $classHierarchy = HierarchyResolver::getClassHierarchy($declaringClass);
         /** @var array<string, TemplateTagValueNode> $localTemplates */
         $localTemplates = [];
-        /** @var array<string, TypeNode> $localAliases */
+        /** @var array<string, TypeNode|GenericTypeAlias> $localAliases */
         $localAliases = [];
 
         foreach ($classHierarchy as $hierClass) {
@@ -1497,7 +1502,7 @@ final class DocblockParser
      * @param array<string, TypeNode> $types
      * @param array<string, TemplateTagValueNode> $templates
      * @param TypeNode|null $returnType
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, TypeNode> $paramOuts
      * @param TypeNode|null $selfOut
      * @param array<string, TemplateTagValueNode> $classTemplates
@@ -1575,8 +1580,8 @@ final class DocblockParser
             foreach (DocblockExtractor::extractTemplates($phpDocNode) as $name => $tag) {
                 if (! isset($templates[$name])) {
                     if ($tag->bound !== null || $tag->default !== null) {
-                        $bound = $tag->bound !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->bound, $aliases), $hierRef) : null;
-                        $default = $tag->default !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->default, $aliases), $hierRef) : null;
+                        $bound = $tag->bound !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->bound, $aliases, [], $hierRef), $hierRef) : null;
+                        $default = $tag->default !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->default, $aliases, [], $hierRef), $hierRef) : null;
                         $tag = new TemplateTagValueNode($tag->name, $bound, $tag->description, $default);
                     }
                     $templates[$name] = $tag;
@@ -1615,7 +1620,7 @@ final class DocblockParser
                         $type = new NullableTypeNode($type);
                     }
 
-                    $substitutedType = self::substituteAliases($type, $aliases);
+                    $substitutedType = self::substituteAliases($type, $aliases, [], $hierRef);
                     $resolvedType = SpecialTypeResolver::resolve($substitutedType, $hierRef);
 
                     if ($resolvedType instanceof IdentifierTypeNode && strtolower($resolvedType->name) === 'mixed') {
@@ -1644,7 +1649,7 @@ final class DocblockParser
 
                 if ($targetParamName !== null && ! isset($paramOuts[$targetParamName])) {
                     $type = $paramOutTag->type;
-                    $substitutedType = self::substituteAliases($type, $aliases);
+                    $substitutedType = self::substituteAliases($type, $aliases, [], $hierRef);
                     $resolvedType = SpecialTypeResolver::resolve($substitutedType, $hierRef);
                     $paramOuts[$targetParamName] = $resolvedType;
                 }
@@ -1652,14 +1657,14 @@ final class DocblockParser
 
             $selfOutType = DocblockExtractor::getSelfOutTag($phpDocNode);
             if ($selfOutType !== null && $selfOut === null) {
-                $substituted = self::substituteAliases($selfOutType, $aliases);
+                $substituted = self::substituteAliases($selfOutType, $aliases, [], $hierRef);
                 $selfOut = SpecialTypeResolver::resolve($substituted, $hierRef);
             }
 
             if ($returnType === null) {
                 $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
                 if ($returnTag !== null) {
-                    $substitutedReturn = self::substituteAliases($returnTag->type, $aliases);
+                    $substitutedReturn = self::substituteAliases($returnTag->type, $aliases, [], $hierRef);
                     $returnType = SpecialTypeResolver::resolve($substitutedReturn, $hierRef);
 
                     if (
@@ -1713,7 +1718,7 @@ final class DocblockParser
      * @param \ReflectionMethod $ref
      * @param array<string, TypeNode> $types
      * @param array<string, TemplateTagValueNode> $classTemplates
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      */
     private static function applyConstructorPromotionFallback(
         \ReflectionMethod $ref,
@@ -1740,7 +1745,7 @@ final class DocblockParser
                 if ($propDoc !== false) {
                     $propType = DocblockExtractor::extractTypeFromPropertyDoc($propDoc, $paramName);
                     if ($propType !== null) {
-                        $substitutedProp = self::substituteAliases($propType, $aliases);
+                        $substitutedProp = self::substituteAliases($propType, $aliases, [], $ref);
                         $resolvedProp = SpecialTypeResolver::resolve($substitutedProp, $ref);
 
                         if ($p->hasType()) {
@@ -1944,20 +1949,26 @@ final class DocblockParser
     }
 
     /**
-     * Recursively substitutes all type aliases inside a TypeNode AST and simplifies unions/intersections containing `mixed`.
+     * Recursively substitutes all type aliases (plain and generic) inside a TypeNode AST
+     * and simplifies unions/intersections containing `mixed`.
      * Threads $visited across recursive calls to break self-referential and mutually recursive cycles.
      *
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, true> $visited
+     * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|null $resolverContext
      */
-    public static function substituteAliases(TypeNode $node, array $aliases, array $visited = []): TypeNode
-    {
+    public static function substituteAliases(
+        TypeNode $node,
+        array $aliases,
+        array $visited = [],
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod|null $resolverContext = null
+    ): TypeNode {
         if ($aliases === []) {
             return $node;
         }
 
         $hasRecursivePlaceholder = false;
-        $result = self::substituteAliasesInternal($node, $aliases, $visited, $hasRecursivePlaceholder);
+        $result = self::substituteAliasesInternal($node, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext);
 
         if ($hasRecursivePlaceholder && $visited === []) {
             return self::bindRecursiveAliases($result, $aliases);
@@ -1970,7 +1981,7 @@ final class DocblockParser
      * Links any recursive alias placeholders (`typephp_recursive_alias_name`) inside an AST
      * to their resolved target TypeNodes from `$aliases`.
      *
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      */
     public static function bindRecursiveAliases(TypeNode $node, array $aliases): TypeNode
     {
@@ -1982,7 +1993,7 @@ final class DocblockParser
             $aliasName = $node->getAttribute('typephp_recursive_alias_name');
             if (\is_string($aliasName) && isset($aliases[$aliasName])) {
                 $target = $aliases[$aliasName];
-                if ($target !== $node) {
+                if ($target instanceof TypeNode && $target !== $node) {
                     $node->setAttribute('typephp_recursive_alias', $target);
                 }
             }
@@ -2072,18 +2083,36 @@ final class DocblockParser
     }
 
     /**
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, true> $visited
+     * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|null $resolverContext
+     * @param array<string, int> $genericDepth
      */
     private static function substituteAliasesInternal(
         TypeNode $node,
         array $aliases,
         array $visited,
-        bool &$hasRecursivePlaceholder
+        bool &$hasRecursivePlaceholder,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod|null $resolverContext = null,
+        array $genericDepth = []
     ): TypeNode {
         if ($node instanceof IdentifierTypeNode) {
             if (! isset($aliases[$node->name])) {
                 return $node;
+            }
+
+            $firstTarget = $aliases[$node->name];
+            if ($firstTarget instanceof GenericTypeAlias) {
+                return self::expandGenericAlias(
+                    $node->name,
+                    $firstTarget,
+                    [],
+                    $aliases,
+                    $visited,
+                    $hasRecursivePlaceholder,
+                    $resolverContext,
+                    $genericDepth
+                );
             }
 
             if (isset($visited[$node->name])) {
@@ -2110,13 +2139,26 @@ final class DocblockParser
                     return self::createRecursiveAliasPlaceholder($current->name);
                 }
 
-                $currentVisited[$current->name] = true;
                 $target = $aliases[$current->name];
+                if ($target instanceof GenericTypeAlias) {
+                    return self::expandGenericAlias(
+                        $current->name,
+                        $target,
+                        [],
+                        $aliases,
+                        $currentVisited,
+                        $hasRecursivePlaceholder,
+                        $resolverContext,
+                        $genericDepth
+                    );
+                }
+
+                $currentVisited[$current->name] = true;
 
                 if ($target instanceof IdentifierTypeNode) {
                     $current = $target;
                 } else {
-                    return self::substituteAliasesInternal($target, $aliases, $currentVisited, $hasRecursivePlaceholder);
+                    return self::substituteAliasesInternal($target, $aliases, $currentVisited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
                 }
             }
 
@@ -2127,7 +2169,7 @@ final class DocblockParser
             $parameters = [];
             foreach ($node->parameters as $param) {
                 $parameters[] = new CallableTypeParameterNode(
-                    self::substituteAliasesInternal($param->type, $aliases, $visited, $hasRecursivePlaceholder),
+                    self::substituteAliasesInternal($param->type, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
                     $param->isReference,
                     $param->isVariadic,
                     $param->parameterName,
@@ -2135,7 +2177,7 @@ final class DocblockParser
                 );
             }
 
-            $returnType = self::substituteAliasesInternal($node->returnType, $aliases, $visited, $hasRecursivePlaceholder);
+            $returnType = self::substituteAliasesInternal($node->returnType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
 
             return new CallableTypeNode(
                 $node->identifier,
@@ -2147,21 +2189,38 @@ final class DocblockParser
 
         if ($node instanceof OffsetAccessTypeNode) {
             return new OffsetAccessTypeNode(
-                self::substituteAliasesInternal($node->type, $aliases, $visited, $hasRecursivePlaceholder),
-                self::substituteAliasesInternal($node->offset, $aliases, $visited, $hasRecursivePlaceholder)
+                self::substituteAliasesInternal($node->type, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
+                self::substituteAliasesInternal($node->offset, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth)
             );
         }
 
         if ($node instanceof ArrayTypeNode) {
-            return new ArrayTypeNode(self::substituteAliasesInternal($node->type, $aliases, $visited, $hasRecursivePlaceholder));
+            return new ArrayTypeNode(self::substituteAliasesInternal($node->type, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth));
         }
 
         if ($node instanceof GenericTypeNode) {
-            $genericType = self::substituteAliasesInternal($node->type, $aliases, $visited, $hasRecursivePlaceholder);
             $genericTypes = [];
             foreach ($node->genericTypes as $gt) {
-                $genericTypes[] = self::substituteAliasesInternal($gt, $aliases, $visited, $hasRecursivePlaceholder);
+                $genericTypes[] = self::substituteAliasesInternal($gt, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
             }
+
+            if ($node->type instanceof IdentifierTypeNode && isset($aliases[$node->type->name])) {
+                $entry = $aliases[$node->type->name];
+                if ($entry instanceof GenericTypeAlias) {
+                    return self::expandGenericAlias(
+                        $node->type->name,
+                        $entry,
+                        $genericTypes,
+                        $aliases,
+                        $visited,
+                        $hasRecursivePlaceholder,
+                        $resolverContext,
+                        $genericDepth
+                    );
+                }
+            }
+
+            $genericType = self::substituteAliasesInternal($node->type, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
 
             return new GenericTypeNode(
                 $genericType instanceof IdentifierTypeNode ? $genericType : $node->type,
@@ -2171,13 +2230,13 @@ final class DocblockParser
         }
 
         if ($node instanceof NullableTypeNode) {
-            return new NullableTypeNode(self::substituteAliasesInternal($node->type, $aliases, $visited, $hasRecursivePlaceholder));
+            return new NullableTypeNode(self::substituteAliasesInternal($node->type, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth));
         }
 
         if ($node instanceof UnionTypeNode) {
             $types = [];
             foreach ($node->types as $t) {
-                $types[] = self::substituteAliasesInternal($t, $aliases, $visited, $hasRecursivePlaceholder);
+                $types[] = self::substituteAliasesInternal($t, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
             }
 
             foreach ($types as $t) {
@@ -2192,7 +2251,7 @@ final class DocblockParser
         if ($node instanceof IntersectionTypeNode) {
             $types = [];
             foreach ($node->types as $t) {
-                $types[] = self::substituteAliasesInternal($t, $aliases, $visited, $hasRecursivePlaceholder);
+                $types[] = self::substituteAliasesInternal($t, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
             }
 
             $filtered = array_values(array_filter($types, function ($t) {
@@ -2216,16 +2275,16 @@ final class DocblockParser
                 $newItems[] = new ArrayShapeItemNode(
                     $item->keyName,
                     $item->optional,
-                    self::substituteAliasesInternal($item->valueType, $aliases, $visited, $hasRecursivePlaceholder)
+                    self::substituteAliasesInternal($item->valueType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth)
                 );
             }
 
             $newUnsealed = null;
             if ($node->unsealedType !== null) {
                 $unsealedKey = $node->unsealedType->keyType !== null
-                    ? self::substituteAliasesInternal($node->unsealedType->keyType, $aliases, $visited, $hasRecursivePlaceholder)
+                    ? self::substituteAliasesInternal($node->unsealedType->keyType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth)
                     : null;
-                $unsealedVal = self::substituteAliasesInternal($node->unsealedType->valueType, $aliases, $visited, $hasRecursivePlaceholder);
+                $unsealedVal = self::substituteAliasesInternal($node->unsealedType->valueType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
                 $newUnsealed = new ArrayShapeUnsealedTypeNode($unsealedVal, $unsealedKey);
             }
 
@@ -2242,7 +2301,7 @@ final class DocblockParser
                 $newItems[] = new ObjectShapeItemNode(
                     $item->keyName,
                     $item->optional,
-                    self::substituteAliasesInternal($item->valueType, $aliases, $visited, $hasRecursivePlaceholder)
+                    self::substituteAliasesInternal($item->valueType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth)
                 );
             }
 
@@ -2251,10 +2310,10 @@ final class DocblockParser
 
         if ($node instanceof ConditionalTypeNode) {
             return new ConditionalTypeNode(
-                self::substituteAliasesInternal($node->subjectType, $aliases, $visited, $hasRecursivePlaceholder),
-                self::substituteAliasesInternal($node->targetType, $aliases, $visited, $hasRecursivePlaceholder),
-                self::substituteAliasesInternal($node->if, $aliases, $visited, $hasRecursivePlaceholder),
-                self::substituteAliasesInternal($node->else, $aliases, $visited, $hasRecursivePlaceholder),
+                self::substituteAliasesInternal($node->subjectType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
+                self::substituteAliasesInternal($node->targetType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
+                self::substituteAliasesInternal($node->if, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
+                self::substituteAliasesInternal($node->else, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
                 $node->negated
             );
         }
@@ -2262,14 +2321,199 @@ final class DocblockParser
         if ($node instanceof ConditionalTypeForParameterNode) {
             return new ConditionalTypeForParameterNode(
                 $node->parameterName,
-                self::substituteAliasesInternal($node->targetType, $aliases, $visited, $hasRecursivePlaceholder),
-                self::substituteAliasesInternal($node->if, $aliases, $visited, $hasRecursivePlaceholder),
-                self::substituteAliasesInternal($node->else, $aliases, $visited, $hasRecursivePlaceholder),
+                self::substituteAliasesInternal($node->targetType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
+                self::substituteAliasesInternal($node->if, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
+                self::substituteAliasesInternal($node->else, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
                 $node->negated
             );
         }
 
         return $node;
+    }
+
+    /**
+     * @param list<TypeNode> $args
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
+     * @param array<string, true> $visited
+     * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|null $resolverContext
+     * @param array<string, int> $genericDepth
+     */
+    private static function expandGenericAlias(
+        string $aliasName,
+        GenericTypeAlias $alias,
+        array $args,
+        array $aliases,
+        array $visited,
+        bool &$hasRecursivePlaceholder,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod|null $resolverContext,
+        array $genericDepth
+    ): TypeNode {
+        $canonicalName = $alias->originalName ?? $aliasName;
+
+        /** @var array<string, TypeNode> $bindings */
+        $bindings = [];
+        foreach ($alias->templateTypes as $idx => $templateTag) {
+            $tName = $templateTag->name;
+            if (isset($args[$idx])) {
+                $argNode = $args[$idx];
+                if ($templateTag->bound !== null) {
+                    $argNode = self::applyGenericAliasBound($argNode, $templateTag->bound, $bindings, $resolverContext);
+                }
+                $bindings[$tName] = $argNode;
+            } else {
+                $fallback = $templateTag->default ?? $templateTag->bound ?? new IdentifierTypeNode('mixed');
+                $bindings[$tName] = $bindings !== []
+                    ? TemplateSubstitutor::substitute($fallback, $bindings)
+                    : $fallback;
+            }
+        }
+
+        $argKeyParts = [];
+        foreach ($alias->templateTypes as $templateTag) {
+            $argKeyParts[] = (string) $bindings[$templateTag->name];
+        }
+        $instantiationKey = $canonicalName . '<' . implode(', ', $argKeyParts) . '>';
+
+        if (isset($visited[$instantiationKey])) {
+            $hasRecursivePlaceholder = true;
+
+            return self::createRecursiveAliasPlaceholder($instantiationKey);
+        }
+
+        $currentDepth = $genericDepth[$canonicalName] ?? 0;
+        if ($currentDepth >= self::MAX_GENERIC_ALIAS_EXPANSION_DEPTH) {
+            return new IdentifierTypeNode('mixed');
+        }
+
+        $nextVisited = $visited;
+        $nextVisited[$instantiationKey] = true;
+
+        $nextDepth = $genericDepth;
+        $nextDepth[$canonicalName] = $currentDepth + 1;
+
+        $instantiatedBody = TemplateSubstitutor::substitute($alias->type, $bindings);
+
+        $expansionAliases = $aliases;
+        if ($alias->scopeAliases !== []) {
+            $expansionAliases = [...$alias->scopeAliases, ...$expansionAliases];
+        }
+        if (! isset($expansionAliases[$canonicalName])) {
+            $expansionAliases[$canonicalName] = $alias;
+        }
+
+        $localRecursivePlaceholder = false;
+        $expanded = self::substituteAliasesInternal(
+            $instantiatedBody,
+            $expansionAliases,
+            $nextVisited,
+            $localRecursivePlaceholder,
+            $resolverContext,
+            $nextDepth
+        );
+
+        if ($localRecursivePlaceholder) {
+            if (
+                $expanded instanceof IdentifierTypeNode
+                && $expanded->getAttribute('typephp_recursive_alias_name') === $instantiationKey
+            ) {
+                return new IdentifierTypeNode('mixed');
+            }
+
+            self::bindRecursiveAliases($expanded, [$instantiationKey => $expanded]);
+            $hasRecursivePlaceholder = true;
+        }
+
+        return $expanded;
+    }
+
+    /**
+     * Enforces upper bounds (`of`) on concrete generic alias arguments while preserving
+     * unresolved outer @template parameters for runtime inference.
+     *
+     * @param array<string, TypeNode> $bindings
+     * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|null $resolverContext
+     */
+    private static function applyGenericAliasBound(
+        TypeNode $argNode,
+        TypeNode $rawBound,
+        array $bindings,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod|null $resolverContext
+    ): TypeNode {
+        $bound = $bindings !== []
+            ? TemplateSubstitutor::substitute($rawBound, $bindings)
+            : $rawBound;
+
+        if ($bound instanceof IdentifierTypeNode && strtolower($bound->name) === 'mixed') {
+            return $argNode;
+        }
+
+        if ($resolverContext !== null) {
+            $bound = SpecialTypeResolver::resolve($bound, $resolverContext);
+            $checkArg = SpecialTypeResolver::resolve($argNode, $resolverContext);
+        } else {
+            $checkArg = $argNode;
+        }
+
+        if (! self::isConcreteTypeForBoundCheck($checkArg) || ! self::isConcreteTypeForBoundCheck($bound)) {
+            return $argNode;
+        }
+
+        if (TemplateManager::checkVariance($checkArg, $bound, GenericTypeNode::VARIANCE_COVARIANT)) {
+            return $argNode;
+        }
+
+        return new IntersectionTypeNode([$bound, $checkArg]);
+    }
+
+    private static function isConcreteTypeForBoundCheck(TypeNode $node): bool
+    {
+        if ($node instanceof IdentifierTypeNode) {
+            if (SpecialTypeResolver::isBuiltInTypeKeyword($node->name)) {
+                return true;
+            }
+
+            if (! ClassNameValidator::isValid($node->name)) {
+                return false;
+            }
+
+            return class_exists($node->name, false)
+                || interface_exists($node->name, false)
+                || enum_exists($node->name, false)
+                || ($node->getAttribute('typephp_resolved') === true && (class_exists($node->name) || interface_exists($node->name) || enum_exists($node->name)));
+        }
+
+        if ($node instanceof \PHPStan\PhpDocParser\Ast\Type\ConstTypeNode || $node instanceof ArrayShapeNode || $node instanceof ObjectShapeNode || $node instanceof CallableTypeNode) {
+            return true;
+        }
+
+        if ($node instanceof ArrayTypeNode || $node instanceof NullableTypeNode) {
+            return self::isConcreteTypeForBoundCheck($node->type);
+        }
+
+        if ($node instanceof GenericTypeNode) {
+            if (! self::isConcreteTypeForBoundCheck($node->type)) {
+                return false;
+            }
+            foreach ($node->genericTypes as $gt) {
+                if (! self::isConcreteTypeForBoundCheck($gt)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if ($node instanceof UnionTypeNode || $node instanceof IntersectionTypeNode) {
+            foreach ($node->types as $member) {
+                if (! self::isConcreteTypeForBoundCheck($member)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     private static function createRecursiveAliasPlaceholder(string $name): IdentifierTypeNode

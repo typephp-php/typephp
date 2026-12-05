@@ -22,6 +22,7 @@ use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\GenericTypeAlias;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\HierarchyResolver;
@@ -550,7 +551,7 @@ final class ParamChecker
      * Pre‑resolves and caches base types for each parameter using zero-allocation 2D lookup.
      *
      * @param array<string, TypeNode> $types
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      *
      * @return array<string, TypeNode>
      */
@@ -582,7 +583,10 @@ final class ParamChecker
             }
 
             if ($typeNode instanceof IdentifierTypeNode && isset($aliases[$typeNode->name])) {
-                $typeNode = $aliases[$typeNode->name];
+                $aliasEntry = $aliases[$typeNode->name];
+                $typeNode = $aliasEntry instanceof GenericTypeAlias
+                    ? DocblockParser::substituteAliases($typeNode, $aliases)
+                    : $aliasEntry;
             }
 
             $resolved = SpecialTypeResolver::resolve($typeNode, $effectiveFunction, $thisObj);
@@ -604,7 +608,7 @@ final class ParamChecker
      * @param array<string, TypeNode> $baseTypes
      * @param array<string, mixed> $vars
      * @param array<string, TemplateTagValueNode> $allTemplates
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, TemplateTagValueNode> $classTemplates
@@ -2512,7 +2516,7 @@ final class ParamChecker
      * Unified single-parameter validation pipeline.
      *
      * @param array<string, TemplateTagValueNode> $templates
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, TypeNode> $boundTemplates
      * @param array<string, TemplateTagValueNode> $declaredTemplates
      * @param array<string, TemplateTagValueNode> $classTemplates
@@ -2632,7 +2636,7 @@ final class ParamChecker
     }
 
     /**
-     * @param array{return: ?TypeNode, parameters: array<int, array{name: string, type: ?TypeNode, isVariadic: bool, isOptional: bool}>, aliases: array<string, TypeNode>, templates: array<string, TemplateTagValueNode>} $magicContract
+     * @param array{return: ?TypeNode, parameters: array<int, array{name: string, type: ?TypeNode, isVariadic: bool, isOptional: bool}>, aliases: array<string, TypeNode|GenericTypeAlias>, templates: array<string, TemplateTagValueNode>} $magicContract
      * @param array<int|string, mixed> $args
      */
     private static function validateMagicArguments(

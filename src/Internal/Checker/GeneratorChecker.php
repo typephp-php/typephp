@@ -14,6 +14,7 @@ use TypePHP\Internal\Ast\ScopeCleaner;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\GenericTypeAlias;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
@@ -97,7 +98,7 @@ final class GeneratorChecker
      * @var array<string, array{
      *     returnType: TypeNode,
      *     allTemplates: array<string, TemplateTagValueNode>,
-     *     aliases: array<string, TypeNode>,
+     *     aliases: array<string, TypeNode|GenericTypeAlias>,
      *     hasGenerics: bool,
      *     hasMethodTemplates: bool,
      *     hasAliases: bool,
@@ -426,7 +427,10 @@ final class GeneratorChecker
         }
 
         if ($returnTypeNode instanceof IdentifierTypeNode && isset($aliases[$returnTypeNode->name])) {
-            $returnTypeNode = $aliases[$returnTypeNode->name];
+            $aliasEntry = $aliases[$returnTypeNode->name];
+            $returnTypeNode = $aliasEntry instanceof GenericTypeAlias
+                ? DocblockParser::substituteAliases($returnTypeNode, $aliases)
+                : $aliasEntry;
         }
 
         if ($plan['hasConditionals'] && $registry !== null) {

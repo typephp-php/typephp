@@ -26,6 +26,7 @@ use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\GenericTypeAlias;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Reporting\ViolationCollector;
@@ -204,7 +205,10 @@ final class CallableWrapper
 
             $aliases = $contract['aliases'] ?? [];
             if ($rawTypeNode instanceof IdentifierTypeNode && isset($aliases[$rawTypeNode->name])) {
-                $rawTypeNode = $aliases[$rawTypeNode->name];
+                $aliasEntry = $aliases[$rawTypeNode->name];
+                $rawTypeNode = $aliasEntry instanceof GenericTypeAlias
+                    ? DocblockParser::substituteAliases($rawTypeNode, $aliases)
+                    : $aliasEntry;
             }
 
             $templates = [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];

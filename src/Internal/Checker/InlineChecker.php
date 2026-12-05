@@ -310,6 +310,10 @@ final class InlineChecker
     /**
      * Directly validates a mutated collection element in O(1) for hybrid validation mode.
      *
+     * Returns ErrorMessage on violation, true when directly validated OK,
+     * or false when the resolved type (e.g. ArrayShapeNode, UnionTypeNode) must fall back
+     * to prospective whole-structure validation.
+     *
      * @param list<array{0: 'dim'|'prop', 1: mixed}> $path
      */
     public static function validateCollectionElementMutation(
@@ -321,9 +325,9 @@ final class InlineChecker
         TypeValidatorRegistry $registry,
         ?string $caller = null,
         mixed $thisOrClass = null
-    ): ?ErrorMessage {
+    ): ErrorMessage|bool {
         if (\count($path) !== 1 || $path[0][0] !== 'dim') {
-            return null;
+            return false;
         }
 
         try {
@@ -363,8 +367,10 @@ final class InlineChecker
                 if ($aaContract['valueType'] !== null) {
                     $context = "Variable \${$varName}" . ($key !== null ? "['{$keyStr}']" : '[]');
 
-                    return $registry->validate($value, $aaContract['valueType'], $context);
+                    return $registry->validate($value, $aaContract['valueType'], $context) ?? true;
                 }
+
+                return true;
             }
 
             if ($typeNode instanceof GenericTypeNode) {
@@ -379,9 +385,13 @@ final class InlineChecker
                     if ($valueType !== null) {
                         $context = "Variable \${$varName}" . ($key !== null ? "[{$key}]" : '[]');
 
-                        return $registry->validate($value, $valueType, $context);
+                        return $registry->validate($value, $valueType, $context) ?? true;
                     }
-                } else {
+
+                    return true;
+                }
+
+                if (isset(self::ARRAY_TYPES[$base])) {
                     $genericCount = \count($typeNode->genericTypes);
 
                     if ($genericCount >= 2 && $key !== null) {
@@ -399,20 +409,26 @@ final class InlineChecker
                     if ($valueType !== null) {
                         $context = "Variable \${$varName}" . ($key !== null ? "['{$keyStr}']" : '[]');
 
-                        return $registry->validate($value, $valueType, $context);
+                        return $registry->validate($value, $valueType, $context) ?? true;
                     }
+
+                    return true;
                 }
-            } elseif ($typeNode instanceof ArrayTypeNode) {
+
+                return false;
+            }
+
+            if ($typeNode instanceof ArrayTypeNode) {
                 $context = "Variable \${$varName}" . ($key !== null ? "[{$keyStr}]" : '[]');
 
-                return $registry->validate($value, $typeNode->type, $context);
+                return $registry->validate($value, $typeNode->type, $context) ?? true;
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently fall back to prospective whole-structure validation
         }
 
-        return null;
+        return false;
     }
 
     private static function extractNamespaceFromCaller(?string $caller): ?string
@@ -807,18 +823,21 @@ final class InlineChecker
 
         try {
             $refFunc = new \ReflectionFunction($functionName);
-            $typeNode = SpecialTypeResolver::resolve($typeNode, $refFunc);
 
             $contract = DocblockParser::parse($functionName);
             $declaredTemplates = $contract['templates'] ?? [];
             $aliases = $contract['aliases'] ?? [];
+
+            if ($aliases !== []) {
+                $typeNode = DocblockParser::substituteAliases($typeNode, $aliases, [], $refFunc);
+            }
+
+            $typeNode = SpecialTypeResolver::resolve($typeNode, $refFunc);
             $boundTemplates = TemplateManager::getBoundTemplates($functionName, null, $declaredTemplates);
 
-            $activeBindings = [...$aliases, ...$boundTemplates];
-
-            if (\count($activeBindings) > 0 || \count($declaredTemplates) > 0) {
-                $fallbackMeta = TemplateManager::collectUnboundGenericArgIndices($typeNode, $activeBindings, $declaredTemplates);
-                $typeNode = TemplateSubstitutor::substitute($typeNode, $activeBindings, $declaredTemplates);
+            if (\count($boundTemplates) > 0 || \count($declaredTemplates) > 0) {
+                $fallbackMeta = TemplateManager::collectUnboundGenericArgIndices($typeNode, $boundTemplates, $declaredTemplates);
+                $typeNode = TemplateSubstitutor::substitute($typeNode, $boundTemplates, $declaredTemplates);
                 $typeNode = SpecialTypeResolver::resolve($typeNode, $refFunc);
             }
         } catch (\ReflectionException $e) {
@@ -874,13 +893,17 @@ final class InlineChecker
         try {
             /** @var class-string<object> $className */
             $refClass = new \ReflectionClass($className);
-            $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
-
             $classAliases = DocblockParser::parseClassAliases($className);
             $allTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
             $declaredTemplates = $allTemplates;
 
-            if ($classAliases === [] && $declaredTemplates === []) {
+            if ($classAliases !== []) {
+                $typeNode = DocblockParser::substituteAliases($typeNode, $classAliases, [], $refClass);
+            }
+
+            $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
+
+            if ($declaredTemplates === []) {
                 $result = [$typeNode, [0, []]];
                 if ($canCache && $typeString !== null) {
                     return self::$resolvedClassContextCache[$className][$methodKey][$typeString] = $result;
@@ -890,17 +913,13 @@ final class InlineChecker
             }
 
             $boundTemplates = TemplateManager::getBoundTemplates($targetFunc, $thisObj, $declaredTemplates);
-            $activeBindings = [...$classAliases, ...$boundTemplates];
-
-            if ($activeBindings !== [] || $declaredTemplates !== []) {
-                $thisFallbackKeys = $thisObj !== null ? TemplateManager::getFallbackBoundTemplates($thisObj) : [];
-                $concreteBindings = $thisFallbackKeys !== []
-                    ? array_diff_key($activeBindings, $thisFallbackKeys)
-                    : $activeBindings;
-                $fallbackMeta = TemplateManager::collectUnboundGenericArgIndices($typeNode, $concreteBindings, $declaredTemplates);
-                $typeNode = TemplateSubstitutor::substitute($typeNode, $activeBindings, $declaredTemplates);
-                $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
-            }
+            $thisFallbackKeys = $thisObj !== null ? TemplateManager::getFallbackBoundTemplates($thisObj) : [];
+            $concreteBindings = $thisFallbackKeys !== []
+                ? array_diff_key($boundTemplates, $thisFallbackKeys)
+                : $boundTemplates;
+            $fallbackMeta = TemplateManager::collectUnboundGenericArgIndices($typeNode, $concreteBindings, $declaredTemplates);
+            $typeNode = TemplateSubstitutor::substitute($typeNode, $boundTemplates, $declaredTemplates);
+            $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
         } catch (\ReflectionException $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
             // Silently continue if reflection fails
@@ -1007,21 +1026,23 @@ final class InlineChecker
 
         $classBindings = TemplateManager::getClassInheritedBindings($className);
         $classAliases = DocblockParser::parseClassAliases($className);
-        $activeBindings = [...$classAliases, ...$classBindings];
 
-        if (\count($activeBindings) > 0 || \count($allTemplates) > 0) {
-            $typeNode = TemplateSubstitutor::substitute($typeNode, $activeBindings, $allTemplates);
+        $refClass = null;
+        if (class_exists($className, false) || class_exists($className) || interface_exists($className) || trait_exists($className)) {
+            /** @var class-string<object> $className */
+            $refClass = new \ReflectionClass($className);
+        }
 
-            if (class_exists($className, false) || class_exists($className) || interface_exists($className) || trait_exists($className)) {
-                try {
-                    /** @var class-string<object> $className */
-                    $refClass = new \ReflectionClass($className);
-                    $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
-                } catch (\ReflectionException $e) {
-                    DebugLog::swallowed($e); // @codeCoverageIgnore
-                    // Silently continue if reflection fails
-                }
-            }
+        if ($classAliases !== []) {
+            $typeNode = DocblockParser::substituteAliases($typeNode, $classAliases, [], $refClass);
+        }
+
+        if (\count($classBindings) > 0 || \count($allTemplates) > 0) {
+            $typeNode = TemplateSubstitutor::substitute($typeNode, $classBindings, $allTemplates);
+        }
+
+        if ($refClass !== null) {
+            $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
         }
 
         return self::$resolvedStaticPropertyTypeCache[$className][$propName] = $typeNode;

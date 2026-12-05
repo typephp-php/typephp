@@ -17,6 +17,8 @@ use PHPStan\PhpDocParser\Ast\Type\ObjectShapeItemNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
+use PHPStan\PhpDocParser\Parser\TokenIterator;
+use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Util\Config;
 use TypePHP\Tests\Fixtures\IgnoreTags\IgnoredMethod;
@@ -340,6 +342,62 @@ describe('DocblockParser Unit Tests', function () {
                 ->and((string) $result->items[0]->valueType)->toBe('positive-int')
                 ->and((string) $result->items[1]->valueType)->toBe('non-empty-string')
             ;
+        });
+    });
+
+    describe('Generic Type Aliases (substituteAliases)', function () {
+        test('expands parameterized alias with all arguments and sequential defaults (Pair<TFirst, TSecond = TFirst>)', function () {
+            $doc = '/** @phpstan-type Pair<TFirst, TSecond = TFirst> array{TFirst, TSecond} */';
+            $phpDocNode = DocblockExtractor::parseDocString($doc);
+            $aliases = [];
+            DocblockExtractor::extractAliases($phpDocNode, $aliases, new ReflectionClass(UserService::class));
+
+            [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
+
+            $twoArgs = $typeParser->parse(new TokenIterator($lexer->tokenize('Pair<int, string>')));
+            expect((string) DocblockParser::substituteAliases($twoArgs, $aliases))
+                ->toBe('array{int, string}')
+            ;
+
+            $oneArg = $typeParser->parse(new TokenIterator($lexer->tokenize('Pair<positive-int>')));
+            expect((string) DocblockParser::substituteAliases($oneArg, $aliases))
+                ->toBe('array{positive-int, positive-int}')
+            ;
+
+            $nested = $typeParser->parse(new TokenIterator($lexer->tokenize('Pair<int, Pair<string, bool>>')));
+            expect((string) DocblockParser::substituteAliases($nested, $aliases))
+                ->toBe('array{int, array{string, bool}}')
+            ;
+        });
+
+        test('expands recursive generic alias (Tree<T>) and binds cyclic placeholder', function () {
+            $doc = '/** @phpstan-type Tree<T> array{value: T, children: list<Tree<T>>} */';
+            $phpDocNode = DocblockExtractor::parseDocString($doc);
+            $aliases = [];
+            DocblockExtractor::extractAliases($phpDocNode, $aliases, new ReflectionClass(UserService::class));
+
+            [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
+            $treeInt = $typeParser->parse(new TokenIterator($lexer->tokenize('Tree<positive-int>')));
+            $expanded = DocblockParser::substituteAliases($treeInt, $aliases);
+
+            expect($expanded)->toBeInstanceOf(ArrayShapeNode::class);
+            $childrenGeneric = $expanded->items[1]->valueType;
+            expect($childrenGeneric)->toBeInstanceOf(GenericTypeNode::class);
+            $placeholder = $childrenGeneric->genericTypes[0];
+            expect($placeholder->getAttribute('typephp_recursive_alias'))->toBe($expanded);
+        });
+
+        test('prevents infinite expansion on non-regular polymorphic recursion', function () {
+            $doc = '/** @phpstan-type Bad<T> array{x: Bad<list<T>>} */';
+            $phpDocNode = DocblockExtractor::parseDocString($doc);
+            $aliases = [];
+            DocblockExtractor::extractAliases($phpDocNode, $aliases, new ReflectionClass(UserService::class));
+
+            [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
+            $node = $typeParser->parse(new TokenIterator($lexer->tokenize('Bad<int>')));
+            $expanded = DocblockParser::substituteAliases($node, $aliases);
+
+            expect($expanded)->toBeInstanceOf(ArrayShapeNode::class);
         });
     });
 });
