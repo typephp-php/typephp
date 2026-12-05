@@ -249,6 +249,7 @@ final class TemplateManager
             'non-positive-float' => true,
             'non-negative-float' => true,
             'non-zero-float' => true,
+            'finite-float' => true,
         ],
         'double' => [
             'float' => true,
@@ -258,6 +259,7 @@ final class TemplateManager
             'non-positive-float' => true,
             'non-negative-float' => true,
             'non-zero-float' => true,
+            'finite-float' => true,
         ],
         'bool' => [
             'bool' => true,
@@ -315,6 +317,7 @@ final class TemplateManager
             'non-positive-float' => true,
             'non-negative-float' => true,
             'non-zero-float' => true,
+            'finite-float' => true,
             'numeric-string' => true,
         ],
         'number' => [
@@ -335,6 +338,7 @@ final class TemplateManager
             'non-positive-float' => true,
             'non-negative-float' => true,
             'non-zero-float' => true,
+            'finite-float' => true,
             'numeric-string' => true,
         ],
         'scalar' => [
@@ -357,6 +361,7 @@ final class TemplateManager
             'non-positive-float' => true,
             'non-negative-float' => true,
             'non-zero-float' => true,
+            'finite-float' => true,
             'non-empty-string' => true,
             'numeric-string' => true,
             'lowercase-string' => true,
@@ -414,6 +419,19 @@ final class TemplateManager
         'int' => true,
         'integer' => true,
         'array-key' => true,
+        'numeric' => true,
+        'number' => true,
+        'scalar' => true,
+    ];
+
+    /**
+     * O(1) lookup set for valid supertypes of float ranges.
+     *
+     * @var array<string, bool>
+     */
+    private const FLOAT_SUPERTYPES = [
+        'float' => true,
+        'double' => true,
         'numeric' => true,
         'number' => true,
         'scalar' => true,
@@ -3690,6 +3708,10 @@ final class TemplateManager
                     return true;
                 }
 
+                if (($baseExisting === 'float' || $baseExisting === 'double') && isset(self::FLOAT_SUPERTYPES[$lowerExpected])) {
+                    return true;
+                }
+
                 if ($baseExisting === 'class-string' && isset(self::STRING_SUPERTYPES[$lowerExpected])) {
                     return true;
                 }
@@ -3873,6 +3895,10 @@ final class TemplateManager
         }
 
         if ((str_starts_with($sub, 'int<') || is_numeric($sub)) && isset(self::INT_SUPERTYPES[$super])) {
+            return true;
+        }
+
+        if ((str_starts_with($sub, 'float<') || str_starts_with($sub, 'double<')) && isset(self::FLOAT_SUPERTYPES[$super])) {
             return true;
         }
 

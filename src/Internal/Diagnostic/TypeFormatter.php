@@ -30,6 +30,10 @@ final class TypeFormatter
         }
 
         if (\is_float($value)) {
+            if (is_nan($value)) {
+                return 'float (NAN)';
+            }
+
             return "float ($value)";
         }
 

@@ -86,6 +86,7 @@ final class IdentifierValidator implements TypeValidatorInterface
             'non-positive-float' => (\is_float($value) || \is_int($value)) && $value <= 0,
             'non-negative-float' => (\is_float($value) || \is_int($value)) && $value >= 0,
             'non-zero-float' => (\is_float($value) || \is_int($value)) && $value !== 0 && $value !== 0.0,
+            'finite-float' => (\is_float($value) || \is_int($value)) && is_finite((float) $value),
             'class-string' => \is_string($value) && ClassNameValidator::isValidClassString($value),
             'interface-string' => \is_string($value) && interface_exists($value),
             'trait-string' => \is_string($value) && trait_exists($value),

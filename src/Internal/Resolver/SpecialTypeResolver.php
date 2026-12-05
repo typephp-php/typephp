@@ -80,6 +80,7 @@ final class SpecialTypeResolver
         'non-positive-float' => true,
         'non-negative-float' => true,
         'non-zero-float' => true,
+        'finite-float' => true,
         'class-string' => true,
         'interface-string' => true,
         'trait-string' => true,

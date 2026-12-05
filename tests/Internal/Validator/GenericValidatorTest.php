@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprFloatNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprIntegerNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstFetchNode;
@@ -38,6 +39,8 @@ class GenericConstFlagsFixture
     public const FLAG_B = 2;
     public const FLAGS_ARRAY = [1, 2, 4];
     public const SCALAR_CONST = 'not_an_array';
+    public const MIN_RATIO = 0.0;
+    public const MAX_RATIO = 1.5;
 }
 
 describe('GenericValidator Unit Tests', function () {
@@ -272,6 +275,65 @@ describe('GenericValidator Unit Tests', function () {
         ]);
         expect($this->validator->validate(500, $maxRange, 'val', $this->registry))->toBeNull()
             ->and($this->validator->validate(-1, $maxRange, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+        ;
+    });
+
+    test('validates float ranges with int/float/min/max/constant bounds and rejects NAN and non-numeric inputs', function () {
+        $range = new GenericTypeNode(new IdentifierTypeNode('float'), [
+            new ConstExprIntegerNode('0'),
+            new ConstExprFloatNode('1.5'),
+        ]);
+
+        expect($this->validator->validate(0, $range, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(0.0, $range, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(1, $range, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(1.5, $range, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(-0.001, $range, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+            ->and($this->validator->validate(1.501, $range, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+            ->and($this->validator->validate(INF, $range, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+            ->and($this->validator->validate(-INF, $range, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+            ->and($this->validator->validate(NAN, $range, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+            ->and($this->validator->validate('0.5', $range, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+        ;
+
+        $minRange = new GenericTypeNode(new IdentifierTypeNode('float'), [
+            new IdentifierTypeNode('min'),
+            new ConstExprFloatNode('10.5'),
+        ]);
+        expect($this->validator->validate(-INF, $minRange, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(-500.5, $minRange, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(10.5, $minRange, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(10.6, $minRange, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+            ->and($this->validator->validate(NAN, $minRange, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+        ;
+
+        $maxRange = new GenericTypeNode(new IdentifierTypeNode('float'), [
+            new ConstExprFloatNode('0.5'),
+            new IdentifierTypeNode('max'),
+        ]);
+        expect($this->validator->validate(INF, $maxRange, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(0.5, $maxRange, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(0.49, $maxRange, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+            ->and($this->validator->validate(-INF, $maxRange, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+            ->and($this->validator->validate(NAN, $maxRange, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+        ;
+
+        $fullMinMaxRange = new GenericTypeNode(new IdentifierTypeNode('float'), [
+            new IdentifierTypeNode('min'),
+            new IdentifierTypeNode('max'),
+        ]);
+        expect($this->validator->validate(INF, $fullMinMaxRange, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(-INF, $fullMinMaxRange, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(0.0, $fullMinMaxRange, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(NAN, $fullMinMaxRange, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
+        ;
+
+        $constRange = new GenericTypeNode(new IdentifierTypeNode('double'), [
+            new ConstTypeNode(new ConstFetchNode(GenericConstFlagsFixture::class, 'MIN_RATIO')),
+            new ConstTypeNode(new ConstFetchNode(GenericConstFlagsFixture::class, 'MAX_RATIO')),
+        ]);
+        expect($this->validator->validate(0.75, $constRange, 'val', $this->registry))->toBeNull()
+            ->and($this->validator->validate(2.0, $constRange, 'val', $this->registry))->toBeInstanceOf(ErrorMessage::class)
         ;
     });
 
