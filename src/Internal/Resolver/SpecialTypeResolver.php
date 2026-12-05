@@ -103,6 +103,7 @@ final class SpecialTypeResolver
         'value-of' => true,
         'int-mask' => true,
         'int-mask-of' => true,
+        'new' => true,
         'number' => true,
         'numeric' => true,
         'truthy' => true,
@@ -1178,13 +1179,17 @@ final class SpecialTypeResolver
      */
     private static function getClassConstant(string $fqcn, string $constName, bool $autoload = true): mixed
     {
+        if ($fqcn === '') {
+            return \defined($constName) ? \constant($constName) : null;
+        }
+
         if (! isset(self::$classConstantCache[$fqcn][$constName]) && ! \array_key_exists($constName, self::$classConstantCache[$fqcn] ?? [])) {
             if (! $autoload && ! self::symbolExists($fqcn, false)) {
                 return null;
             }
 
             $val = null;
-            if ($fqcn !== '' && self::symbolExists($fqcn, $autoload)) {
+            if (self::symbolExists($fqcn, $autoload)) {
                 try {
                     /** @var class-string<object> $fqcn */
                     $refClass = new \ReflectionClass($fqcn);
@@ -1201,7 +1206,7 @@ final class SpecialTypeResolver
         return self::$classConstantCache[$fqcn][$constName];
     }
 
-    private static function resolveConstantOffsetValue(string $fqcn, string $constName, string|int $offsetKey, bool $autoload = true): ?TypeNode
+    public static function resolveConstantOffsetValue(string $fqcn, string $constName, string|int $offsetKey, bool $autoload = true): ?TypeNode
     {
         $constValue = self::getClassConstant($fqcn, $constName, $autoload);
         if (\is_array($constValue) && \array_key_exists($offsetKey, $constValue)) {
@@ -1211,6 +1216,18 @@ final class SpecialTypeResolver
             }
             if (\is_int($val)) {
                 return new ConstTypeNode(new ConstExprIntegerNode((string) $val));
+            }
+            if (\is_float($val)) {
+                return new ConstTypeNode(new \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprFloatNode((string) $val));
+            }
+            if ($val === true) {
+                return new ConstTypeNode(new \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprTrueNode());
+            }
+            if ($val === false) {
+                return new ConstTypeNode(new \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprFalseNode());
+            }
+            if ($val === null) {
+                return new ConstTypeNode(new \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprNullNode());
             }
         }
 

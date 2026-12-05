@@ -240,4 +240,40 @@ describe('TemplateSubstitutor Unit Tests', function () {
 
         expect((string) $result2->items[0]->valueType)->toBe('string');
     });
+
+    test('resolves new<T> for literal class-strings, ::class fetches, class-string<X>, unions, and constant array offsets', function () {
+        $newT = new GenericTypeNode(new IdentifierTypeNode('new'), [new IdentifierTypeNode('T')]);
+
+        $resString = TemplateSubstitutor::substitute($newT, [
+            'T' => new PHPStan\PhpDocParser\Ast\Type\ConstTypeNode(
+                new ConstExprStringNode(stdClass::class, ConstExprStringNode::SINGLE_QUOTED)
+            ),
+        ]);
+        expect((string) $resString)->toBe(stdClass::class);
+
+        $resClassConst = TemplateSubstitutor::substitute($newT, [
+            'T' => new PHPStan\PhpDocParser\Ast\Type\ConstTypeNode(
+                new PHPStan\PhpDocParser\Ast\ConstExpr\ConstFetchNode(DateTimeImmutable::class, 'class')
+            ),
+        ]);
+        expect((string) $resClassConst)->toBe(DateTimeImmutable::class);
+
+        $resClassString = TemplateSubstitutor::substitute($newT, [
+            'T' => new GenericTypeNode(new IdentifierTypeNode('class-string'), [new IdentifierTypeNode(DateTimeInterface::class)]),
+        ]);
+        expect((string) $resClassString)->toBe(DateTimeInterface::class);
+
+        $resBareClassString = TemplateSubstitutor::substitute($newT, [
+            'T' => new IdentifierTypeNode('class-string'),
+        ]);
+        expect((string) $resBareClassString)->toBe('object');
+
+        $resUnion = TemplateSubstitutor::substitute($newT, [
+            'T' => new UnionTypeNode([
+                new PHPStan\PhpDocParser\Ast\Type\ConstTypeNode(new PHPStan\PhpDocParser\Ast\ConstExpr\ConstFetchNode(DateTime::class, 'class')),
+                new PHPStan\PhpDocParser\Ast\Type\ConstTypeNode(new PHPStan\PhpDocParser\Ast\ConstExpr\ConstFetchNode(DateTimeImmutable::class, 'class')),
+            ]),
+        ]);
+        expect((string) $resUnion)->toBe('(DateTime | DateTimeImmutable)');
+    });
 });

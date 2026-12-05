@@ -117,6 +117,14 @@ final class ConstValidator implements TypeValidatorInterface
                 return [false, null];
             }
 
+            if (strtolower($constName) === 'class') {
+                if (ClassNameValidator::isValid($className)) {
+                    return self::$classConstantCache[$className][$constName] = [true, ltrim($className, '\\')];
+                }
+
+                return self::$classConstantCache[$className][$constName] = [false, null];
+            }
+
             if (isset(self::$classConstantCache[$className]) && \array_key_exists($constName, self::$classConstantCache[$className])) {
                 return self::$classConstantCache[$className][$constName];
             }

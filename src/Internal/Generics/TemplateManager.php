@@ -3470,6 +3470,17 @@ final class TemplateManager
             return null;
         }
 
+        if ($expr instanceof ConstFetchNode) {
+            if ($expr->className !== '' && strtolower($expr->name) === 'class') {
+                return ltrim($expr->className, '\\');
+            }
+
+            $constVal = self::resolveRawConstantValue($expr->className, $expr->name);
+            if ($constVal !== null) {
+                return $constVal;
+            }
+        }
+
         $ok = false;
 
         return null;
@@ -3572,6 +3583,12 @@ final class TemplateManager
                     return self::checkVariance($existing, $expandedExpected, $variance);
                 }
             }
+            if ($baseExpected === 'new' && isset($expected->genericTypes[0])) {
+                $resolvedNew = TemplateSubstitutor::resolveNewType($expected->genericTypes[0]);
+                if ($resolvedNew !== null) {
+                    return self::checkVariance($existing, $resolvedNew, $variance);
+                }
+            }
         }
 
         if ($existing instanceof GenericTypeNode) {
@@ -3580,6 +3597,12 @@ final class TemplateManager
                 $expandedExisting = self::expandKeyOrValueOf($existing);
                 if ($expandedExisting !== null) {
                     return self::checkVariance($expandedExisting, $expected, $variance);
+                }
+            }
+            if ($baseExisting === 'new' && isset($existing->genericTypes[0])) {
+                $resolvedNew = TemplateSubstitutor::resolveNewType($existing->genericTypes[0]);
+                if ($resolvedNew !== null) {
+                    return self::checkVariance($resolvedNew, $expected, $variance);
                 }
             }
         }
@@ -3598,6 +3621,25 @@ final class TemplateManager
             $val2 = self::extractLiteralConstValue($expected, $ok2);
             if ($ok1 && $ok2) {
                 return $val1 === $val2;
+            }
+        }
+
+        if ($existing instanceof ConstTypeNode) {
+            $litOk = false;
+            $litVal = self::extractLiteralConstValue($existing, $litOk);
+            if ($litOk && \is_string($litVal) && ClassNameValidator::isValidClassString($litVal)) {
+                if ($expected instanceof IdentifierTypeNode && strtolower($expected->name) === 'class-string') {
+                    return true;
+                }
+
+                if ($expected instanceof GenericTypeNode && strtolower((string) $expected->type) === 'class-string') {
+                    $targetBound = $expected->genericTypes[0] ?? null;
+                    if ($targetBound === null) {
+                        return true;
+                    }
+
+                    return self::checkVariance(new IdentifierTypeNode(ltrim($litVal, '\\')), $targetBound, GenericTypeNode::VARIANCE_COVARIANT);
+                }
             }
         }
 
