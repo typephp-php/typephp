@@ -3,6 +3,59 @@
 declare(strict_types=1);
 
 /**
+ * @template K
+ * @template V
+ *
+ * @implements IteratorAggregate<K, V>
+ */
+final class UnionIterableMapFixture implements IteratorAggregate
+{
+    /**
+     * @param array<int|string, mixed> $entries
+     */
+    public function __construct(private array $entries)
+    {
+    }
+
+    /**
+     * @return Traversable<K, V>
+     */
+    public function getIterator(): Traversable
+    {
+        return new ArrayIterator($this->entries);
+    }
+}
+
+/**
+ * @template E
+ *
+ * @param iterable<E>|Closure():iterable<E> $source
+ */
+function testUnionIterableOrClosureParamPreservesAggregate(iterable|Closure $source): bool
+{
+    return $source instanceof IteratorAggregate;
+}
+
+/**
+ * @template K
+ * @template V
+ *
+ * @param iterable<array{0: K, 1: V}>|UnionIterableMapFixture<K, V>|Closure():iterable<array{0: K, 1: V}> $data
+ */
+function testUnionPairsOrMapParamPreservesMap(iterable|Closure $data): bool
+{
+    return $data instanceof UnionIterableMapFixture;
+}
+
+/**
+ * @return iterable<array{0: string, 1: int}>|UnionIterableMapFixture<string, string>
+ */
+function testReturnUnionPairsOrMap(mixed $val): iterable
+{
+    return $val;
+}
+
+/**
  * @return ?iterable<int>
  */
 function testReturnNullableIterable(mixed $val): ?iterable
@@ -237,6 +290,23 @@ describe('Nullable and Union Iterable / Generator Return Wrapping', function () 
             $wrappedGen = testReturnUnionGeneratorOrArray($badGen);
             expect(fn () => iterator_to_array($wrappedGen))
                 ->toThrow(TypeError::class, 'Return iterator value must be of type int')
+            ;
+        });
+
+        test('does not wrap IteratorAggregate or matching Traversable class branches in union parameters or returns', function () {
+            /** @var UnionIterableMapFixture<string, string> $map */
+            $map = new UnionIterableMapFixture(['k' => 'value_0']);
+
+            expect(testUnionIterableOrClosureParamPreservesAggregate($map))->toBeTrue();
+            expect(testUnionPairsOrMapParamPreservesMap($map))->toBeTrue();
+
+            $returnedMap = testReturnUnionPairsOrMap($map);
+            expect($returnedMap)->toBe($map);
+            expect(iterator_to_array($returnedMap))->toBe(['k' => 'value_0']);
+
+            $badPairs = testReturnUnionPairsOrMap(new ArrayIterator([['k', 'not-an-int']]));
+            expect(fn () => iterator_to_array($badPairs))
+                ->toThrow(TypeError::class, "Return iterator value['1'] must be of type int")
             ;
         });
     });

@@ -9,7 +9,9 @@ use Iterator;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use Traversable;
@@ -258,10 +260,35 @@ final class IterableWrapper
             }
         }
 
+        while ($typeNode instanceof NullableTypeNode) {
+            $typeNode = $typeNode->type;
+        }
+
+        if ($typeNode instanceof UnionTypeNode) {
+            $nonNullNode = null;
+            $nonNullCount = 0;
+            foreach ($typeNode->types as $member) {
+                if ($member instanceof IdentifierTypeNode && strtolower($member->name) === 'null') {
+                    continue;
+                }
+                $nonNullCount++;
+                $nonNullNode = $member;
+            }
+            if ($nonNullCount === 1 && $nonNullNode !== null) {
+                $typeNode = $nonNullNode;
+            }
+        }
+
+        $baseName = '';
+        if ($typeNode instanceof IdentifierTypeNode) {
+            $baseName = strtolower(ltrim($typeNode->name, '\\'));
+        } elseif ($typeNode instanceof GenericTypeNode) {
+            $baseName = strtolower(ltrim((string) $typeNode->type, '\\'));
+        }
+
         $result = null;
-        $traversableNode = self::extractTraversableTypeNode($typeNode, null, $plan['aliases']);
-        if ($traversableNode !== null) {
-            [$keyTypeNode, $itemTypeNode] = self::extractKeyAndItemTypeNodes($traversableNode, $plan['aliases']);
+        if (isset(self::STANDARD_ITERABLES[$baseName])) {
+            [$keyTypeNode, $itemTypeNode] = self::extractKeyAndItemTypeNodes($typeNode, $plan['aliases']);
             if (! self::isUnconstrainedKey($keyTypeNode) || ! self::isUnconstrained($itemTypeNode)) {
                 $result = [$keyTypeNode, $itemTypeNode];
             }
@@ -473,7 +500,12 @@ final class IterableWrapper
     {
         /** @var list<TypeNode> $matches */
         $matches = [];
-        self::collectTraversableBranches($typeNode, $iterable, $aliases, $matches);
+        $hasOtherMatchingBranch = false;
+        self::collectTraversableBranches($typeNode, $iterable, $aliases, $matches, $hasOtherMatchingBranch);
+
+        if ($hasOtherMatchingBranch) {
+            return null;
+        }
 
         if (\count($matches) === 1) {
             return $matches[0];
@@ -505,7 +537,8 @@ final class IterableWrapper
         TypeNode $typeNode,
         mixed $iterable,
         array $aliases,
-        array &$matches
+        array &$matches,
+        bool &$hasOtherMatchingBranch
     ): void {
         while ($typeNode instanceof NullableTypeNode) {
             $typeNode = $typeNode->type;
@@ -520,7 +553,7 @@ final class IterableWrapper
 
         if ($typeNode instanceof UnionTypeNode) {
             foreach ($typeNode->types as $member) {
-                self::collectTraversableBranches($member, $iterable, $aliases, $matches);
+                self::collectTraversableBranches($member, $iterable, $aliases, $matches, $hasOtherMatchingBranch);
             }
 
             return;
@@ -533,9 +566,47 @@ final class IterableWrapper
             $baseName = strtolower(ltrim((string) $typeNode->type, '\\'));
         }
 
-        if ($baseName !== '' && isset(self::STANDARD_ITERABLES[$baseName]) && self::traversableBranchMatchesValue($baseName, $iterable)) {
-            $matches[] = $typeNode;
+        if ($baseName !== '' && isset(self::STANDARD_ITERABLES[$baseName])) {
+            if (self::traversableBranchMatchesValue($baseName, $iterable)) {
+                $matches[] = $typeNode;
+            }
+
+            return;
         }
+
+        if ($iterable instanceof Traversable && self::nonStandardBranchMatchesTraversable($typeNode, $iterable)) {
+            $hasOtherMatchingBranch = true;
+        }
+    }
+
+    /**
+     * @param Traversable<mixed, mixed> $iterable
+     */
+    private static function nonStandardBranchMatchesTraversable(TypeNode $typeNode, Traversable $iterable): bool
+    {
+        if ($typeNode instanceof IdentifierTypeNode) {
+            $name = ltrim($typeNode->name, '\\');
+            $lower = strtolower($name);
+
+            if ($lower === 'object' || $lower === 'mixed') {
+                return true;
+            }
+
+            return ! SpecialTypeResolver::isBuiltInTypeKeyword($name) && ($iterable instanceof $name);
+        }
+
+        if ($typeNode instanceof GenericTypeNode) {
+            $name = ltrim((string) $typeNode->type, '\\');
+            $lower = strtolower($name);
+
+            if ($lower === 'object' || $lower === 'mixed') {
+                return true;
+            }
+
+            return ! SpecialTypeResolver::isBuiltInTypeKeyword($name) && ($iterable instanceof $name);
+        }
+
+        return $typeNode instanceof ObjectShapeNode || $typeNode instanceof IntersectionTypeNode;
     }
 
     private static function traversableBranchMatchesValue(string $baseName, mixed $iterable): bool
