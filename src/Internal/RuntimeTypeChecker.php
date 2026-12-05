@@ -2502,14 +2502,7 @@ final class RuntimeTypeChecker
                 }
             }
 
-            $isTraversableIterable = false;
-            if ($resolvedType instanceof IdentifierTypeNode) {
-                $baseName = strtolower(ltrim($resolvedType->name, '\\'));
-                $isTraversableIterable = isset(ReturnChecker::GENERIC_ITERABLES[$baseName]);
-            } elseif ($resolvedType instanceof GenericTypeNode) {
-                $baseName = strtolower(ltrim((string) $resolvedType->type, '\\'));
-                $isTraversableIterable = isset(ReturnChecker::GENERIC_ITERABLES[$baseName]);
-            }
+            $isTraversableIterable = IterableWrapper::containsTraversableIterable($resolvedType);
 
             if (! $isTraversableIterable && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])) {
                 [$op, $extra] = self::compileSimpleReturnOp($resolvedType);
@@ -2544,7 +2537,7 @@ final class RuntimeTypeChecker
             }
 
             if ($isTraversableIterable && $value instanceof Traversable) {
-                return self::wrapIterable($effectiveFunction, 'return', $value);
+                return self::wrapIterable($effectiveFunction, 'return', $value, $thisObj, $resolvedType);
             }
 
             return $value;
@@ -2955,8 +2948,13 @@ final class RuntimeTypeChecker
     /**
      * Wraps an iterable or generator parameter to lazily validate items during iteration.
      */
-    public static function wrapIterable(string $function, string $paramName, mixed $iterable, object|string|null $thisOrClass = null): mixed
-    {
+    public static function wrapIterable(
+        string $function,
+        string $paramName,
+        mixed $iterable,
+        object|string|null $thisOrClass = null,
+        ?TypeNode $resolvedTypeNode = null
+    ): mixed {
         if (! self::$isEnabled || (\is_array($iterable) && $paramName !== 'return') || ! is_iterable($iterable)) {
             return $iterable;
         }
@@ -2968,7 +2966,15 @@ final class RuntimeTypeChecker
             return $iterable;
         }
 
-        return IterableWrapper::wrap($function, $paramName, $iterable, self::$registry ??= new TypeValidatorRegistry(), $thisOrClass);
+        $registry = self::$registry ??= new TypeValidatorRegistry();
+
+        if ($resolvedTypeNode !== null && $iterable instanceof Traversable) {
+            $prefix = ($paramName === 'return') ? "$effectiveFunction(): Return iterator" : "$effectiveFunction(): Iterator \$$paramName";
+
+            return IterableWrapper::wrapTypeNode($resolvedTypeNode, $iterable, $prefix, $registry, $effectiveFunction);
+        }
+
+        return IterableWrapper::wrap($function, $paramName, $iterable, $registry, $thisOrClass);
     }
 
     /**
