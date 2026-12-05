@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace TypePHP\Internal\Validator;
 
+use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprFloatNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprIntegerNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstFetchNode;
@@ -42,10 +43,13 @@ final class GenericValidator implements TypeValidatorInterface
     private const KIND_INT_MASK = 9;
     private const KIND_INT_MASK_OF = 10;
     private const KIND_OBJECT_GENERIC = 11;
+    private const KIND_FLOAT_RANGE = 12;
 
     private const BUILTIN_GENERICS = [
         'int' => true,
         'integer' => true,
+        'float' => true,
+        'double' => true,
         'class-string' => true,
         'list' => true,
         'non-empty-list' => true,
@@ -209,6 +213,36 @@ final class GenericValidator implements TypeValidatorInterface
             return null;
         }
 
+        if ($kind === self::KIND_FLOAT_RANGE) {
+            if (! \is_float($value) && ! \is_int($value)) {
+                return ErrorFactory::createError($context . ' must be of type float, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
+            }
+
+            $floatValue = (float) $value;
+            if (is_nan($floatValue)) {
+                return ErrorFactory::createError($context . ' must be a non-NaN float matching ' . $genericNode . ', float (NAN) given');
+            }
+
+            /** @var array{0: int|float|null, 1: int|float|null} $bounds */
+            $bounds = $compiled[1];
+            [$minVal, $maxVal] = $bounds;
+            $redact = $isSensitive || Config::isRedactValuesEnabled();
+
+            if ($minVal !== null && $floatValue < (float) $minVal) {
+                $valDisplay = $redact ? 'float given' : "$value given";
+
+                return ErrorFactory::createError($context . " must be >= $minVal, $valDisplay");
+            }
+
+            if ($maxVal !== null && $floatValue > (float) $maxVal) {
+                $valDisplay = $redact ? 'float given' : "$value given";
+
+                return ErrorFactory::createError($context . " must be <= $maxVal, $valDisplay");
+            }
+
+            return null;
+        }
+
         if ($kind === self::KIND_CLASS_STRING) {
             return $this->validateClassString($value, $genericNode, $context, $isSensitive);
         }
@@ -269,6 +303,13 @@ final class GenericValidator implements TypeValidatorInterface
                 [
                     isset($node->genericTypes[0]) ? $this->resolveIntBound($node->genericTypes[0]) : null,
                     isset($node->genericTypes[1]) ? $this->resolveIntBound($node->genericTypes[1]) : null,
+                ],
+            ],
+            'float', 'double' => [
+                self::KIND_FLOAT_RANGE,
+                [
+                    isset($node->genericTypes[0]) ? $this->resolveFloatBound($node->genericTypes[0]) : null,
+                    isset($node->genericTypes[1]) ? $this->resolveFloatBound($node->genericTypes[1]) : null,
                 ],
             ],
             'class-string' => [self::KIND_CLASS_STRING, $node->genericTypes[0] ?? null],
@@ -1135,6 +1176,67 @@ final class GenericValidator implements TypeValidatorInterface
         $str = (string) $node;
         if (is_numeric($str)) {
             return (int) $str;
+        }
+
+        return null;
+    }
+
+    private function resolveFloatBound(PhpDocNode $node): int|float|null
+    {
+        if ($node instanceof ConstExprIntegerNode) {
+            return (int) $node->value;
+        }
+
+        if ($node instanceof ConstExprFloatNode) {
+            return (float) $node->value;
+        }
+
+        if ($node instanceof ConstTypeNode) {
+            $expr = $node->constExpr;
+            if ($expr instanceof ConstExprIntegerNode) {
+                return (int) $expr->value;
+            }
+            if ($expr instanceof ConstExprFloatNode) {
+                return (float) $expr->value;
+            }
+            if ($expr instanceof ConstFetchNode) {
+                $val = $this->resolveConstantValue($expr->className, $expr->name);
+                if (\is_int($val) || \is_float($val)) {
+                    return $val;
+                }
+            }
+        }
+
+        if ($node instanceof ConstFetchNode) {
+            $val = $this->resolveConstantValue($node->className, $node->name);
+            if (\is_int($val) || \is_float($val)) {
+                return $val;
+            }
+        }
+
+        if ($node instanceof IdentifierTypeNode) {
+            $name = $node->name;
+            $lower = strtolower($name);
+            if ($lower === 'min' || $lower === 'max' || $lower === '*') {
+                return null;
+            }
+
+            if (is_numeric($name)) {
+                return str_contains($name, '.') || stripos($name, 'e') !== false ? (float) $name : (int) $name;
+            }
+
+            $target = $this->extractConstantTarget($node);
+            if ($target !== null) {
+                $val = $this->resolveConstantValue($target[0], $target[1]);
+                if (\is_int($val) || \is_float($val)) {
+                    return $val;
+                }
+            }
+        }
+
+        $str = (string) $node;
+        if (is_numeric($str)) {
+            return str_contains($str, '.') || stripos($str, 'e') !== false ? (float) $str : (int) $str;
         }
 
         return null;

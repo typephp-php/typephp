@@ -38,6 +38,8 @@ final class EliminationSafetyPolicy
     private const PERMISSIBLE_NON_OBJECT_GENERICS = [
         'int' => true,
         'integer' => true,
+        'float' => true,
+        'double' => true,
         'int-mask' => true,
         'int-mask-of' => true,
         'value-of' => true,

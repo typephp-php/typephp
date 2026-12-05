@@ -159,6 +159,7 @@ final class InlineChecker
         'non-positive-float' => true,
         'non-negative-float' => true,
         'non-zero-float' => true,
+        'finite-float' => true,
         'non-empty-string' => true,
         'numeric-string' => true,
         'lowercase-string' => true,
@@ -185,6 +186,8 @@ final class InlineChecker
     private const SCALAR_GENERIC_TYPES = [
         'int' => true,
         'integer' => true,
+        'float' => true,
+        'double' => true,
         'int-mask' => true,
         'int-mask-of' => true,
         'class-string' => true,

@@ -39,6 +39,8 @@ final class StaticTypeEvaluator
     private const PERMISSIBLE_GENERIC_CONTAINERS = [
         'int' => true,
         'integer' => true,
+        'float' => true,
+        'double' => true,
         'int-mask' => true,
         'int-mask-of' => true,
         'value-of' => true,

@@ -142,6 +142,7 @@ final class DocblockParser
             'non-positive-float' => true,
             'non-negative-float' => true,
             'non-zero-float' => true,
+            'finite-float' => true,
             'double' => true,
         ],
         'double' => [
@@ -150,6 +151,7 @@ final class DocblockParser
             'non-positive-float' => true,
             'non-negative-float' => true,
             'non-zero-float' => true,
+            'finite-float' => true,
             'double' => true,
         ],
         'bool' => [
@@ -366,7 +368,7 @@ final class DocblockParser
                 if (! ($inner instanceof IdentifierTypeNode)) {
                     if ($inner instanceof GenericTypeNode) {
                         $base = strtolower((string) $inner->type);
-                        if (! \in_array($base, ['class-string', 'int', 'integer', 'int-mask', 'int-mask-of', 'key-of', 'value-of'], true)) {
+                        if (! \in_array($base, ['class-string', 'int', 'integer', 'float', 'double', 'int-mask', 'int-mask-of', 'key-of', 'value-of'], true)) {
                             $paramsNeedPreInference = true;
                         }
                     } else {
@@ -1851,6 +1853,10 @@ final class DocblockParser
         }
 
         if (($builtin === 'int' || $builtin === 'integer') && str_starts_with($refinement, 'int<')) {
+            return true;
+        }
+
+        if (($builtin === 'float' || $builtin === 'double') && (str_starts_with($refinement, 'float<') || str_starts_with($refinement, 'double<'))) {
             return true;
         }
 

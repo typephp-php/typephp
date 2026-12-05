@@ -177,6 +177,10 @@ final class ScalarEvaluator
                 return self::satisfiesIntRange($value, $typeNode);
             }
 
+            if ($base === 'float' || $base === 'double') {
+                return self::satisfiesFloatRange($value, $typeNode);
+            }
+
             if ($base === 'int-mask' || $base === 'int-mask-of') {
                 return self::satisfiesIntMask($value, $typeNode);
             }
@@ -185,7 +189,7 @@ final class ScalarEvaluator
         if ($typeNode instanceof IdentifierTypeNode) {
             return match (strtolower($typeNode->name)) {
                 'int', 'integer', 'scalar', 'numeric', 'number', 'mixed' => true,
-                'float', 'double' => true,
+                'float', 'double', 'finite-float' => true,
                 'positive-int', 'positive-float' => $value > 0,
                 'negative-int', 'negative-float' => $value < 0,
                 'non-positive-int', 'non-positive-float' => $value <= 0,
@@ -279,9 +283,17 @@ final class ScalarEvaluator
                 && abs($value - (float) $typeNode->constExpr->value) < ArithmeticEvaluator::FLOAT_EPSILON;
         }
 
+        if ($typeNode instanceof GenericTypeNode) {
+            $base = strtolower((string) $typeNode->type);
+            if ($base === 'float' || $base === 'double') {
+                return self::satisfiesFloatRange($value, $typeNode);
+            }
+        }
+
         if ($typeNode instanceof IdentifierTypeNode) {
             return match (strtolower($typeNode->name)) {
                 'float', 'double', 'scalar', 'numeric', 'number', 'mixed' => true,
+                'finite-float' => is_finite($value),
                 'positive-float' => $value > 0.0,
                 'negative-float' => $value < 0.0,
                 'non-positive-float' => $value <= 0.0,
@@ -294,6 +306,65 @@ final class ScalarEvaluator
         }
 
         return false;
+    }
+
+    /**
+     * Verifies if an int or float falls within static `float<min, max>` bounds.
+     */
+    private static function satisfiesFloatRange(int|float $value, GenericTypeNode $node): bool
+    {
+        $floatValue = (float) $value;
+        if (is_nan($floatValue)) {
+            return false;
+        }
+
+        $min = self::resolveFloatRangeBound($node->genericTypes[0] ?? null);
+        $max = self::resolveFloatRangeBound($node->genericTypes[1] ?? null);
+
+        if ($min !== null && $floatValue < (float) $min) {
+            return false;
+        }
+
+        if ($max !== null && $floatValue > (float) $max) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Resolves numeric bounds from float range AST nodes, ignoring 'min', 'max', and '*'.
+     */
+    private static function resolveFloatRangeBound(?TypeNode $boundNode): int|float|null
+    {
+        if ($boundNode === null) {
+            return null;
+        }
+
+        if ($boundNode instanceof ConstTypeNode) {
+            if ($boundNode->constExpr instanceof ConstExprIntegerNode) {
+                return (int) $boundNode->constExpr->value;
+            }
+
+            if ($boundNode->constExpr instanceof ConstExprFloatNode) {
+                return (float) $boundNode->constExpr->value;
+            }
+        }
+
+        if ($boundNode instanceof IdentifierTypeNode) {
+            $name = strtolower($boundNode->name);
+            if ($name === 'min' || $name === 'max' || $name === '*') {
+                return null;
+            }
+
+            if (is_numeric($boundNode->name)) {
+                return str_contains($boundNode->name, '.') || stripos($boundNode->name, 'e') !== false
+                    ? (float) $boundNode->name
+                    : (int) $boundNode->name;
+            }
+        }
+
+        return null;
     }
 
     /**
