@@ -58,6 +58,11 @@ final class UnionValidator implements TypeValidatorInterface
      */
     private static ?WeakMap $compiledUnionCache = null;
 
+    public static function reset(): void
+    {
+        self::$compiledUnionCache = null;
+    }
+
     public function validate(mixed $value, TypeNode $node, string $context, TypeValidatorRegistry $registry, bool $isSensitive = false): ?ErrorMessage
     {
         /** @var UnionTypeNode $unionNode */

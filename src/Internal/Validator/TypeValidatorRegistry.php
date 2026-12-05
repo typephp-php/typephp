@@ -57,6 +57,7 @@ final class TypeValidatorRegistry
         ArrayShapeValidator::reset();
         ObjectShapeValidator::reset();
         ConstValidator::reset();
+        UnionValidator::reset();
     }
 
     public function __construct()

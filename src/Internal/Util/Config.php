@@ -856,7 +856,6 @@ final class Config
     public static function reset(): void
     {
         self::$cachedConfig = null;
-        ContractVisitor::reset();
         self::$projectRoot = null;
         self::$resolvedConfigFile = null;
         self::$enabled = true;
