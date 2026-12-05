@@ -3594,7 +3594,7 @@ final class TemplateManager
         }
 
         if ($expected instanceof UnionTypeNode && $variance !== GenericTypeNode::VARIANCE_INVARIANT) {
-            return self::checkExpectedUnionCovariant($existing, $expected);
+            return self::checkExpectedUnion($existing, $expected, $variance);
         }
 
         if ($existing instanceof UnionTypeNode && $variance !== GenericTypeNode::VARIANCE_INVARIANT) {
@@ -3602,11 +3602,11 @@ final class TemplateManager
         }
 
         if ($expected instanceof IntersectionTypeNode && $variance !== GenericTypeNode::VARIANCE_INVARIANT) {
-            return self::checkExpectedIntersectionCovariant($existing, $expected);
+            return self::checkExpectedIntersection($existing, $expected, $variance);
         }
 
         if ($existing instanceof IntersectionTypeNode && $variance !== GenericTypeNode::VARIANCE_INVARIANT) {
-            return self::checkExistingIntersectionCovariant($existing, $expected);
+            return self::checkExistingIntersection($existing, $expected, $variance);
         }
 
         if ($existing instanceof ArrayTypeNode && $expected instanceof ArrayTypeNode) {
@@ -3725,7 +3725,7 @@ final class TemplateManager
         }
 
         if ($expected instanceof UnionTypeNode) {
-            return self::checkExpectedUnionCovariant($existing, $expected);
+            return self::checkExpectedUnion($existing, $expected, $variance);
         }
 
         if ($existing instanceof UnionTypeNode) {
@@ -3733,11 +3733,11 @@ final class TemplateManager
         }
 
         if ($expected instanceof IntersectionTypeNode) {
-            return self::checkExpectedIntersectionCovariant($existing, $expected);
+            return self::checkExpectedIntersection($existing, $expected, $variance);
         }
 
         if ($existing instanceof IntersectionTypeNode) {
-            return self::checkExistingIntersectionCovariant($existing, $expected);
+            return self::checkExistingIntersection($existing, $expected, $variance);
         }
 
         $existingStr = (string) $existing;
@@ -3879,7 +3879,7 @@ final class TemplateManager
         return false;
     }
 
-    private static function checkExpectedUnionCovariant(TypeNode $existing, UnionTypeNode $expected): bool
+    private static function checkExpectedUnion(TypeNode $existing, UnionTypeNode $expected, string $variance): bool
     {
         if ($existing instanceof IdentifierTypeNode) {
             self::$compiledUnionMembersCache ??= new WeakMap();
@@ -3914,7 +3914,7 @@ final class TemplateManager
 
         if ($existing instanceof UnionTypeNode) {
             foreach ($existing->types as $existingVariant) {
-                if (! self::checkExpectedUnionCovariant($existingVariant, $expected)) {
+                if (! self::checkExpectedUnion($existingVariant, $expected, $variance)) {
                     return false;
                 }
             }
@@ -3923,7 +3923,7 @@ final class TemplateManager
         }
 
         foreach ($expected->types as $unionVariant) {
-            if (self::checkVariance($existing, $unionVariant, GenericTypeNode::VARIANCE_COVARIANT)) {
+            if (self::checkVariance($existing, $unionVariant, $variance)) {
                 return true;
             }
         }
@@ -3942,10 +3942,10 @@ final class TemplateManager
         return true;
     }
 
-    private static function checkExpectedIntersectionCovariant(TypeNode $existing, IntersectionTypeNode $expected): bool
+    private static function checkExpectedIntersection(TypeNode $existing, IntersectionTypeNode $expected, string $variance): bool
     {
         foreach ($expected->types as $intersectionMember) {
-            if (! self::checkVariance($existing, $intersectionMember, GenericTypeNode::VARIANCE_COVARIANT)) {
+            if (! self::checkVariance($existing, $intersectionMember, $variance)) {
                 return false;
             }
         }
@@ -3953,10 +3953,10 @@ final class TemplateManager
         return true;
     }
 
-    private static function checkExistingIntersectionCovariant(IntersectionTypeNode $existing, TypeNode $expected): bool
+    private static function checkExistingIntersection(IntersectionTypeNode $existing, TypeNode $expected, string $variance): bool
     {
         foreach ($existing->types as $existingMember) {
-            if (self::checkVariance($existingMember, $expected, GenericTypeNode::VARIANCE_COVARIANT)) {
+            if (self::checkVariance($existingMember, $expected, $variance)) {
                 return true;
             }
         }
