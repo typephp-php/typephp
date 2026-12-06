@@ -778,17 +778,22 @@ final class ContractVisitor extends NodeVisitorAbstract
         $targetVarExpr = null;
         $varName = null;
         $typeString = null;
+        $iteratedContainerType = null;
 
         if ($node->expr instanceof Node\Expr\Variable && \is_string($node->expr->name)) {
             $varName = $node->expr->name;
             $typeString = $this->scopeManager->getVarTypeFromScope($varName);
             $targetVarExpr = $node->expr;
+            $iteratedContainerType = $typeString;
         } elseif (($chainInfo = $this->extractMemberChain($node->expr)) !== null) {
             $root = $chainInfo['root'];
             if ($root instanceof Node\Expr\Variable && \is_string($root->name)) {
                 $varName = $root->name;
                 $typeString = $this->scopeManager->getVarTypeFromScope($varName);
                 $targetVarExpr = $root;
+                if ($typeString !== null) {
+                    $iteratedContainerType = $this->deduceMemberChainType($typeString, $chainInfo['chain']);
+                }
             }
         }
 
@@ -796,7 +801,10 @@ final class ContractVisitor extends NodeVisitorAbstract
             return null;
         }
 
-        if (Config::isEliminateStaticallyProvenChecksEnabled() && self::isLoopBodyFreeOfOpaqueMutations($node)) {
+        if (
+            Config::isEliminateStaticallyProvenChecksEnabled()
+            && $this->canEliminateForeachBoundaryCheck($node, $iteratedContainerType)
+        ) {
             return null;
         }
 
@@ -812,6 +820,29 @@ final class ContractVisitor extends NodeVisitorAbstract
         return $checkStmt;
     }
 
+    private function canEliminateForeachBoundaryCheck(Node\Stmt\Foreach_ $node, ?string $iteratedContainerType): bool
+    {
+        if ($iteratedContainerType === null) {
+            return false;
+        }
+
+        if (! ($node->valueVar instanceof Node\Expr\Variable) || ! \is_string($node->valueVar->name)) {
+            return false;
+        }
+
+        $homogeneousElementType = TypeDeducer::deduceHomogeneousElementType($iteratedContainerType);
+        if ($homogeneousElementType === null) {
+            return false;
+        }
+
+        $activeValueType = $this->scopeManager->getVarTypeFromScope($node->valueVar->name);
+        if ($activeValueType !== $homogeneousElementType) {
+            return false;
+        }
+
+        return self::isLoopBodyFreeOfOpaqueMutations($node);
+    }
+
     private static function isLoopBodyFreeOfOpaqueMutations(Node\Stmt\Foreach_ $node): bool
     {
         $visitor = new class () extends NodeVisitorAbstract {
@@ -825,7 +856,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                     return NodeTraverser::DONT_TRAVERSE_CHILDREN;
                 }
 
-                if ($n instanceof Node\Expr\CallLike || $n instanceof Node\Expr\AssignRef) {
+                if ($n instanceof Node\Expr\CallLike || $n instanceof Node\Expr\AssignRef || $n instanceof Node\Stmt\Unset_) {
                     $this->hasOpaqueCalls = true;
 
                     return NodeTraverser::STOP_TRAVERSAL;
