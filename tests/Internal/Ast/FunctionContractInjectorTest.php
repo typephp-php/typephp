@@ -671,5 +671,51 @@ PHP;
                 ->and(FunctionContractInjector::canEliminateSetupScope($closureVariadic, $docSatisfied, false, false, false, null, false, $satisfiedTypes))->toBeFalse()
             ;
         });
+
+        test('canEliminateSetupScope eliminates setupScope for matching native class, nullable class, self, and object doc types while keeping generic and template doc types', function () {
+            $docExactClass = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param User $u */');
+            $docNullableClass = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param User|null $u */');
+            $docObject = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param object $u */');
+            $docSelf = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param self $u */');
+            $docMismatchedClass = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param Admin $u */');
+            $docGenericClass = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param Box<int> $u */');
+            $docTemplate = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param T $u */');
+
+            $classParam = new Node\Param(new Node\Expr\Variable('u'), null, new Node\Name('User'));
+            $nullableClassParam = new Node\Param(new Node\Expr\Variable('u'), null, new Node\NullableType(new Node\Name('User')));
+            $selfParam = new Node\Param(new Node\Expr\Variable('u'), null, new Node\Name('self'));
+            $templateParam = new Node\Param(new Node\Expr\Variable('u'), null, new Node\Name('T'));
+
+            $fnClass = new Node\Stmt\Function_('acceptUser', ['params' => [$classParam], 'stmts' => []]);
+            $fnNullableClass = new Node\Stmt\Function_('acceptNullableUser', ['params' => [$nullableClassParam], 'stmts' => []]);
+            $fnSelf = new Node\Stmt\ClassMethod('acceptSelf', ['params' => [$selfParam], 'stmts' => []]);
+            $fnTemplate = new Node\Stmt\ClassMethod('acceptTemplate', ['params' => [$templateParam], 'stmts' => []]);
+
+            $userType = ['u' => new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('User')];
+            $nullableUserType = ['u' => new PHPStan\PhpDocParser\Ast\Type\UnionTypeNode([
+                new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('User'),
+                new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('null'),
+            ])];
+            $objectType = ['u' => new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('object')];
+            $selfType = ['u' => new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('self')];
+            $adminType = ['u' => new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('Admin')];
+            $genericBoxType = ['u' => new PHPStan\PhpDocParser\Ast\Type\GenericTypeNode(
+                new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('Box'),
+                [new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('int')]
+            )];
+            $templateType = ['u' => new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('T')];
+            $effectiveTemplates = [
+                'T' => new PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode('T', null, ''),
+            ];
+
+            expect(FunctionContractInjector::canEliminateSetupScope($fnClass, $docExactClass, false, false, false, null, false, $userType))->toBeTrue()
+                ->and(FunctionContractInjector::canEliminateSetupScope($fnNullableClass, $docNullableClass, false, false, false, null, false, $nullableUserType))->toBeTrue()
+                ->and(FunctionContractInjector::canEliminateSetupScope($fnClass, $docObject, false, false, false, null, false, $objectType))->toBeTrue()
+                ->and(FunctionContractInjector::canEliminateSetupScope($fnSelf, $docSelf, true, false, false, null, false, $selfType))->toBeTrue()
+                ->and(FunctionContractInjector::canEliminateSetupScope($fnClass, $docMismatchedClass, false, false, false, null, false, $adminType))->toBeFalse()
+                ->and(FunctionContractInjector::canEliminateSetupScope($fnClass, $docGenericClass, false, false, false, null, false, $genericBoxType))->toBeFalse()
+                ->and(FunctionContractInjector::canEliminateSetupScope($fnTemplate, $docTemplate, true, false, false, null, false, $templateType, $effectiveTemplates))->toBeFalse()
+            ;
+        });
     });
 });

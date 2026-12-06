@@ -207,11 +207,21 @@ final class ScalarEvaluator
 
     /**
      * Verifies if an integer falls within static `int<min, max>` bounds.
+     * Returns false when either bound is unresolvable (e.g. constants or templates)
+     * so enforcement stays deferred to runtime.
      */
     private static function satisfiesIntRange(int $value, GenericTypeNode $node): bool
     {
-        $min = self::resolveRangeBound($node->genericTypes[0] ?? null);
-        $max = self::resolveRangeBound($node->genericTypes[1] ?? null);
+        if (\count($node->genericTypes) > 2) {
+            return false;
+        }
+
+        [$minResolvable, $min] = self::resolveRangeBound($node->genericTypes[0] ?? null, 'min');
+        [$maxResolvable, $max] = self::resolveRangeBound($node->genericTypes[1] ?? null, 'max');
+
+        if (! $minResolvable || ! $maxResolvable) {
+            return false;
+        }
 
         if ($min !== null && $value < $min) {
             return false;
@@ -247,30 +257,34 @@ final class ScalarEvaluator
     }
 
     /**
-     * Resolves integer bounds from range AST nodes, ignoring 'min', 'max', and '*'.
+     * Resolves integer bounds from range AST nodes.
+     * Distinguishes omitted or explicitly unbounded keywords ('min'/'max'/'*') from
+     * unresolvable bounds (constants, templates, non-integer literals).
+     *
+     * @return array{0: bool, 1: ?int}
      */
-    private static function resolveRangeBound(?TypeNode $boundNode): ?int
+    private static function resolveRangeBound(?TypeNode $boundNode, string $unboundedKeyword): array
     {
         if ($boundNode === null) {
-            return null;
+            return [true, null];
         }
 
         if ($boundNode instanceof ConstTypeNode && $boundNode->constExpr instanceof ConstExprIntegerNode) {
-            return (int) $boundNode->constExpr->value;
+            return [true, (int) $boundNode->constExpr->value];
         }
 
         if ($boundNode instanceof IdentifierTypeNode) {
             $name = strtolower($boundNode->name);
-            if ($name === 'min' || $name === 'max' || $name === '*') {
-                return null;
+            if ($name === $unboundedKeyword || $name === '*') {
+                return [true, null];
             }
 
-            if (is_numeric($boundNode->name)) {
-                return (int) $boundNode->name;
+            if (preg_match('/^-?\d+$/', $boundNode->name) === 1) {
+                return [true, (int) $boundNode->name];
             }
         }
 
-        return null;
+        return [false, null];
     }
 
     /**
@@ -310,16 +324,26 @@ final class ScalarEvaluator
 
     /**
      * Verifies if an int or float falls within static `float<min, max>` bounds.
+     * Returns false when either bound is unresolvable (e.g. constants or templates)
+     * so enforcement stays deferred to runtime.
      */
     private static function satisfiesFloatRange(int|float $value, GenericTypeNode $node): bool
     {
+        if (\count($node->genericTypes) > 2) {
+            return false;
+        }
+
         $floatValue = (float) $value;
         if (is_nan($floatValue)) {
             return false;
         }
 
-        $min = self::resolveFloatRangeBound($node->genericTypes[0] ?? null);
-        $max = self::resolveFloatRangeBound($node->genericTypes[1] ?? null);
+        [$minResolvable, $min] = self::resolveFloatRangeBound($node->genericTypes[0] ?? null, 'min');
+        [$maxResolvable, $max] = self::resolveFloatRangeBound($node->genericTypes[1] ?? null, 'max');
+
+        if (! $minResolvable || ! $maxResolvable) {
+            return false;
+        }
 
         if ($min !== null && $floatValue < (float) $min) {
             return false;
@@ -333,38 +357,44 @@ final class ScalarEvaluator
     }
 
     /**
-     * Resolves numeric bounds from float range AST nodes, ignoring 'min', 'max', and '*'.
+     * Resolves numeric bounds from float range AST nodes.
+     * Distinguishes omitted or explicitly unbounded keywords ('min'/'max'/'*') from
+     * unresolvable bounds (constants, templates, non-numeric literals).
+     *
+     * @return array{0: bool, 1: int|float|null}
      */
-    private static function resolveFloatRangeBound(?TypeNode $boundNode): int|float|null
+    private static function resolveFloatRangeBound(?TypeNode $boundNode, string $unboundedKeyword): array
     {
         if ($boundNode === null) {
-            return null;
+            return [true, null];
         }
 
         if ($boundNode instanceof ConstTypeNode) {
             if ($boundNode->constExpr instanceof ConstExprIntegerNode) {
-                return (int) $boundNode->constExpr->value;
+                return [true, (int) $boundNode->constExpr->value];
             }
 
             if ($boundNode->constExpr instanceof ConstExprFloatNode) {
-                return (float) $boundNode->constExpr->value;
+                return [true, (float) $boundNode->constExpr->value];
             }
         }
 
         if ($boundNode instanceof IdentifierTypeNode) {
             $name = strtolower($boundNode->name);
-            if ($name === 'min' || $name === 'max' || $name === '*') {
-                return null;
+            if ($name === $unboundedKeyword || $name === '*') {
+                return [true, null];
             }
 
             if (is_numeric($boundNode->name)) {
-                return str_contains($boundNode->name, '.') || stripos($boundNode->name, 'e') !== false
+                $num = str_contains($boundNode->name, '.') || stripos($boundNode->name, 'e') !== false
                     ? (float) $boundNode->name
                     : (int) $boundNode->name;
+
+                return [true, $num];
             }
         }
 
-        return null;
+        return [false, null];
     }
 
     /**

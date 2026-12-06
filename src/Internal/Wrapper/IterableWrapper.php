@@ -27,6 +27,7 @@ use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Reporting\ViolationCollector;
 use TypePHP\Internal\Resolver\CallerBoundaryResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
+use TypePHP\Internal\Util\Config;
 use TypePHP\Internal\Util\IgnoreManager;
 use TypePHP\Internal\Validator\GenericValidator;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
@@ -38,6 +39,20 @@ use TypePHP\Internal\Validator\TypeValidatorRegistry;
  */
 final class IterableWrapper
 {
+    private const BIT_INT = 1;
+
+    private const BIT_STRING = 2;
+
+    private const BIT_BOOL = 4;
+
+    private const BIT_FLOAT = 8;
+
+    private const BIT_OBJECT = 16;
+
+    private const BIT_NULL = 32;
+
+    private const BIT_ARRAY = 64;
+
     private const STANDARD_ITERABLES = [
         'iterable' => true,
         'traversable' => true,
@@ -385,6 +400,40 @@ final class IterableWrapper
         return [$keyTypeNode, $itemTypeNode];
     }
 
+    private static function compilePrimitiveUnionMask(?TypeNode $node): int
+    {
+        if (! ($node instanceof UnionTypeNode)) {
+            return 0;
+        }
+
+        $mask = 0;
+        foreach ($node->types as $member) {
+            if (! ($member instanceof IdentifierTypeNode)) {
+                return 0;
+            }
+
+            $bit = match (strtolower($member->name)) {
+                'int', 'integer' => self::BIT_INT,
+                'string' => self::BIT_STRING,
+                'bool', 'boolean' => self::BIT_BOOL,
+                'float', 'double' => self::BIT_FLOAT,
+                'object' => self::BIT_OBJECT,
+                'null' => self::BIT_NULL,
+                'array' => self::BIT_ARRAY,
+                'array-key' => self::BIT_INT | self::BIT_STRING,
+                default => 0,
+            };
+
+            if ($bit === 0) {
+                return 0;
+            }
+
+            $mask |= $bit;
+        }
+
+        return $mask;
+    }
+
     /**
      * Builds a validation closure to check yielded keys and values during iteration.
      *
@@ -409,10 +458,7 @@ final class IterableWrapper
                     $registry
                 );
                 if ($err !== null) {
-                    if ($function !== '' && CallerBoundaryResolver::shouldBypass($function)) {
-                        return;
-                    }
-                    if (CallerBoundaryResolver::isCallerVendor()) {
+                    if ($function !== '' ? CallerBoundaryResolver::shouldBypass($function) : (Config::isVendorBoundaryOnlyEnabled() && CallerBoundaryResolver::isCallerVendor())) {
                         return;
                     }
                     if (IgnoreManager::isCallerIgnored()) {
@@ -436,21 +482,30 @@ final class IterableWrapper
             $itemTypeNode = null;
         }
 
-        return function (mixed $key, mixed $value) use ($registry, $keyTypeNode, $itemTypeNode, $keyName, $valName, $prefix, $function): void {
+        $keyMask = self::compilePrimitiveUnionMask($keyTypeNode);
+        $valMask = self::compilePrimitiveUnionMask($itemTypeNode);
+
+        return function (mixed $key, mixed $value) use ($registry, $keyTypeNode, $itemTypeNode, $keyName, $valName, $keyMask, $valMask, $prefix, $function): void {
             if ($keyTypeNode !== null && $key !== null) {
-                $keyOk = match ($keyName) {
-                    'int', 'integer' => \is_int($key),
-                    'string' => \is_string($key),
-                    default => false,
-                };
+                $keyOk = $keyMask !== 0
+                    ? (
+                        (\is_string($key) && ($keyMask & self::BIT_STRING) !== 0)
+                        || (\is_int($key) && ($keyMask & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
+                        || (\is_object($key) && ($keyMask & self::BIT_OBJECT) !== 0)
+                        || (\is_bool($key) && ($keyMask & self::BIT_BOOL) !== 0)
+                        || (\is_float($key) && ($keyMask & self::BIT_FLOAT) !== 0)
+                        || (\is_array($key) && ($keyMask & self::BIT_ARRAY) !== 0)
+                    )
+                    : match ($keyName) {
+                        'int', 'integer' => \is_int($key),
+                        'string' => \is_string($key),
+                        default => false,
+                    };
 
                 if (! $keyOk) {
                     $err = $registry->validate($key, $keyTypeNode, '');
                     if ($err !== null) {
-                        if ($function !== '' && CallerBoundaryResolver::shouldBypass($function)) {
-                            return;
-                        }
-                        if (CallerBoundaryResolver::isCallerVendor()) {
+                        if ($function !== '' ? CallerBoundaryResolver::shouldBypass($function) : (Config::isVendorBoundaryOnlyEnabled() && CallerBoundaryResolver::isCallerVendor())) {
                             return;
                         }
                         if (IgnoreManager::isCallerIgnored()) {
@@ -467,20 +522,27 @@ final class IterableWrapper
             }
 
             if ($itemTypeNode !== null) {
-                $valOk = match ($valName) {
-                    'int', 'integer' => \is_int($value),
-                    'string' => \is_string($value),
-                    'bool', 'boolean' => \is_bool($value),
-                    default => false,
-                };
+                $valOk = $valMask !== 0
+                    ? (
+                        (\is_string($value) && ($valMask & self::BIT_STRING) !== 0)
+                        || (\is_int($value) && ($valMask & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
+                        || (\is_object($value) && ($valMask & self::BIT_OBJECT) !== 0)
+                        || (\is_bool($value) && ($valMask & self::BIT_BOOL) !== 0)
+                        || (\is_float($value) && ($valMask & self::BIT_FLOAT) !== 0)
+                        || ($value === null && ($valMask & self::BIT_NULL) !== 0)
+                        || (\is_array($value) && ($valMask & self::BIT_ARRAY) !== 0)
+                    )
+                    : match ($valName) {
+                        'int', 'integer' => \is_int($value),
+                        'string' => \is_string($value),
+                        'bool', 'boolean' => \is_bool($value),
+                        default => false,
+                    };
 
                 if (! $valOk) {
                     $err = $registry->validate($value, $itemTypeNode, '');
                     if ($err !== null) {
-                        if ($function !== '' && CallerBoundaryResolver::shouldBypass($function)) {
-                            return;
-                        }
-                        if (CallerBoundaryResolver::isCallerVendor()) {
+                        if ($function !== '' ? CallerBoundaryResolver::shouldBypass($function) : (Config::isVendorBoundaryOnlyEnabled() && CallerBoundaryResolver::isCallerVendor())) {
                             return;
                         }
                         if (IgnoreManager::isCallerIgnored()) {

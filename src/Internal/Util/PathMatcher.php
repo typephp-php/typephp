@@ -59,6 +59,13 @@ final class PathMatcher
     private static array $canonicalPathCache = [];
 
     /**
+     * Cache for mayPathBeIncluded pre-filter decisions per raw path.
+     *
+     * @var array<string, bool>
+     */
+    private static array $mayIncludeCache = [];
+
+    /**
      * Resets compiled pattern, prefix, directory, and canonical path caches.
      */
     public static function reset(): void
@@ -67,6 +74,7 @@ final class PathMatcher
         self::$compiledExcludesCache = [];
         self::$includePrefixCache = [];
         self::$canonicalPathCache = [];
+        self::$mayIncludeCache = [];
         self::$cachedCacheDir = null;
         self::$cachedLibSrcDir = null;
         self::$cachedLibBinPath = null;
@@ -298,6 +306,15 @@ final class PathMatcher
      */
     public static function mayPathBeIncluded(string $normalizedPath): bool
     {
+        if (isset(self::$mayIncludeCache[$normalizedPath])) {
+            return self::$mayIncludeCache[$normalizedPath];
+        }
+
+        return self::$mayIncludeCache[$normalizedPath] = self::computeMayPathBeIncluded($normalizedPath);
+    }
+
+    private static function computeMayPathBeIncluded(string $normalizedPath): bool
+    {
         $canon = self::canonicalizePath($normalizedPath);
         $lower = strtolower($canon);
 
@@ -349,25 +366,28 @@ final class PathMatcher
             || (! $isSystemVar && str_contains($canon, '/var/'))
             || ($isSystemVar && str_contains($canonAfterSystemVar, '/var/'))
         ) {
-            if (! self::hasIncludeMatchingPrefix('var/', $includes)) {
+            if (! self::hasIncludeMatchingPrefix('var/', $includes) && ! self::isPathIncluded($canon, $includes, $excludes)) {
                 return false;
             }
         }
 
         if (str_contains($canon, '/storage/') || str_starts_with($canon, 'storage/')) {
-            if (! self::hasIncludeMatchingPrefix('storage/', $includes)) {
+            if (! self::hasIncludeMatchingPrefix('storage/', $includes) && ! self::isPathIncluded($canon, $includes, $excludes)) {
                 return false;
             }
         }
 
         if (str_contains($canon, '/tests/') || str_starts_with($canon, 'tests/')) {
-            if (! self::hasIncludeMatchingPrefix('tests/', $includes)) {
+            if (! self::hasIncludeMatchingPrefix('tests/', $includes) && ! self::isPathIncluded($canon, $includes, $excludes)) {
                 return false;
             }
         }
 
         if (str_contains($canon, '/Migration/') || str_contains($canon, '/migration/')) {
-            if (self::hasIncludeMatchingPrefix('Migration', $excludes) || self::hasIncludeMatchingPrefix('migration', $excludes)) {
+            if (
+                (self::hasIncludeMatchingPrefix('Migration', $excludes) || self::hasIncludeMatchingPrefix('migration', $excludes))
+                && ! self::isPathIncluded($canon, $includes, $excludes)
+            ) {
                 return false;
             }
         }

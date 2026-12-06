@@ -3036,7 +3036,7 @@ final class RuntimeTypeChecker
             return IterableWrapper::wrapTypeNode($resolvedTypeNode, $iterable, $prefix, $registry, $effectiveFunction);
         }
 
-        return IterableWrapper::wrap($function, $paramName, $iterable, $registry, $thisOrClass);
+        return IterableWrapper::wrap($effectiveFunction, $paramName, $iterable, $registry, $thisOrClass);
     }
 
     /**

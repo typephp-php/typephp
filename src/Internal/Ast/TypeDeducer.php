@@ -119,6 +119,50 @@ final class TypeDeducer
     }
 
     /**
+     * Returns the element type ONLY when the container is a homogeneous collection
+     * whose element contract is invariant across all keys (e.g. T[], list<T>, array<K, V> without key templates).
+     * Returns null for heterogeneous shapes, class-string-map, key-dependent arrays, or unions.
+     */
+    public static function deduceHomogeneousElementType(string $typeString): ?string
+    {
+        $typeNode = self::parseTypeString($typeString);
+        if ($typeNode === null) {
+            return null;
+        }
+
+        while ($typeNode instanceof NullableTypeNode) {
+            $typeNode = $typeNode->type;
+        }
+
+        if ($typeNode instanceof ArrayTypeNode) {
+            return (string) $typeNode->type;
+        }
+
+        if ($typeNode instanceof GenericTypeNode) {
+            $base = strtolower((string) $typeNode->type);
+            $count = \count($typeNode->genericTypes);
+
+            if (\in_array($base, ['list', 'non-empty-list'], true) && $count >= 1) {
+                return (string) $typeNode->genericTypes[0];
+            }
+
+            if (\in_array($base, ['array', 'non-empty-array', 'iterable'], true) && $count >= 1) {
+                if ($count >= 2) {
+                    if ($typeNode->genericTypes[0] instanceof TemplateDeclarationTypeNode) {
+                        return null;
+                    }
+
+                    return (string) $typeNode->genericTypes[1];
+                }
+
+                return (string) $typeNode->genericTypes[0];
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Deduces the key type of a collection.
      */
     public static function deduceKeyType(string $typeString): string

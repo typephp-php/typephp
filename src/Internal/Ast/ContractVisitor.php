@@ -546,11 +546,15 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
 
             $typeString = $varTag[0];
+            $classAliases = $this->localClassAliases[$className] ?? [];
 
             try {
                 [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
                 $tokens = new TokenIterator($lexer->tokenize(DocblockNormalizer::normalize($typeString)));
                 $typeNode = $typeParser->parse($tokens);
+                if ($classAliases !== []) {
+                    $typeNode = DocblockParser::substituteAliases($typeNode, $classAliases);
+                }
 
                 foreach ($stmt->consts as $const) {
                     $constName = $const->name->toString();
@@ -665,8 +669,8 @@ final class ContractVisitor extends NodeVisitorAbstract
         $paramsByName = [];
 
         foreach ($callableParams as $idx => $pNode) {
-            $pName = $pNode->parameterName !== null ? ltrim($pNode->parameterName, '$') : null;
-            if ($pName !== null) {
+            $pName = $pNode->parameterName !== null ? ltrim($pNode->parameterName, '$') : '';
+            if ($pName !== '') {
                 $paramsByName[$pName] = $pNode;
             } elseif (isset($closure->params[$idx])) {
                 $closureParam = $closure->params[$idx];
@@ -676,10 +680,10 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
-        foreach ($closure->params as $param) {
+        foreach ($closure->params as $idx => $param) {
             if ($param->var instanceof Node\Expr\Variable && \is_string($param->var->name)) {
                 $pName = $param->var->name;
-                $pContract = $paramsByName[$pName] ?? null;
+                $pContract = $paramsByName[$pName] ?? ($callableParams[$idx] ?? null);
 
                 if ($pContract !== null) {
                     $typeStr = (string) $pContract->type;
@@ -778,17 +782,22 @@ final class ContractVisitor extends NodeVisitorAbstract
         $targetVarExpr = null;
         $varName = null;
         $typeString = null;
+        $iteratedContainerType = null;
 
         if ($node->expr instanceof Node\Expr\Variable && \is_string($node->expr->name)) {
             $varName = $node->expr->name;
             $typeString = $this->scopeManager->getVarTypeFromScope($varName);
             $targetVarExpr = $node->expr;
+            $iteratedContainerType = $typeString;
         } elseif (($chainInfo = $this->extractMemberChain($node->expr)) !== null) {
             $root = $chainInfo['root'];
             if ($root instanceof Node\Expr\Variable && \is_string($root->name)) {
                 $varName = $root->name;
                 $typeString = $this->scopeManager->getVarTypeFromScope($varName);
                 $targetVarExpr = $root;
+                if ($typeString !== null) {
+                    $iteratedContainerType = $this->deduceMemberChainType($typeString, $chainInfo['chain']);
+                }
             }
         }
 
@@ -796,7 +805,10 @@ final class ContractVisitor extends NodeVisitorAbstract
             return null;
         }
 
-        if (Config::isEliminateStaticallyProvenChecksEnabled() && self::isLoopBodyFreeOfOpaqueMutations($node)) {
+        if (
+            Config::isEliminateStaticallyProvenChecksEnabled()
+            && $this->canEliminateForeachBoundaryCheck($node, $iteratedContainerType)
+        ) {
             return null;
         }
 
@@ -812,6 +824,29 @@ final class ContractVisitor extends NodeVisitorAbstract
         return $checkStmt;
     }
 
+    private function canEliminateForeachBoundaryCheck(Node\Stmt\Foreach_ $node, ?string $iteratedContainerType): bool
+    {
+        if ($iteratedContainerType === null) {
+            return false;
+        }
+
+        if (! ($node->valueVar instanceof Node\Expr\Variable) || ! \is_string($node->valueVar->name)) {
+            return false;
+        }
+
+        $homogeneousElementType = TypeDeducer::deduceHomogeneousElementType($iteratedContainerType);
+        if ($homogeneousElementType === null) {
+            return false;
+        }
+
+        $activeValueType = $this->scopeManager->getVarTypeFromScope($node->valueVar->name);
+        if ($activeValueType !== $homogeneousElementType) {
+            return false;
+        }
+
+        return self::isLoopBodyFreeOfOpaqueMutations($node);
+    }
+
     private static function isLoopBodyFreeOfOpaqueMutations(Node\Stmt\Foreach_ $node): bool
     {
         $visitor = new class () extends NodeVisitorAbstract {
@@ -825,7 +860,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                     return NodeTraverser::DONT_TRAVERSE_CHILDREN;
                 }
 
-                if ($n instanceof Node\Expr\CallLike || $n instanceof Node\Expr\AssignRef) {
+                if ($n instanceof Node\Expr\CallLike || $n instanceof Node\Expr\AssignRef || $n instanceof Node\Stmt\Unset_) {
                     $this->hasOpaqueCalls = true;
 
                     return NodeTraverser::STOP_TRAVERSAL;
@@ -961,6 +996,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         $defaultProps = [];
         $hasConstructor = false;
         $classTemplates = null;
+        $classAliases = $this->classStack !== [] ? (end($this->classStack)['aliases'] ?? []) : [];
 
         foreach ($node->stmts as $stmt) {
             if ($stmt instanceof Node\Stmt\ClassMethod && strtolower($stmt->name->toString()) === '__construct') {
@@ -995,6 +1031,9 @@ final class ContractVisitor extends NodeVisitorAbstract
                             [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
                             $tokens = new TokenIterator($lexer->tokenize(DocblockNormalizer::normalize($varTag[0])));
                             $propTypeNode = $typeParser->parse($tokens);
+                            if ($classAliases !== []) {
+                                $propTypeNode = DocblockParser::substituteAliases($propTypeNode, $classAliases);
+                            }
 
                             if ($classTemplates !== [] && DocblockParser::typeReferencesTemplate($propTypeNode, $classTemplates)) {
                                 continue;
@@ -2136,6 +2175,12 @@ final class ContractVisitor extends NodeVisitorAbstract
                     [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
                     $tokens = new TokenIterator($lexer->tokenize(DocblockNormalizer::normalize($typeString)));
                     $parsedType = $typeParser->parse($tokens);
+                    if ($this->classStack !== []) {
+                        $classAliases = end($this->classStack)['aliases'] ?? [];
+                        if ($classAliases !== []) {
+                            $parsedType = DocblockParser::substituteAliases($parsedType, $classAliases);
+                        }
+                    }
                 } catch (\Throwable $e) {
                     DebugLog::swallowed($e); // @codeCoverageIgnore
                 }
@@ -3657,6 +3702,12 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         if (Config::isEliminateStaticallyProvenChecksEnabled()) {
             $typeNode = $this->parseUnsetTypeCached($typeString);
+            if ($typeNode !== null && $this->classStack !== []) {
+                $classAliases = end($this->classStack)['aliases'] ?? [];
+                if ($classAliases !== []) {
+                    $typeNode = DocblockParser::substituteAliases($typeNode, $classAliases);
+                }
+            }
             if ($typeNode !== null && StaticTypeEvaluator::isUnsetSafe($typeNode, $chain)) {
                 return false;
             }
