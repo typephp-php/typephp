@@ -34,6 +34,7 @@ use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\Config;
+use TypePHP\Internal\Validator\GenericValidator;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
 use TypePHP\Internal\Wrapper\CallableWrapper;
 
@@ -118,6 +119,13 @@ final class InlineChecker
     private static array $resolvedFileTypeCache = [];
 
     /**
+     * Memoized check for whether a TypeNode contains any CallableTypeNode signature.
+     *
+     * @var \WeakMap<TypeNode, bool>|null
+     */
+    private static ?\WeakMap $containsCallableSignatureCache = null;
+
+    /**
      * Resets internal type node and function caches. Useful for test isolation.
      */
     public static function reset(): void
@@ -130,6 +138,7 @@ final class InlineChecker
         self::$classHasSelfOutCache = [];
         self::$resolvedStaticPropertyTypeCache = [];
         self::$instancePropertyTypeCache = null;
+        self::$containsCallableSignatureCache = null;
     }
 
     /**
@@ -220,7 +229,8 @@ final class InlineChecker
         TypeValidatorRegistry $registry,
         ?string $caller = null,
         mixed $thisOrClass = null,
-        bool $allowEmptyShape = true
+        bool $allowEmptyShape = true,
+        bool $wrapCallables = true
     ): mixed {
         if (! Config::hasActiveInlineChecks()) {
             return $value;
@@ -290,18 +300,8 @@ final class InlineChecker
                 TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
             }
 
-            if (Config::isInlineCallablesEnabled()) {
-                if ($typeNode instanceof CallableTypeNode || ($typeNode instanceof IdentifierTypeNode && strtolower($typeNode->name) === 'callable')) {
-                    $cbPrefix = ($varName === 'return') ? 'Return value: Callback' : "Variable \$$varName: Callback";
-
-                    return CallableWrapper::wrapTypeNode($typeNode, $value, $cbPrefix, $registry);
-                }
-
-                if ($typeNode instanceof ArrayShapeNode && \is_array($value)) {
-                    $value = self::wrapShapeCallables($typeNode, $value, $context, $registry);
-                } elseif (\is_array($value)) {
-                    $value = self::wrapCollectionCallables($typeNode, $value, $context, $registry);
-                }
+            if ($wrapCallables && Config::isInlineCallablesEnabled()) {
+                $value = self::wrapValueCallables($typeNode, $value, $context, $registry);
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
@@ -312,16 +312,13 @@ final class InlineChecker
     }
 
     /**
-     * Directly validates a mutated collection element in O(1) for hybrid validation mode.
-     *
-     * Returns ErrorMessage on violation, true when directly validated OK,
-     * or false when the resolved type (e.g. ArrayShapeNode, UnionTypeNode) must fall back
-     * to prospective whole-structure validation.
+     * Directly validates a mutated collection element in O(1) for hybrid validation mode,
+     * wrapping the leaf value when its contract contains a callable signature.
      *
      * @param list<array{0: 'dim'|'prop', 1: mixed}> $path
      */
     public static function validateCollectionElementMutation(
-        mixed $value,
+        mixed &$value,
         array $path,
         string $typeString,
         string $varName,
@@ -370,8 +367,16 @@ final class InlineChecker
 
                 if ($aaContract['valueType'] !== null) {
                     $context = "Variable \${$varName}" . ($key !== null ? "['{$keyStr}']" : '[]');
+                    $valErr = $registry->validate($value, $aaContract['valueType'], $context);
+                    if ($valErr !== null) {
+                        return $valErr;
+                    }
 
-                    return $registry->validate($value, $aaContract['valueType'], $context) ?? true;
+                    if (Config::isInlineCallablesEnabled()) {
+                        $value = self::wrapValueCallables($aaContract['valueType'], $value, $context, $registry);
+                    }
+
+                    return true;
                 }
 
                 return true;
@@ -379,6 +384,21 @@ final class InlineChecker
 
             if ($typeNode instanceof GenericTypeNode) {
                 $base = strtolower((string) $typeNode->type);
+
+                if ($base === 'class-string-map') {
+                    if ($key === null) {
+                        return false;
+                    }
+
+                    return GenericValidator::validateClassStringMapSingleEntry(
+                        $key,
+                        $value,
+                        $typeNode,
+                        "Variable \${$varName} key",
+                        "Variable \${$varName}['{$keyStr}']",
+                        $registry
+                    ) ?? true;
+                }
 
                 if ($base === 'list' || $base === 'non-empty-list') {
                     if ($key !== null && ! \is_int($key)) {
@@ -388,8 +408,16 @@ final class InlineChecker
                     $valueType = $typeNode->genericTypes[0] ?? null;
                     if ($valueType !== null) {
                         $context = "Variable \${$varName}" . ($key !== null ? "[{$key}]" : '[]');
+                        $valErr = $registry->validate($value, $valueType, $context);
+                        if ($valErr !== null) {
+                            return $valErr;
+                        }
 
-                        return $registry->validate($value, $valueType, $context) ?? true;
+                        if (Config::isInlineCallablesEnabled()) {
+                            $value = self::wrapValueCallables($valueType, $value, $context, $registry);
+                        }
+
+                        return true;
                     }
 
                     return true;
@@ -397,6 +425,22 @@ final class InlineChecker
 
                 if (isset(self::ARRAY_TYPES[$base])) {
                     $genericCount = \count($typeNode->genericTypes);
+
+                    if ($genericCount >= 2 && $typeNode->genericTypes[0] instanceof TemplateDeclarationTypeNode) {
+                        if ($key === null) {
+                            return false;
+                        }
+
+                        return GenericValidator::validateDependentSingleEntry(
+                            $key,
+                            $value,
+                            $typeNode->genericTypes[0],
+                            $typeNode->genericTypes[1],
+                            "Variable \${$varName} key",
+                            "Variable \${$varName}['{$keyStr}']",
+                            $registry
+                        ) ?? true;
+                    }
 
                     if ($genericCount >= 2 && $key !== null) {
                         $keyType = $typeNode->genericTypes[0];
@@ -412,8 +456,16 @@ final class InlineChecker
 
                     if ($valueType !== null) {
                         $context = "Variable \${$varName}" . ($key !== null ? "['{$keyStr}']" : '[]');
+                        $valErr = $registry->validate($value, $valueType, $context);
+                        if ($valErr !== null) {
+                            return $valErr;
+                        }
 
-                        return $registry->validate($value, $valueType, $context) ?? true;
+                        if (Config::isInlineCallablesEnabled()) {
+                            $value = self::wrapValueCallables($valueType, $value, $context, $registry);
+                        }
+
+                        return true;
                     }
 
                     return true;
@@ -424,8 +476,16 @@ final class InlineChecker
 
             if ($typeNode instanceof ArrayTypeNode) {
                 $context = "Variable \${$varName}" . ($key !== null ? "[{$keyStr}]" : '[]');
+                $valErr = $registry->validate($value, $typeNode->type, $context);
+                if ($valErr !== null) {
+                    return $valErr;
+                }
 
-                return $registry->validate($value, $typeNode->type, $context) ?? true;
+                if (Config::isInlineCallablesEnabled()) {
+                    $value = self::wrapValueCallables($typeNode->type, $value, $context, $registry);
+                }
+
+                return true;
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
@@ -452,69 +512,524 @@ final class InlineChecker
     }
 
     /**
-     * Recursively wraps callable items nested inside array shapes.
-     *
-     * @param array<int|string, mixed> $value
-     *
-     * @return array<int|string, mixed>
+     * Checks whether a TypeNode contains any CallableTypeNode signature (memoized in O(1)).
      */
-    private static function wrapShapeCallables(ArrayShapeNode $shapeNode, array $value, string $context, TypeValidatorRegistry $registry): array
+    public static function typeContainsCallableSignature(TypeNode $node): bool
     {
-        foreach ($shapeNode->items as $item) {
-            $key = null;
-            if ($item->keyName instanceof \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode) {
-                $key = $item->keyName->value;
-            } elseif ($item->keyName instanceof IdentifierTypeNode) {
-                $key = $item->keyName->name;
-            } elseif ($item->keyName instanceof \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprIntegerNode) {
-                $key = (int) $item->keyName->value;
-            } elseif ($item->keyName !== null) {
-                $key = (string) $item->keyName;
-            }
+        if ($node instanceof CallableTypeNode) {
+            return true;
+        }
 
-            if ($key !== null && \array_key_exists($key, $value)) {
-                if ($item->valueType instanceof CallableTypeNode) {
-                    $cbPrefix = $context . "['" . $key . "']: Callback";
-                    $value[$key] = CallableWrapper::wrapTypeNode($item->valueType, $value[$key], $cbPrefix, $registry);
-                } elseif ($item->valueType instanceof ArrayShapeNode && \is_array($value[$key])) {
-                    $value[$key] = self::wrapShapeCallables($item->valueType, $value[$key], $context . "['" . $key . "']", $registry);
+        if ($node instanceof IdentifierTypeNode || $node instanceof ConstTypeNode) {
+            return false;
+        }
+
+        self::$containsCallableSignatureCache ??= new \WeakMap();
+        if (isset(self::$containsCallableSignatureCache[$node])) {
+            return self::$containsCallableSignatureCache[$node];
+        }
+
+        return self::$containsCallableSignatureCache[$node] = self::computeTypeContainsCallableSignature($node);
+    }
+
+    private static function computeTypeContainsCallableSignature(TypeNode $node): bool
+    {
+        while ($node instanceof NullableTypeNode || $node instanceof ArrayTypeNode) {
+            $node = $node->type;
+        }
+
+        if ($node instanceof CallableTypeNode) {
+            return true;
+        }
+
+        if ($node instanceof GenericTypeNode) {
+            foreach ($node->genericTypes as $gt) {
+                if (self::typeContainsCallableSignature($gt)) {
+                    return true;
                 }
             }
+
+            return false;
+        }
+
+        if ($node instanceof UnionTypeNode || $node instanceof IntersectionTypeNode) {
+            foreach ($node->types as $member) {
+                if (self::typeContainsCallableSignature($member)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($node instanceof ArrayShapeNode) {
+            foreach ($node->items as $item) {
+                if (self::typeContainsCallableSignature($item->valueType)) {
+                    return true;
+                }
+            }
+
+            return $node->unsealedType !== null && self::typeContainsCallableSignature($node->unsealedType->valueType);
+        }
+
+        if ($node instanceof ObjectShapeNode) {
+            foreach ($node->items as $item) {
+                if (self::typeContainsCallableSignature($item->valueType)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return false;
+    }
+
+    /**
+     * Recursively wraps callables inside a value matching any CallableTypeNode in $typeNode.
+     */
+    public static function wrapValueCallables(
+        TypeNode $typeNode,
+        mixed $value,
+        string $context,
+        TypeValidatorRegistry $registry
+    ): mixed {
+        if (! Config::isInlineCallablesEnabled() || $value === null) {
+            return $value;
+        }
+
+        if (! self::typeContainsCallableSignature($typeNode)) {
+            return $value;
+        }
+
+        while ($typeNode instanceof NullableTypeNode) {
+            $typeNode = $typeNode->type;
+        }
+
+        if ($typeNode instanceof CallableTypeNode) {
+            if (CallableWrapper::isCallable($value)) {
+                return CallableWrapper::wrapTypeNode($typeNode, $value, $context . ': Callback', $registry);
+            }
+
+            return $value;
+        }
+
+        if ($typeNode instanceof UnionTypeNode) {
+            $callableBranches = [];
+            foreach ($typeNode->types as $member) {
+                if (self::typeContainsCallableSignature($member)) {
+                    $callableBranches[] = $member;
+                }
+            }
+
+            if (\count($callableBranches) === 1) {
+                return self::wrapValueCallables($callableBranches[0], $value, $context, $registry);
+            }
+
+            $matchingBranches = [];
+            foreach ($callableBranches as $branch) {
+                if ($registry->validate($value, $branch, '') === null) {
+                    $matchingBranches[] = $branch;
+                }
+            }
+
+            if (\count($matchingBranches) === 1) {
+                return self::wrapValueCallables($matchingBranches[0], $value, $context, $registry);
+            }
+
+            return $value;
+        }
+
+        if ($typeNode instanceof IntersectionTypeNode) {
+            foreach ($typeNode->types as $member) {
+                if (self::typeContainsCallableSignature($member)) {
+                    $value = self::wrapValueCallables($member, $value, $context, $registry);
+                }
+            }
+
+            return $value;
+        }
+
+        if ($typeNode instanceof ArrayShapeNode && \is_array($value)) {
+            $knownKeys = [];
+            $nextAutoIndex = 0;
+
+            foreach ($typeNode->items as $item) {
+                $key = self::extractArrayShapeItemKey($item->keyName, $nextAutoIndex);
+                $knownKeys[$key] = true;
+
+                if (\array_key_exists($key, $value) && self::typeContainsCallableSignature($item->valueType)) {
+                    $keySuffix = \is_int($key) ? "[{$key}]" : "['{$key}']";
+                    $value[$key] = self::wrapValueCallables($item->valueType, $value[$key], $context . $keySuffix, $registry);
+                }
+            }
+
+            if ($typeNode->unsealedType !== null && self::typeContainsCallableSignature($typeNode->unsealedType->valueType)) {
+                foreach ($value as $k => $v) {
+                    if (isset($knownKeys[$k])) {
+                        continue;
+                    }
+                    $keySuffix = \is_int($k) ? "[{$k}]" : "['{$k}']";
+                    $value[$k] = self::wrapValueCallables($typeNode->unsealedType->valueType, $v, $context . $keySuffix, $registry);
+                }
+            }
+
+            return $value;
+        }
+
+        if ($typeNode instanceof ObjectShapeNode && $value instanceof \stdClass) {
+            foreach ($typeNode->items as $item) {
+                if (! self::typeContainsCallableSignature($item->valueType)) {
+                    continue;
+                }
+
+                $prop = $item->keyName instanceof IdentifierTypeNode
+                    ? $item->keyName->name
+                    : (string) $item->keyName;
+
+                if (property_exists($value, $prop)) {
+                    $value->$prop = self::wrapValueCallables($item->valueType, $value->$prop, $context . '->' . $prop, $registry);
+                }
+            }
+
+            return $value;
+        }
+
+        if ($typeNode instanceof ArrayTypeNode && \is_array($value)) {
+            if (self::typeContainsCallableSignature($typeNode->type)) {
+                foreach ($value as $k => $item) {
+                    $keySuffix = \is_int($k) ? "[{$k}]" : "['{$k}']";
+                    $value[$k] = self::wrapValueCallables($typeNode->type, $item, $context . $keySuffix, $registry);
+                }
+            }
+
+            return $value;
+        }
+
+        if ($typeNode instanceof GenericTypeNode && \is_array($value)) {
+            $base = strtolower((string) $typeNode->type);
+            if (isset(self::ARRAY_TYPES[$base]) && $base !== 'class-string-map') {
+                $innerType = self::extractGenericArrayValueType($typeNode, $base);
+                if ($innerType !== null && self::typeContainsCallableSignature($innerType)) {
+                    foreach ($value as $k => $item) {
+                        $keySuffix = \is_int($k) ? "[{$k}]" : "['{$k}']";
+                        $value[$k] = self::wrapValueCallables($innerType, $item, $context . $keySuffix, $registry);
+                    }
+                }
+            }
+
+            return $value;
         }
 
         return $value;
     }
 
     /**
-     * Wraps callable elements in generic lists or typed arrays (e.g. list<callable(int): string>).
+     * Wraps only the mutated leaf value for a local @var member mutation ($arr[$k] = $v, $obj->prop = $v).
      *
-     * @param array<int|string, mixed> $value
-     *
-     * @return array<int|string, mixed>
+     * @param list<array{0: 'dim'|'prop', 1: mixed}> $chain
      */
-    private static function wrapCollectionCallables(TypeNode $typeNode, array $value, string $context, TypeValidatorRegistry $registry): array
-    {
-        while ($typeNode instanceof NullableTypeNode) {
-            $typeNode = $typeNode->type;
+    public static function wrapMutatedVariableLeaf(
+        mixed $value,
+        array $chain,
+        mixed $mutatedRoot,
+        string $typeString,
+        string $varName,
+        string $file,
+        TypeValidatorRegistry $registry,
+        ?string $caller = null,
+        mixed $thisOrClass = null
+    ): mixed {
+        if (! Config::isInlineCallablesEnabled() || $value === null) {
+            return $value;
         }
 
-        $innerCallable = null;
-        if ($typeNode instanceof GenericTypeNode && isset(self::ARRAY_TYPES[strtolower((string) $typeNode->type)])) {
-            $innerCallable = $typeNode->genericTypes[1] ?? $typeNode->genericTypes[0] ?? null;
-        } elseif ($typeNode instanceof ArrayTypeNode) {
-            $innerCallable = $typeNode->type;
+        try {
+            $normalized = DocblockNormalizer::normalize($typeString);
+            [$typeNode, $needsContext] = self::parseTypeString($normalized);
+
+            if ($file !== '') {
+                $callerNamespace = self::extractNamespaceFromCaller($caller);
+                $nsKey = $callerNamespace ?? "\0";
+                $typeNode = self::$resolvedFileTypeCache[$file][$nsKey][$normalized]
+                    ??= SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
+            }
+
+            if ($needsContext && $caller !== null) {
+                $typeNode = self::resolveCallerContext($typeNode, $caller, $thisOrClass);
+            }
+
+            if (! self::typeContainsCallableSignature($typeNode)) {
+                return $value;
+            }
+
+            $leafType = self::resolveLeafTypeForChain($typeNode, $chain, $mutatedRoot, $registry);
+            if ($leafType === null) {
+                return $value;
+            }
+
+            $leafContext = self::formatChainContext("Variable \${$varName}", $chain);
+
+            return self::wrapValueCallables($leafType, $value, $leafContext, $registry);
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return $value;
+        }
+    }
+
+    /**
+     * Wraps only the mutated leaf value for an object or static property member mutation ($obj->prop[$k] = $v).
+     *
+     * @param list<array{0: 'dim'|'prop', 1: mixed}> $chain
+     */
+    public static function wrapMutatedPropertyLeaf(
+        mixed $value,
+        array $chain,
+        mixed $mutatedRoot,
+        mixed $objectOrClass,
+        string $propName,
+        TypeValidatorRegistry $registry
+    ): mixed {
+        if (! Config::isInlineCallablesEnabled() || $value === null || (! \is_object($objectOrClass) && ! \is_string($objectOrClass))) {
+            return $value;
         }
 
-        if ($innerCallable instanceof CallableTypeNode) {
-            foreach ($value as $k => $item) {
-                if (CallableWrapper::isCallable($item)) {
-                    $cbPrefix = $context . "[$k]: Callback";
-                    $value[$k] = CallableWrapper::wrapTypeNode($innerCallable, $item, $cbPrefix, $registry);
+        $className = \is_string($objectOrClass) ? $objectOrClass : $objectOrClass::class;
+
+        try {
+            $rawTypeNode = DocblockParser::parseProperty($className, $propName);
+            if ($rawTypeNode === null || ! self::typeContainsCallableSignature($rawTypeNode)) {
+                return $value;
+            }
+
+            $typeNode = $rawTypeNode;
+            if (\is_object($objectOrClass) && self::propertyUsesTemplates($rawTypeNode, $className, $propName)) {
+                $typeNode = self::substitutePropertyGenerics($rawTypeNode, $objectOrClass, $className, $propName);
+            } elseif (\is_string($objectOrClass) && self::propertyUsesTemplates($rawTypeNode, $className, $propName)) {
+                $typeNode = self::substituteStaticPropertyGenerics($rawTypeNode, $className, $propName);
+            }
+
+            $leafType = self::resolveLeafTypeForChain($typeNode, $chain, $mutatedRoot, $registry);
+            if ($leafType === null) {
+                return $value;
+            }
+
+            $leafContext = self::formatChainContext("Property {$className}::\${$propName}", $chain);
+
+            return self::wrapValueCallables($leafType, $value, $leafContext, $registry);
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return $value;
+        }
+    }
+
+    /**
+     * Walks a TypeNode along an accessor chain to resolve the TypeNode of the mutated leaf.
+     *
+     * @param list<array{0: 'dim'|'prop', 1: mixed}> $chain
+     */
+    private static function resolveLeafTypeForChain(
+        TypeNode $typeNode,
+        array $chain,
+        mixed $currentVal,
+        TypeValidatorRegistry $registry
+    ): ?TypeNode {
+        $current = $typeNode;
+        $val = $currentVal;
+
+        foreach ($chain as $step) {
+            [$kind, $key] = $step;
+            $current = self::stepTypeNode($current, $kind, $key, $val, $registry);
+            if ($current === null) {
+                return null;
+            }
+
+            if ($kind === 'dim' && \is_array($val)) {
+                if ($key === null) {
+                    $lastKey = array_key_last($val);
+                    $val = $lastKey !== null ? $val[$lastKey] : null;
+                } elseif ((\is_int($key) || \is_string($key)) && \array_key_exists($key, $val)) {
+                    $val = $val[$key];
+                } else {
+                    $val = null;
+                }
+            } elseif ($kind === 'prop' && $val instanceof \stdClass && \is_string($key) && property_exists($val, $key)) {
+                $val = $val->$key;
+            } else {
+                $val = null;
+            }
+        }
+
+        return $current;
+    }
+
+    /**
+     * @param 'dim'|'prop' $kind
+     */
+    private static function stepTypeNode(
+        TypeNode $node,
+        string $kind,
+        mixed $key,
+        mixed $currentVal,
+        TypeValidatorRegistry $registry
+    ): ?TypeNode {
+        while ($node instanceof NullableTypeNode) {
+            $node = $node->type;
+        }
+
+        if ($node instanceof UnionTypeNode) {
+            $candidates = [];
+            $matchingValidated = [];
+
+            foreach ($node->types as $member) {
+                $stepped = self::stepTypeNode($member, $kind, $key, $currentVal, $registry);
+                if ($stepped !== null && self::typeContainsCallableSignature($stepped)) {
+                    $candidates[] = $stepped;
+                    if ($currentVal !== null && $registry->validate($currentVal, $member, '') === null) {
+                        $matchingValidated[] = $stepped;
+                    }
+                }
+            }
+
+            if (\count($matchingValidated) === 1) {
+                return $matchingValidated[0];
+            }
+
+            if (\count($candidates) === 1) {
+                return $candidates[0];
+            }
+
+            return $candidates !== [] ? new UnionTypeNode($candidates) : null;
+        }
+
+        if ($node instanceof IntersectionTypeNode) {
+            $matches = [];
+            foreach ($node->types as $member) {
+                $stepped = self::stepTypeNode($member, $kind, $key, $currentVal, $registry);
+                if ($stepped !== null) {
+                    $matches[] = $stepped;
+                }
+            }
+
+            if ($matches === []) {
+                return null;
+            }
+
+            return \count($matches) === 1 ? $matches[0] : new IntersectionTypeNode($matches);
+        }
+
+        if ($kind === 'dim') {
+            if ($node instanceof ArrayShapeNode) {
+                $nextAutoIndex = 0;
+                foreach ($node->items as $item) {
+                    $itemKey = self::extractArrayShapeItemKey($item->keyName, $nextAutoIndex);
+                    if ($key !== null && $itemKey === $key) {
+                        return $item->valueType;
+                    }
+                }
+
+                return $node->unsealedType?->valueType;
+            }
+
+            if ($node instanceof ArrayTypeNode) {
+                return $node->type;
+            }
+
+            if ($node instanceof GenericTypeNode) {
+                $base = strtolower((string) $node->type);
+                if (isset(self::ARRAY_TYPES[$base]) && $base !== 'class-string-map') {
+                    return self::extractGenericArrayValueType($node, $base);
+                }
+
+                $aaContract = MemberAssignChecker::resolveArrayAccessElementContract($node);
+
+                return $aaContract['valueType'] ?? null;
+            }
+
+            return null;
+        }
+
+        if ($node instanceof ObjectShapeNode) {
+            $targetProp = \is_string($key) ? $key : (\is_int($key) ? (string) $key : '');
+            foreach ($node->items as $item) {
+                $prop = $item->keyName instanceof IdentifierTypeNode
+                    ? $item->keyName->name
+                    : (string) $item->keyName;
+                if ($prop === $targetProp) {
+                    return $item->valueType;
                 }
             }
         }
 
-        return $value;
+        return null;
+    }
+
+    private static function extractGenericArrayValueType(GenericTypeNode $node, string $lowerBase): ?TypeNode
+    {
+        if ($lowerBase === 'list' || $lowerBase === 'non-empty-list' || $lowerBase === 'non-empty-array-list') {
+            return $node->genericTypes[0] ?? null;
+        }
+
+        $count = \count($node->genericTypes);
+        if ($count >= 2) {
+            return $node->genericTypes[1];
+        }
+
+        return $node->genericTypes[0] ?? null;
+    }
+
+    private static function extractArrayShapeItemKey(?\PHPStan\PhpDocParser\Ast\Node $keyName, int &$nextAutoIndex): string|int
+    {
+        if ($keyName instanceof \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode) {
+            return $keyName->value;
+        }
+
+        if ($keyName instanceof \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprIntegerNode) {
+            $key = (int) $keyName->value;
+            $nextAutoIndex = max($nextAutoIndex, $key + 1);
+
+            return $key;
+        }
+
+        if ($keyName instanceof IdentifierTypeNode) {
+            return $keyName->name;
+        }
+
+        if ($keyName !== null) {
+            return (string) $keyName;
+        }
+
+        $key = $nextAutoIndex;
+        $nextAutoIndex++;
+
+        return $key;
+    }
+
+    /**
+     * @param list<array{0: 'dim'|'prop', 1: mixed}> $chain
+     */
+    private static function formatChainContext(string $base, array $chain): string
+    {
+        $ctx = $base;
+        foreach ($chain as [$kind, $key]) {
+            if ($kind === 'dim') {
+                if ($key === null) {
+                    $ctx .= '[]';
+                } elseif (\is_int($key)) {
+                    $ctx .= "[{$key}]";
+                } else {
+                    $keyStr = \is_string($key) ? $key : '';
+                    $ctx .= "['{$keyStr}']";
+                }
+            } else {
+                $propStr = \is_string($key) ? $key : (\is_int($key) ? (string) $key : '');
+                $ctx .= '->' . $propStr;
+            }
+        }
+
+        return $ctx;
     }
 
     /**
@@ -544,8 +1059,14 @@ final class InlineChecker
     /**
      * Evaluates class property validation dynamically based on configuration with zero-allocation 2D caching.
      */
-    public static function checkProperty(mixed $value, mixed $objectOrClass, string $propName, string $file, TypeValidatorRegistry $registry): mixed
-    {
+    public static function checkProperty(
+        mixed $value,
+        mixed $objectOrClass,
+        string $propName,
+        string $file,
+        TypeValidatorRegistry $registry,
+        bool $wrapCallables = true
+    ): mixed {
         if (! \is_object($objectOrClass) && ! \is_string($objectOrClass)) {
             return $value;
         }
@@ -630,6 +1151,10 @@ final class InlineChecker
 
             if ($preExistingBindings !== null && \is_object($value) && $typeNode instanceof GenericTypeNode) {
                 TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+            }
+
+            if ($wrapCallables && Config::isInlineCallablesEnabled()) {
+                $value = self::wrapValueCallables($typeNode, $value, 'Property ' . $className . '::$' . $propName, $registry);
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore

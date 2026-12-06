@@ -201,7 +201,23 @@ final class SpecialTypeResolver
      */
     private static array $fileNamespaceRanges = [];
 
+    /**
+     * Registered file/namespace/enclosing-class context for synthetic closure keys.
+     *
+     * @var array<string, array{file: string, namespace: string, enclosingClass: ?string}>
+     */
+    private static array $closureContexts = [];
+
     private const RESOLVED_ATTRIBUTE = 'typephp_resolved';
+
+    public static function registerClosureContext(string $closureKey, string $file, string $namespace, ?string $enclosingClass): void
+    {
+        self::$closureContexts[$closureKey] = [
+            'file' => str_replace('\\', '/', $file),
+            'namespace' => $namespace,
+            'enclosingClass' => ($enclosingClass !== null && $enclosingClass !== '') ? $enclosingClass : null,
+        ];
+    }
 
     /**
      * Resets reflection context and dynamic caches. Preserves static file imports.
@@ -214,6 +230,7 @@ final class SpecialTypeResolver
         self::$classConstantCache = [];
         self::$classTraitUseDocs = [];
         self::$anonymousTraitUseDocs = [];
+        self::$closureContexts = [];
     }
 
     /**
@@ -253,6 +270,15 @@ final class SpecialTypeResolver
                 if (! isset(self::OVERRIDABLE_SCALAR_ALIASES[$lower]) || $node->name === $lower) {
                     return $node;
                 }
+            }
+        }
+
+        if (\is_string($context) && isset(self::$closureContexts[$context])) {
+            $closureCtx = self::$closureContexts[$context];
+            if ($closureCtx['enclosingClass'] === null) {
+                return $closureCtx['file'] !== ''
+                    ? self::resolveForFile($node, $closureCtx['file'], $closureCtx['namespace'], true, $ignoredTemplates)
+                    : $node;
             }
         }
 
@@ -608,6 +634,17 @@ final class SpecialTypeResolver
         if (\is_string($context)) {
             if (isset(self::$reflectionContextCache[$context])) {
                 return self::$reflectionContextCache[$context];
+            }
+
+            if (isset(self::$closureContexts[$context])) {
+                $enclosingClass = self::$closureContexts[$context]['enclosingClass'];
+                if (
+                    $enclosingClass !== null
+                    && (class_exists($enclosingClass) || interface_exists($enclosingClass) || trait_exists($enclosingClass) || enum_exists($enclosingClass))
+                ) {
+                    /** @var class-string<object> $enclosingClass */
+                    return self::$reflectionContextCache[$context] = new \ReflectionClass($enclosingClass);
+                }
             }
 
             if (str_contains($context, '::')) {

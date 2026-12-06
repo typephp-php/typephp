@@ -102,6 +102,13 @@ final class DocblockParser
      */
     private static array $classLevelDocCache = [];
 
+    /**
+     * In-memory metadata for registered closure/arrow-function contracts.
+     *
+     * @var array<string, array{file: string, line: int, namespace: string, enclosingClass: ?string}>
+     */
+    private static array $closureMeta = [];
+
     private const MAX_GENERIC_ALIAS_EXPANSION_DEPTH = 12;
 
     /**
@@ -189,6 +196,7 @@ final class DocblockParser
         self::$magicMethodCache = [];
         self::$classLevelDocCache = [];
         self::$magicPropertyContractCache = [];
+        self::$closureMeta = [];
         InlineChecker::reset();
         DocblockExtractor::reset();
         FileFilter::reset();
@@ -684,7 +692,9 @@ final class DocblockParser
             }
 
             $typeNode = self::substituteAliases($typeNode, $aliases, [], $declaringClass);
-            $resolvedNode = SpecialTypeResolver::resolve($typeNode, $declaringClass);
+            /** @var array<string, true> $ignoredTemplateNames */
+            $ignoredTemplateNames = $classTemplates !== [] ? array_fill_keys(array_keys($classTemplates), true) : [];
+            $resolvedNode = SpecialTypeResolver::resolve($typeNode, $declaringClass, null, $ignoredTemplateNames);
 
             return self::$propertyCache[$className][$propertyName] = $resolvedNode;
         } catch (\Throwable $e) {
@@ -730,18 +740,24 @@ final class DocblockParser
                         $aliases = [];
                         $classTemplates = [];
                         self::parseClassLevelDocs($hierClass, $classTemplates, $aliases);
+                        /** @var array<string, true> $ignoredTemplateNames */
+                        $ignoredTemplateNames = $classTemplates !== [] ? array_fill_keys(array_keys($classTemplates), true) : [];
 
                         if ($contract['readType'] !== null) {
                             $contract['readType'] = SpecialTypeResolver::resolve(
                                 self::substituteAliases($contract['readType'], $aliases, [], $hierClass),
-                                $hierClass
+                                $hierClass,
+                                null,
+                                $ignoredTemplateNames
                             );
                         }
 
                         if ($contract['writeType'] !== null) {
                             $contract['writeType'] = SpecialTypeResolver::resolve(
                                 self::substituteAliases($contract['writeType'], $aliases, [], $hierClass),
-                                $hierClass
+                                $hierClass,
+                                null,
+                                $ignoredTemplateNames
                             );
                         }
 
@@ -907,6 +923,8 @@ final class DocblockParser
             $aliases = [];
             $classTemplates = [];
             self::parseClassLevelDocs($declaringClass, $classTemplates, $aliases);
+            /** @var array<string, true> $ignoredTemplateNames */
+            $ignoredTemplateNames = $classTemplates !== [] ? array_fill_keys(array_keys($classTemplates), true) : [];
 
             $phpDocNode = DocblockExtractor::parseDocString($doc);
             DocblockExtractor::extractAliases($phpDocNode, $aliases, $declaringClass);
@@ -914,10 +932,10 @@ final class DocblockParser
             $resolvedReturn = null;
             if ($methodTag->returnType !== null) {
                 $subReturn = self::substituteAliases($methodTag->returnType, $aliases, [], $declaringClass);
-                $resolvedReturn = SpecialTypeResolver::resolve($subReturn, $declaringClass);
+                $resolvedReturn = SpecialTypeResolver::resolve($subReturn, $declaringClass, null, $ignoredTemplateNames);
             }
 
-            $resolvedParams = self::resolveMagicParameters($methodTag, $declaringClass, $aliases);
+            $resolvedParams = self::resolveMagicParameters($methodTag, $declaringClass, $aliases, $ignoredTemplateNames);
 
             return self::$magicMethodCache[$className][$methodName] = [
                 'return' => $resolvedReturn,
@@ -969,13 +987,15 @@ final class DocblockParser
     /**
      * @param \ReflectionClass<object> $declaringClass
      * @param array<string, TypeNode|GenericTypeAlias> $aliases
+     * @param array<string, true> $ignoredTemplateNames
      *
      * @return array<int, array{name: string, type: ?TypeNode, isVariadic: bool, isOptional: bool}>
      */
     private static function resolveMagicParameters(
         MethodTagValueNode $methodTag,
         \ReflectionClass $declaringClass,
-        array $aliases
+        array $aliases,
+        array $ignoredTemplateNames = []
     ): array {
         $resolvedParams = [];
 
@@ -983,7 +1003,7 @@ final class DocblockParser
             $pType = $p->type ?? null;
             if ($pType !== null) {
                 $subType = self::substituteAliases($pType, $aliases, [], $declaringClass);
-                $pType = SpecialTypeResolver::resolve($subType, $declaringClass);
+                $pType = SpecialTypeResolver::resolve($subType, $declaringClass, null, $ignoredTemplateNames);
             }
 
             $pName = self::extractRawParamName($p);
@@ -1310,10 +1330,14 @@ final class DocblockParser
 
         DocblockExtractor::extractAliases($phpDocNode, $aliases, $ref);
 
-        foreach (DocblockExtractor::extractTemplates($phpDocNode) as $name => $tag) {
+        $extractedTemplates = DocblockExtractor::extractTemplates($phpDocNode);
+        /** @var array<string, true> $ignoredTemplateNames */
+        $ignoredTemplateNames = $extractedTemplates !== [] ? array_fill_keys(array_keys($extractedTemplates), true) : [];
+
+        foreach ($extractedTemplates as $name => $tag) {
             if ($tag->bound !== null || $tag->default !== null) {
-                $bound = $tag->bound !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->bound, $aliases, [], $ref), $ref) : null;
-                $default = $tag->default !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->default, $aliases, [], $ref), $ref) : null;
+                $bound = $tag->bound !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->bound, $aliases, [], $ref), $ref, null, $ignoredTemplateNames) : null;
+                $default = $tag->default !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->default, $aliases, [], $ref), $ref, null, $ignoredTemplateNames) : null;
                 $tag = new TemplateTagValueNode($tag->name, $bound, $tag->description, $default);
             }
             $templates[$name] = $tag;
@@ -1341,7 +1365,7 @@ final class DocblockParser
             }
 
             $substitutedType = self::substituteAliases($type, $aliases, [], $ref);
-            $resolvedType = SpecialTypeResolver::resolve($substitutedType, $ref);
+            $resolvedType = SpecialTypeResolver::resolve($substitutedType, $ref, null, $ignoredTemplateNames);
 
             if ($resolvedType instanceof IdentifierTypeNode && strtolower($resolvedType->name) === 'mixed') {
                 continue;
@@ -1353,14 +1377,14 @@ final class DocblockParser
         foreach (DocblockExtractor::getParamOutTags($phpDocNode) as $paramName => $paramOutTag) {
             $type = $paramOutTag->type;
             $substitutedType = self::substituteAliases($type, $aliases, [], $ref);
-            $resolvedType = SpecialTypeResolver::resolve($substitutedType, $ref);
+            $resolvedType = SpecialTypeResolver::resolve($substitutedType, $ref, null, $ignoredTemplateNames);
             $paramOuts[$paramName] = $resolvedType;
         }
 
         $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
         if ($returnTag !== null) {
             $substitutedReturn = self::substituteAliases($returnTag->type, $aliases, [], $ref);
-            $returnType = SpecialTypeResolver::resolve($substitutedReturn, $ref);
+            $returnType = SpecialTypeResolver::resolve($substitutedReturn, $ref, null, $ignoredTemplateNames);
 
             if (
                 Config::isRespectNativeNullabilityEnabled()
@@ -1608,11 +1632,24 @@ final class DocblockParser
 
             DocblockExtractor::extractAliases($phpDocNode, $aliases, $hierRef);
 
-            foreach (DocblockExtractor::extractTemplates($phpDocNode) as $name => $tag) {
+            $extractedTemplates = DocblockExtractor::extractTemplates($phpDocNode);
+            /** @var array<string, true> $ignoredTemplateNames */
+            $ignoredTemplateNames = [];
+            foreach (array_keys($classTemplates) as $tName) {
+                $ignoredTemplateNames[$tName] = true;
+            }
+            foreach (array_keys($templates) as $tName) {
+                $ignoredTemplateNames[$tName] = true;
+            }
+            foreach (array_keys($extractedTemplates) as $tName) {
+                $ignoredTemplateNames[$tName] = true;
+            }
+
+            foreach ($extractedTemplates as $name => $tag) {
                 if (! isset($templates[$name])) {
                     if ($tag->bound !== null || $tag->default !== null) {
-                        $bound = $tag->bound !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->bound, $aliases, [], $hierRef), $hierRef) : null;
-                        $default = $tag->default !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->default, $aliases, [], $hierRef), $hierRef) : null;
+                        $bound = $tag->bound !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->bound, $aliases, [], $hierRef), $hierRef, null, $ignoredTemplateNames) : null;
+                        $default = $tag->default !== null ? SpecialTypeResolver::resolve(self::substituteAliases($tag->default, $aliases, [], $hierRef), $hierRef, null, $ignoredTemplateNames) : null;
                         $tag = new TemplateTagValueNode($tag->name, $bound, $tag->description, $default);
                     }
                     $templates[$name] = $tag;
@@ -1652,7 +1689,7 @@ final class DocblockParser
                     }
 
                     $substitutedType = self::substituteAliases($type, $aliases, [], $hierRef);
-                    $resolvedType = SpecialTypeResolver::resolve($substitutedType, $hierRef);
+                    $resolvedType = SpecialTypeResolver::resolve($substitutedType, $hierRef, null, $ignoredTemplateNames);
 
                     if ($resolvedType instanceof IdentifierTypeNode && strtolower($resolvedType->name) === 'mixed') {
                         continue;
@@ -1681,7 +1718,7 @@ final class DocblockParser
                 if ($targetParamName !== null && ! isset($paramOuts[$targetParamName])) {
                     $type = $paramOutTag->type;
                     $substitutedType = self::substituteAliases($type, $aliases, [], $hierRef);
-                    $resolvedType = SpecialTypeResolver::resolve($substitutedType, $hierRef);
+                    $resolvedType = SpecialTypeResolver::resolve($substitutedType, $hierRef, null, $ignoredTemplateNames);
                     $paramOuts[$targetParamName] = $resolvedType;
                 }
             }
@@ -1689,14 +1726,14 @@ final class DocblockParser
             $selfOutType = DocblockExtractor::getSelfOutTag($phpDocNode);
             if ($selfOutType !== null && $selfOut === null) {
                 $substituted = self::substituteAliases($selfOutType, $aliases, [], $hierRef);
-                $selfOut = SpecialTypeResolver::resolve($substituted, $hierRef);
+                $selfOut = SpecialTypeResolver::resolve($substituted, $hierRef, null, $ignoredTemplateNames);
             }
 
             if ($returnType === null) {
                 $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
                 if ($returnTag !== null) {
                     $substitutedReturn = self::substituteAliases($returnTag->type, $aliases, [], $hierRef);
-                    $returnType = SpecialTypeResolver::resolve($substitutedReturn, $hierRef);
+                    $returnType = SpecialTypeResolver::resolve($substitutedReturn, $hierRef, null, $ignoredTemplateNames);
 
                     if (
                         Config::isRespectNativeNullabilityEnabled()
@@ -1777,7 +1814,9 @@ final class DocblockParser
                     $propType = DocblockExtractor::extractTypeFromPropertyDoc($propDoc, $paramName);
                     if ($propType !== null) {
                         $substitutedProp = self::substituteAliases($propType, $aliases, [], $ref);
-                        $resolvedProp = SpecialTypeResolver::resolve($substitutedProp, $ref);
+                        /** @var array<string, true> $ignoredTemplateNames */
+                        $ignoredTemplateNames = $classTemplates !== [] ? array_fill_keys(array_keys($classTemplates), true) : [];
+                        $resolvedProp = SpecialTypeResolver::resolve($substitutedProp, $ref, null, $ignoredTemplateNames);
 
                         if ($p->hasType()) {
                             $nativeType = $p->getType();
@@ -2596,5 +2635,368 @@ final class DocblockParser
         $placeholder->setAttribute('typephp_resolved', true);
 
         return $placeholder;
+    }
+
+    /**
+     * Checks whether a function key denotes an instrumented Closure or ArrowFunction.
+     */
+    public static function isClosureKey(string $function): bool
+    {
+        return str_starts_with($function, '{closure#');
+    }
+
+    /**
+     * Checks whether a contract is already cached for the given key.
+     */
+    public static function hasContract(string $function): bool
+    {
+        return isset(self::$cache[$function]);
+    }
+
+    /**
+     * Returns source metadata for a registered closure contract, if available.
+     *
+     * @return array{file: string, line: int, namespace: string, enclosingClass: ?string}|null
+     */
+    public static function getClosureMetadata(string $closureKey): ?array
+    {
+        return self::$closureMeta[$closureKey] ?? null;
+    }
+
+    /**
+     * Parses and caches a FunctionContract for an instrumented Closure or ArrowFunction.
+     *
+     * @param list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}> $paramsMeta
+     */
+    public static function registerClosureContract(
+        string $closureKey,
+        string $docText,
+        string $file,
+        int $line,
+        string $namespace,
+        ?string $enclosingClass,
+        array $paramsMeta,
+        bool $returnAllowsNull,
+        bool $isNativeArrayReturn
+    ): void {
+        if (isset(self::$cache[$closureKey])) {
+            return;
+        }
+
+        $normalizedClass = ($enclosingClass !== null && $enclosingClass !== '') ? $enclosingClass : null;
+        self::$closureMeta[$closureKey] = [
+            'file' => $file,
+            'line' => $line,
+            'namespace' => $namespace,
+            'enclosingClass' => $normalizedClass,
+        ];
+        SpecialTypeResolver::registerClosureContext($closureKey, $file, $namespace, $normalizedClass);
+
+        /** @var array<string, TypeNode> $types */
+        $types = [];
+        /** @var array<string, TypeNode> $paramOuts */
+        $paramOuts = [];
+        /** @var array<string, TemplateTagValueNode> $templates */
+        $templates = [];
+        /** @var array<string, TemplateTagValueNode> $classTemplates */
+        $classTemplates = [];
+        /** @var array<string, TypeNode|GenericTypeAlias> $aliases */
+        $aliases = [];
+        /** @var array<string, bool> $sensitiveParams */
+        $sensitiveParams = [];
+        /** @var array<string, true> $nativeArrayParams */
+        $nativeArrayParams = [];
+        $baseParamNames = [];
+        $baseParamVariadic = [];
+        $baseParamAllowsNull = [];
+        $baseParamNativeArrayOrIterable = [];
+        $returnType = null;
+
+        foreach ($paramsMeta as $idx => $meta) {
+            [$pName, $isVariadic, $allowsNull, $isSensitive, $isNativeArray, $isNativeArrayOrIterable] = $meta;
+            $baseParamNames[$idx] = $pName;
+            $baseParamVariadic[$pName] = $isVariadic;
+            $baseParamAllowsNull[$pName] = $allowsNull;
+            $baseParamNativeArrayOrIterable[$pName] = $isNativeArrayOrIterable;
+            if ($isNativeArray) {
+                $nativeArrayParams[$pName] = true;
+            }
+            if ($isSensitive) {
+                $sensitiveParams[$pName] = true;
+            }
+        }
+
+        $refClass = null;
+        if (
+            $normalizedClass !== null
+            && (
+                class_exists($normalizedClass, false)
+                || interface_exists($normalizedClass, false)
+                || trait_exists($normalizedClass, false)
+                || enum_exists($normalizedClass, false)
+                || class_exists($normalizedClass)
+                || interface_exists($normalizedClass)
+                || trait_exists($normalizedClass)
+                || enum_exists($normalizedClass)
+            )
+        ) {
+            try {
+                /** @var class-string<object> $normalizedClass */
+                $refClass = new \ReflectionClass($normalizedClass);
+                self::parseClassLevelDocs($refClass, $classTemplates, $aliases);
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+        }
+
+        if (! self::shouldIgnoreDoc($docText)) {
+            try {
+                $phpDocNode = DocblockExtractor::parseDocString($docText);
+
+                if ($refClass !== null) {
+                    DocblockExtractor::extractAliases($phpDocNode, $aliases, $refClass);
+                } elseif (str_contains($docText, '-type') || str_contains($docText, 'import-type')) {
+                    self::extractFileScopedClosureAliases($phpDocNode, $aliases, $file, $namespace);
+                }
+
+                $extractedTemplates = DocblockExtractor::extractTemplates($phpDocNode);
+                /** @var array<string, true> $ignoredTemplateNames */
+                $ignoredTemplateNames = [];
+                foreach (array_keys($classTemplates) as $tName) {
+                    $ignoredTemplateNames[$tName] = true;
+                }
+                foreach (array_keys($extractedTemplates) as $tName) {
+                    $ignoredTemplateNames[$tName] = true;
+                }
+
+                foreach ($extractedTemplates as $name => $tag) {
+                    if ($tag->bound !== null || $tag->default !== null) {
+                        $bound = $tag->bound !== null
+                            ? SpecialTypeResolver::resolve(self::substituteAliases($tag->bound, $aliases, [], $refClass), $closureKey, null, $ignoredTemplateNames)
+                            : null;
+                        $default = $tag->default !== null
+                            ? SpecialTypeResolver::resolve(self::substituteAliases($tag->default, $aliases, [], $refClass), $closureKey, null, $ignoredTemplateNames)
+                            : null;
+                        $tag = new TemplateTagValueNode($tag->name, $bound, $tag->description, $default);
+                    }
+                    $templates[$name] = $tag;
+                }
+
+                $paramIndex = 0;
+                foreach (DocblockExtractor::getParamTags($phpDocNode) as $paramName => $paramTag) {
+                    if ($paramName === '' && isset($baseParamNames[$paramIndex])) {
+                        $paramName = $baseParamNames[$paramIndex];
+                    }
+                    $paramIndex++;
+
+                    $type = $paramTag->type;
+                    if ($paramTag->isVariadic || ($baseParamVariadic[$paramName] ?? false)) {
+                        if ($baseParamNativeArrayOrIterable[$paramName] ?? false) {
+                            $type = new ArrayTypeNode($type);
+                        } elseif (
+                            ! ($type instanceof ArrayTypeNode)
+                            && ! ($type instanceof GenericTypeNode && \in_array(strtolower((string) $type->type), ['array', 'list', 'iterable', 'traversable', 'non-empty-array', 'non-empty-list'], true))
+                        ) {
+                            $type = new ArrayTypeNode($type);
+                        }
+                    }
+
+                    if (
+                        Config::isRespectNativeNullabilityEnabled()
+                        && ($baseParamAllowsNull[$paramName] ?? false)
+                        && ! self::typeContainsNull($type)
+                    ) {
+                        $type = new NullableTypeNode($type);
+                    }
+
+                    $substitutedType = self::substituteAliases($type, $aliases, [], $refClass);
+                    $resolvedType = SpecialTypeResolver::resolve($substitutedType, $closureKey, null, $ignoredTemplateNames);
+
+                    if ($resolvedType instanceof IdentifierTypeNode && strtolower($resolvedType->name) === 'mixed') {
+                        continue;
+                    }
+
+                    $types[$paramName] = $resolvedType;
+                }
+
+                foreach (DocblockExtractor::getParamOutTags($phpDocNode) as $paramName => $paramOutTag) {
+                    $substitutedType = self::substituteAliases($paramOutTag->type, $aliases, [], $refClass);
+                    $paramOuts[$paramName] = SpecialTypeResolver::resolve($substitutedType, $closureKey, null, $ignoredTemplateNames);
+                }
+
+                $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
+                if ($returnTag !== null) {
+                    $substitutedReturn = self::substituteAliases($returnTag->type, $aliases, [], $refClass);
+                    $returnType = SpecialTypeResolver::resolve($substitutedReturn, $closureKey, null, $ignoredTemplateNames);
+
+                    if (
+                        Config::isRespectNativeNullabilityEnabled()
+                        && $returnAllowsNull
+                        && ! self::typeContainsNull($returnType)
+                    ) {
+                        $returnType = new NullableTypeNode($returnType);
+                    }
+                }
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+        }
+
+        $allTemplates = [...$classTemplates, ...$templates];
+        $paramsUseGenerics = false;
+        if ($allTemplates !== []) {
+            foreach ($types as $tNode) {
+                if (self::typeReferencesTemplate($tNode, $allTemplates)) {
+                    $paramsUseGenerics = true;
+
+                    break;
+                }
+            }
+            if (! $paramsUseGenerics) {
+                foreach ($paramOuts as $tNode) {
+                    if (self::typeReferencesTemplate($tNode, $allTemplates)) {
+                        $paramsUseGenerics = true;
+
+                        break;
+                    }
+                }
+            }
+        }
+
+        $paramsAreDynamic = false;
+        foreach ($types as $tNode) {
+            $tStr = (string) $tNode;
+            if (str_contains($tStr, 'static') || str_contains($tStr, '$this')) {
+                $paramsAreDynamic = true;
+
+                break;
+            }
+        }
+        if (! $paramsAreDynamic) {
+            foreach ($paramOuts as $tNode) {
+                $tStr = (string) $tNode;
+                if (str_contains($tStr, 'static') || str_contains($tStr, '$this')) {
+                    $paramsAreDynamic = true;
+
+                    break;
+                }
+            }
+        }
+
+        $returnUsesMethodTemplates = $returnType !== null && $templates !== [] && self::typeReferencesTemplate($returnType, $templates);
+        $returnUsesGenerics = $returnUsesMethodTemplates || ($returnType !== null && $classTemplates !== [] && self::typeReferencesTemplate($returnType, $classTemplates));
+
+        $returnIsThis = false;
+        $returnIsDynamic = false;
+        if ($returnType !== null) {
+            $retStr = (string) $returnType;
+            $returnIsThis = ($returnType instanceof \PHPStan\PhpDocParser\Ast\Type\ThisTypeNode)
+                || ($returnType instanceof IdentifierTypeNode && strtolower($returnType->name) === '$this');
+            $returnIsDynamic = $returnIsThis || str_contains($retStr, 'static') || str_contains($retStr, '$this');
+        }
+
+        $flags = self::computeContractFlags(
+            $types,
+            $returnType,
+            $paramsUseGenerics,
+            $returnUsesGenerics,
+            $aliases,
+            $templates,
+            $paramsAreDynamic,
+            $allTemplates,
+            $returnIsThis,
+            $nativeArrayParams,
+            $isNativeArrayReturn
+        );
+
+        self::$cache[$closureKey] = [
+            'types' => $types,
+            'constrainedTypes' => $flags['constrainedTypes'],
+            'paramConditionals' => $flags['paramConditionals'],
+            'paramOuts' => $paramOuts,
+            'selfOut' => null,
+            'templates' => $templates,
+            'classTemplates' => $classTemplates,
+            'allTemplates' => $allTemplates,
+            'return' => $returnType,
+            'aliases' => $aliases,
+            'sensitiveParams' => $sensitiveParams,
+            'hasParamContract' => \count($types) > 0,
+            'hasParamOutContract' => \count($paramOuts) > 0,
+            'hasSelfOutContract' => false,
+            'hasReturnContract' => $returnType !== null,
+            'paramsUseGenerics' => $paramsUseGenerics,
+            'paramsAreDynamic' => $paramsAreDynamic,
+            'returnUsesGenerics' => $returnUsesGenerics,
+            'returnUsesMethodTemplates' => $returnUsesMethodTemplates,
+            'returnIsThis' => $returnIsThis,
+            'returnIsDynamic' => $returnIsDynamic,
+            'allParamsUnconstrained' => $flags['allParamsUnconstrained'],
+            'returnUnconstrained' => $flags['returnUnconstrained'],
+            'returnHasConditional' => $flags['returnHasConditional'],
+            'returnAllowsNull' => $flags['returnAllowsNull'],
+            'paramsAreSimple' => $flags['paramsAreSimple'],
+            'hasCrossReferencedBounds' => $flags['hasCrossReferencedBounds'],
+            'paramsNeedPreInference' => $flags['paramsNeedPreInference'],
+            'isSimple' => $flags['isSimple'],
+        ];
+    }
+
+    /**
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
+     */
+    private static function extractFileScopedClosureAliases(
+        \PHPStan\PhpDocParser\Ast\PhpDoc\PhpDocNode $phpDocNode,
+        array &$aliases,
+        string $file,
+        string $namespace
+    ): void {
+        foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
+            if ($tag->value instanceof \PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode && ! ($tag->value->type instanceof \PHPStan\PhpDocParser\Ast\Type\InvalidTypeNode)) {
+                $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
+            }
+        }
+
+        foreach ($phpDocNode->getTagsByName('@phpstan-type') as $tag) {
+            if ($tag->value instanceof \PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode && ! ($tag->value->type instanceof \PHPStan\PhpDocParser\Ast\Type\InvalidTypeNode)) {
+                $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
+            }
+        }
+
+        $importTags = [
+            ...$phpDocNode->getTagsByName('@psalm-import-type'),
+            ...$phpDocNode->getTagsByName('@phpstan-import-type'),
+        ];
+
+        foreach ($importTags as $tag) {
+            if ($tag->value instanceof \PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode) {
+                $importTag = $tag->value;
+                $localName = $importTag->importedAs ?? $importTag->importedAlias;
+                if (! isset($aliases[$localName])) {
+                    $fqcnSource = SpecialTypeResolver::resolveFqcnForFile((string) $importTag->importedFrom, $file, true, $namespace);
+                    $resolvedType = DocblockExtractor::resolveImportedTypeAlias($fqcnSource, $importTag->importedAlias);
+                    if ($resolvedType !== null) {
+                        $aliases[$localName] = $resolvedType;
+                    }
+                }
+            }
+        }
+
+        DocblockExtractor::wireGenericAliasScopes($aliases);
+
+        foreach ($aliases as $name => $entry) {
+            if ($entry instanceof TypeNode) {
+                $substituted = self::substituteAliases($entry, $aliases, [$name => true]);
+                $aliases[$name] = $file !== ''
+                    ? SpecialTypeResolver::resolveForFile($substituted, $file, $namespace)
+                    : $substituted;
+            }
+        }
+
+        foreach ($aliases as $name => $entry) {
+            if ($entry instanceof TypeNode) {
+                $aliases[$name] = self::bindRecursiveAliases($entry, $aliases);
+            }
+        }
     }
 }

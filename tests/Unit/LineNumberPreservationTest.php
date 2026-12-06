@@ -1278,4 +1278,234 @@ PHP;
             ;
         });
     });
+
+    describe('Direct Closure & ArrowFunction Line Number Preservation', function () {
+        test('preserves exact line numbers across single-line empty, multi-line empty, multi-line body, arg, and arrow closures', function () {
+            $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Multi-line docblock above single-line empty closure
+ *
+ * @param positive-int $x
+ */
+$singleLineEmpty = function (int $x): void {};
+
+/**
+ * Multi-line empty closure
+ *
+ * @param non-empty-string $s
+ */
+$multiLineEmpty = function (string $s): void
+{
+};
+
+/**
+ * Standard closure with multi-line array return and trailing comment
+ *
+ * @param positive-int $id
+ * @return array<string, positive-int>
+ */
+$standardClosure = function (int $id): array {
+    $val = $id;
+    // Trailing comment before return
+    return [
+        'id' => $val,
+        'next' => $val + 1,
+    ];
+};
+
+$mapped = array_map(
+    /**
+     * @param positive-int $n
+     * @return array<string, positive-int>
+     */
+    fn (int $n): array => [
+        'value' => $n,
+        'double' => $n * 2,
+    ],
+    [1, 2]
+);
+
+/**
+ * @param positive-int $n
+ * @return positive-int
+ */
+$inlineArrow = fn (int $n): int => $n + 1;
+
+$finalClosureLandmark = 'exact_line_check';
+PHP;
+
+            $transformed = StreamWrapper::transformSource($source, 'test_closure_line_drift.php');
+
+            $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+            $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
+
+            expect(\count($transLines))->toBe(\count($origLines))
+                ->and($transformed)->toContain('RuntimeTypeChecker::setupClosureScope')
+                ->and($transformed)->toContain('RuntimeTypeChecker::checkClosureReturn')
+                ->and(PhpToken::tokenize($transformed))->toBeArray()
+            ;
+
+            $findLineIndex = static function (string $needle, array $lines): int {
+                foreach ($lines as $idx => $line) {
+                    if (str_contains($line, $needle)) {
+                        return $idx;
+                    }
+                }
+
+                return -1;
+            };
+
+            $landmarks = [
+                '$singleLineEmpty = function (int $x): void {',
+                '$multiLineEmpty = function (string $s): void',
+                '$standardClosure = function (int $id): array {',
+                '$val = $id;',
+                "'id' => \$val,",
+                '$mapped = array_map(',
+                "'value' => \$n,",
+                '$inlineArrow = fn (int $n): int =>',
+                "\$finalClosureLandmark = 'exact_line_check';",
+            ];
+
+            foreach ($landmarks as $landmark) {
+                $origIdx = $findLineIndex($landmark, $origLines);
+                $transIdx = $findLineIndex($landmark, $transLines);
+
+                expect($origIdx)->toBeGreaterThan(-1, "Missing original landmark: {$landmark}")
+                    ->and($transIdx)->toBe($origIdx, "Line drift detected on landmark: {$landmark}")
+                ;
+            }
+        });
+
+        test('preserves exact line numbers on CRLF (\r\n) files with multi-line Closure and ArrowFunction docblocks', function () {
+            $source = "<?php\r\n"
+                . "\r\n"
+                . "declare(strict_types=1);\r\n"
+                . "\r\n"
+                . "/**\r\n"
+                . " * @param positive-int \$x\r\n"
+                . " * @return positive-int\r\n"
+                . " */\r\n"
+                . "\$fn = function (int \$x): int {\r\n"
+                . "    return \$x;\r\n"
+                . "};\r\n"
+                . "\r\n"
+                . "/**\r\n"
+                . " * @param positive-int \$n\r\n"
+                . " * @return positive-int\r\n"
+                . " */\r\n"
+                . "\$arrow = fn (int \$n): int => \$n;\r\n"
+                . "\r\n"
+                . "\$crlfClosureLandmark = true;\r\n";
+
+            $transformed = StreamWrapper::transformSource($source, 'test_closure_crlf_drift.php');
+
+            $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+            $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
+
+            expect(\count($transLines))->toBe(\count($origLines));
+
+            $origIdx = array_search('$crlfClosureLandmark = true;', array_map('trim', $origLines), true);
+            $transIdx = array_search('$crlfClosureLandmark = true;', array_map('trim', $transLines), true);
+
+            expect($transIdx)->toBe($origIdx)
+                ->and($origIdx)->toBe(18)
+            ;
+        });
+
+        test('points TypeError::getLine() to exact call site and return lines for Closure and ArrowFunction at runtime', function () {
+            $sysTemp = realpath(sys_get_temp_dir());
+            $baseTemp = str_replace('\\', '/', $sysTemp !== false ? $sysTemp : sys_get_temp_dir());
+            $tempDir = $baseTemp . '/typephp_closure_line_' . uniqid();
+            mkdir($tempDir, 0777, true);
+
+            $canonicalDir = str_replace('\\', '/', realpath($tempDir) ?: $tempDir);
+            $scriptPath = $canonicalDir . '/closure_line_check.php';
+
+            $code = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/**
+ * @param positive-int $id
+ * @return array<string, positive-int>
+ */
+$closure = function (int $id, bool $badReturn = false): array {
+    return [
+        'id' => $badReturn ? -1 : $id,
+    ];
+};
+
+/**
+ * @param positive-int $n
+ * @return positive-int
+ */
+$arrow = fn (int $n, int $delta = 0): int => $n + $delta;
+
+$lines = [];
+
+try {
+    $closure(-5);
+} catch (TypePHP\Exception\TypeError $e) {
+    $lines['closure_param'] = $e->getLine();
+}
+
+try {
+    $closure(5, true);
+} catch (TypePHP\Exception\TypeError $e) {
+    $lines['closure_return'] = $e->getLine();
+}
+
+try {
+    $arrow(-5);
+} catch (TypePHP\Exception\TypeError $e) {
+    $lines['arrow_param'] = $e->getLine();
+}
+
+try {
+    $arrow(5, -10);
+} catch (TypePHP\Exception\TypeError $e) {
+    $lines['arrow_return'] = $e->getLine();
+}
+
+return $lines;
+PHP;
+
+            file_put_contents($scriptPath, $code);
+
+            try {
+                Config::set([
+                    'include' => [
+                        $canonicalDir . '/**',
+                    ],
+                    'exclude' => [
+                        'vendor/**',
+                    ],
+                ]);
+                StreamWrapper::register();
+
+                /** @var array<string, int> $lines */
+                $lines = require $scriptPath;
+
+                expect($lines['closure_param'] ?? null)->toBe(24)
+                    ->and($lines['closure_return'] ?? null)->toBe(10)
+                    ->and($lines['arrow_param'] ?? null)->toBe(36)
+                    ->and($lines['arrow_return'] ?? null)->toBe(19)
+                ;
+            } finally {
+                Config::reset();
+                if (file_exists($scriptPath)) {
+                    @unlink($scriptPath);
+                }
+                if (is_dir($tempDir)) {
+                    @rmdir($tempDir);
+                }
+            }
+        });
+    });
 });

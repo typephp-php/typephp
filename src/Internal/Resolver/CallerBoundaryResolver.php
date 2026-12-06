@@ -114,6 +114,12 @@ final class CallerBoundaryResolver
             return self::$calleeVendorCache[$function];
         }
 
+        if (\TypePHP\Internal\Docblock\DocblockParser::isClosureKey($function)) {
+            $meta = \TypePHP\Internal\Docblock\DocblockParser::getClosureMetadata($function);
+
+            return self::$calleeVendorCache[$function] = ($meta !== null && self::isVendorFile($meta['file']));
+        }
+
         $fileName = null;
 
         try {

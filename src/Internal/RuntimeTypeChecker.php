@@ -31,6 +31,7 @@ use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Generics\PendingGenericScope;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Reporting\ViolationCollector;
 use TypePHP\Internal\Resolver\CallerBoundaryResolver;
@@ -872,18 +873,22 @@ final class RuntimeTypeChecker
     /**
      * Pre-binds generic template state on a class before its constructor executes.
      *
-     * @param \Closure(mixed ...$args): mixed $factory
+     * @param \Closure(mixed ...$args): mixed $__typephpFactory
      */
-    public static function withPendingGeneric(string $typeString, \Closure $factory, string $file = '', mixed ...$args): mixed
-    {
+    public static function withPendingGeneric(
+        string $__typephpTypeString,
+        \Closure $__typephpFactory,
+        string $__typephpFile = '',
+        mixed ...$__typephpArgs
+    ): mixed {
         if (! self::$isEnabled || ! Config::isInlineGenericsEnabled()) {
-            return $factory(...$args);
+            return $__typephpFactory(...$__typephpArgs);
         }
 
-        TemplateManager::pushPendingInstantiation($typeString, $file);
+        TemplateManager::pushPendingInstantiation($__typephpTypeString, $__typephpFile);
 
         try {
-            $result = $factory(...$args);
+            $result = $__typephpFactory(...$__typephpArgs);
             if (\is_object($result)) {
                 TemplateManager::applyPendingInstantiationIfUnconsumed($result);
             }
@@ -891,6 +896,40 @@ final class RuntimeTypeChecker
             return $result;
         } finally {
             TemplateManager::popPendingInstantiation();
+        }
+    }
+
+    /**
+     * Pushes a pending generic instantiation and returns an RAII scope guard that pops it on exit or unwind.
+     */
+    public static function beginPendingGeneric(string $typeString, string $file = ''): ?PendingGenericScope
+    {
+        if (! self::$isEnabled || ! Config::isInlineGenericsEnabled()) {
+            return null;
+        }
+
+        TemplateManager::pushPendingInstantiation($typeString, $file);
+
+        return new PendingGenericScope();
+    }
+
+    /**
+     * Applies any unconsumed pending generic binding to a freshly constructed object and releases the scope guard.
+     */
+    public static function finishPendingGeneric(?PendingGenericScope $scope, mixed $result): mixed
+    {
+        if ($scope === null) {
+            return $result;
+        }
+
+        try {
+            if (\is_object($result)) {
+                TemplateManager::applyPendingInstantiationIfUnconsumed($result);
+            }
+
+            return $result;
+        } finally {
+            $scope->release();
         }
     }
 
@@ -1387,7 +1426,11 @@ final class RuntimeTypeChecker
             if ($hasNoConditionals && $functionKind !== ParamChecker::KIND_CONSTRUCT && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])) {
                 $typesToValidate = $contract['constrainedTypes'] ?? $contract['types'];
                 $compiledItems = self::compileSimpleScopePlanItems($typesToValidate, $contract['sensitiveParams']);
-                $declaringClass = str_contains($effectiveFunction, '::') ? explode('::', $effectiveFunction, 2)[0] : null;
+                $declaringClass = str_contains($effectiveFunction, '::')
+                    ? explode('::', $effectiveFunction, 2)[0]
+                    : (DocblockParser::isClosureKey($effectiveFunction)
+                        ? (\is_object($thisOrClass) ? $thisOrClass::class : (\is_string($thisOrClass) ? $thisOrClass : null))
+                        : null);
 
                 $compiledPlan = [
                     'class' => $declaringClass,
@@ -1474,45 +1517,61 @@ final class RuntimeTypeChecker
             }
         }
 
-        $err = ParamChecker::checkParams(
-            $function,
-            $vars,
-            $thisOrClass,
-            $registry,
-            $effectiveFunction,
-            $contract
-        );
+        $pushedFrameKey = null;
 
-        if ($err !== null) {
-            TemplateManager::popCallFrame($effectiveFunction);
+        try {
+            $err = ParamChecker::checkParams(
+                $function,
+                $vars,
+                $thisOrClass,
+                $registry,
+                $effectiveFunction,
+                $contract,
+                $pushedFrameKey
+            );
 
-            if (IgnoreManager::isCallerIgnored()) {
-                return null;
+            if ($err !== null) {
+                if (IgnoreManager::isCallerIgnored()) {
+                    if ($pushedFrameKey !== null) {
+                        TemplateManager::popCallFrame($pushedFrameKey);
+                    }
+
+                    return null;
+                }
+
+                $handled = ViolationCollector::handle($err, 'parameter', null, function: $effectiveFunction);
+                if ($handled instanceof ErrorMessage) {
+                    if ($pushedFrameKey !== null) {
+                        TemplateManager::popCallFrame($pushedFrameKey);
+                    }
+
+                    return $handled;
+                }
+            }
+        } catch (\Throwable $e) {
+            if ($pushedFrameKey !== null) {
+                TemplateManager::popCallFrame($pushedFrameKey);
             }
 
-            $handled = ViolationCollector::handle($err, 'parameter', null, function: $effectiveFunction);
-            if ($handled instanceof ErrorMessage) {
-                return $handled;
-            }
+            throw $e;
         }
 
-        $hasMethodTemplates = self::$hasMethodTemplatesCache[$effectiveFunction] ?? null;
-        if ($hasMethodTemplates === null) {
+        if (! $isMagicCall && ! isset(self::$hasMethodTemplatesCache[$effectiveFunction])) {
             $isStaticCall = ($thisObj === null);
-            $hasMethodTemplates = self::$hasMethodTemplatesCache[$effectiveFunction] = (
+            self::$hasMethodTemplatesCache[$effectiveFunction] = (
                 ($contract['templates'] !== [])
                 || $contract['returnUsesMethodTemplates']
                 || ($isStaticCall && $contract['classTemplates'] !== [])
             );
         }
 
-        if ($hasMethodTemplates) {
-            $cleaner = new ScopeCleaner($effectiveFunction);
-            if ($thisObj !== null && $contract['classTemplates'] === []) {
-                $cleaner->boundTemplates = TemplateManager::$topCallFrame[$effectiveFunction] ?? [];
+        if ($pushedFrameKey !== null) {
+            $cleaner = new ScopeCleaner($pushedFrameKey);
+            if ($isMagicCall || ($thisObj !== null && $contract['classTemplates'] === [])) {
+                $cleaner->boundTemplates = TemplateManager::$topCallFrame[$pushedFrameKey] ?? [];
             } else {
                 $allTemplates = [...$contract['classTemplates'], ...$contract['templates']];
-                $cleaner->boundTemplates = TemplateManager::getBoundTemplates($effectiveFunction, $thisObj, $allTemplates);
+                $cleaner->boundTemplates = TemplateManager::getBoundTemplates($pushedFrameKey, $thisObj, $allTemplates);
             }
 
             return $cleaner;
@@ -2417,7 +2476,11 @@ final class RuntimeTypeChecker
         }
 
         $contract = DocblockParser::parse($effectiveFunction);
-        $declaringClass = str_contains($effectiveFunction, '::') ? explode('::', $effectiveFunction, 2)[0] : null;
+        $declaringClass = str_contains($effectiveFunction, '::')
+            ? explode('::', $effectiveFunction, 2)[0]
+            : (DocblockParser::isClosureKey($effectiveFunction)
+                ? (\is_object($thisOrClass) ? $thisOrClass::class : (\is_string($thisOrClass) ? $thisOrClass : null))
+                : null);
         $returnTypeNode = $contract['return'];
 
         if (! $isDynamicDispatch && $returnTypeNode === null) {
@@ -2808,7 +2871,6 @@ final class RuntimeTypeChecker
             $inner->getAttribute('typephp_recursive_alias') === null
             && ! SpecialTypeResolver::isBuiltInTypeKeyword($name)
             && ClassNameValidator::isValid($name)
-            && (class_exists($name, false) || interface_exists($name, false))
         ) {
             return [self::PARAM_CHECK_CLASS, $name];
         }
@@ -3094,5 +3156,149 @@ final class RuntimeTypeChecker
     public static function getRegistry(): TypeValidatorRegistry
     {
         return self::$registry ??= new TypeValidatorRegistry();
+    }
+
+    /**
+     * @param array{
+     *     0: string,
+     *     1: string,
+     *     2: int,
+     *     3: string,
+     *     4: ?string,
+     *     5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>,
+     *     6: bool,
+     *     7: bool
+     * } $descriptor
+     */
+    private static function ensureClosureContract(string $closureKey, array $descriptor): void
+    {
+        if (! DocblockParser::hasContract($closureKey)) {
+            DocblockParser::registerClosureContract(
+                $closureKey,
+                $descriptor[0],
+                $descriptor[1],
+                $descriptor[2],
+                $descriptor[3],
+                $descriptor[4],
+                $descriptor[5],
+                $descriptor[6],
+                $descriptor[7]
+            );
+        }
+    }
+
+    /**
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool} $descriptor
+     * @param array<string, mixed> $vars
+     */
+    public static function setupClosureScope(string $closureKey, array $descriptor, array $vars, object|string|null $thisOrClass = null): ErrorMessage|ScopeCleaner|null
+    {
+        if (! self::$isEnabled || ! self::$paramsEnabled) {
+            return null;
+        }
+
+        self::ensureClosureContract($closureKey, $descriptor);
+
+        return self::setupScope($closureKey, $vars, $thisOrClass);
+    }
+
+    /**
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool} $descriptor
+     * @param array<string, mixed>|null $vars
+     */
+    public static function checkClosureReturn(string $closureKey, array $descriptor, mixed $value, object|string|null $thisOrClass = null, ?array $vars = []): mixed
+    {
+        if (! self::$isEnabled || ! self::$returnsEnabled) {
+            return $value;
+        }
+
+        self::ensureClosureContract($closureKey, $descriptor);
+
+        return self::checkReturn($closureKey, $value, $thisOrClass, $vars);
+    }
+
+    /**
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool} $descriptor
+     * @param array<string, mixed>|null $vars
+     */
+    public static function checkClosureParamOut(string $closureKey, array $descriptor, string $paramName, mixed $value, object|string|null $thisOrClass = null, ?array $vars = []): ?ErrorMessage
+    {
+        if (! self::$isEnabled || ! self::$paramsOutEnabled) {
+            return null;
+        }
+
+        self::ensureClosureContract($closureKey, $descriptor);
+
+        return self::checkParamOut($closureKey, $paramName, $value, $thisOrClass, $vars);
+    }
+
+    /**
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool} $descriptor
+     */
+    public static function wrapClosureCallable(string $closureKey, array $descriptor, string $paramName, mixed $callable, object|string|null $thisOrClass = null): mixed
+    {
+        if (! self::$isEnabled) {
+            return $callable;
+        }
+
+        self::ensureClosureContract($closureKey, $descriptor);
+
+        return self::wrapCallable($closureKey, $paramName, $callable, $thisOrClass);
+    }
+
+    /**
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool} $descriptor
+     */
+    public static function wrapClosureIterable(string $closureKey, array $descriptor, string $paramName, mixed $iterable, object|string|null $thisOrClass = null): mixed
+    {
+        if (! self::$isEnabled || (\is_array($iterable) && $paramName !== 'return') || ! is_iterable($iterable)) {
+            return $iterable;
+        }
+
+        self::ensureClosureContract($closureKey, $descriptor);
+
+        return self::wrapIterable($closureKey, $paramName, $iterable, $thisOrClass);
+    }
+
+    /**
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool} $descriptor
+     */
+    public static function checkClosureYield(string $closureKey, array $descriptor, mixed $key, mixed $value, object|string|null $thisOrClass = null, ?ScopeCleaner $scopeCleaner = null): mixed
+    {
+        if (! self::$isEnabled) {
+            return $value;
+        }
+
+        self::ensureClosureContract($closureKey, $descriptor);
+
+        return self::checkYield($closureKey, $key, $value, $thisOrClass, $scopeCleaner);
+    }
+
+    /**
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool} $descriptor
+     */
+    public static function checkClosureSend(string $closureKey, array $descriptor, mixed $sendValue, object|string|null $thisOrClass = null, ?ScopeCleaner $scopeCleaner = null): mixed
+    {
+        if ($sendValue === null || ! self::$isEnabled) {
+            return $sendValue;
+        }
+
+        self::ensureClosureContract($closureKey, $descriptor);
+
+        return self::checkSend($closureKey, $sendValue, $thisOrClass, $scopeCleaner);
+    }
+
+    /**
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool} $descriptor
+     */
+    public static function checkClosureGeneratorReturn(string $closureKey, array $descriptor, mixed $value, object|string|null $thisOrClass = null, ?ScopeCleaner $scopeCleaner = null): mixed
+    {
+        if (! self::$isEnabled || ! self::$returnsEnabled) {
+            return $value;
+        }
+
+        self::ensureClosureContract($closureKey, $descriptor);
+
+        return self::checkGeneratorReturn($closureKey, $value, $thisOrClass, $scopeCleaner);
     }
 }

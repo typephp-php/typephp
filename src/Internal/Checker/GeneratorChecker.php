@@ -8,6 +8,7 @@ use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use TypePHP\Internal\Ast\ScopeCleaner;
@@ -19,6 +20,7 @@ use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
+use TypePHP\Internal\Validator\GenericValidator;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
 use WeakMap;
 
@@ -194,6 +196,20 @@ final class GeneratorChecker
             : self::resolveYieldAndSendTypes($targetFunction, $thisOrClass, $registry, $scopeCleaner);
         if ($types === null) {
             return $value;
+        }
+
+        if ($types[0] instanceof TemplateDeclarationTypeNode) {
+            $err = GenericValidator::validateDependentSingleEntry(
+                $key,
+                $value,
+                $types[0],
+                $types[1],
+                "$targetFunction(): Return iterator key",
+                "$targetFunction(): Return iterator value",
+                $registry
+            );
+
+            return $err ?? $value;
         }
 
         $keyOp = $types[4];
@@ -542,7 +558,7 @@ final class GeneratorChecker
                 'array-key' => [self::OP_ARRAY_KEY, null],
                 'array' => [self::OP_ARRAY, null],
                 'object' => [self::OP_OBJECT, null],
-                default => (ClassNameValidator::isValid($name) && (class_exists($name, false) || interface_exists($name, false)))
+                default => ($typeNode->getAttribute('typephp_recursive_alias') === null && ! SpecialTypeResolver::isBuiltInTypeKeyword($name) && ClassNameValidator::isValid($name))
                     ? [self::OP_CLASS, $name]
                     : [self::OP_FALLBACK, null],
             };

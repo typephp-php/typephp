@@ -615,4 +615,61 @@ PHP;
         FunctionContractInjector::inject($fnRet);
         expect($fnRet->stmts[0]->expr)->toBeInstanceOf(Node\Scalar\String_::class);
     });
+
+    describe('Closure & ArrowFunction Shared Helper Compatibility', function () {
+        test('isGenerator detects direct yields in Closure and ignores yields inside nested closures', function () {
+            $directGenClosure = new Node\Expr\Closure([
+                'stmts' => [
+                    new Node\Stmt\Expression(new Node\Expr\Yield_(new Node\Scalar\LNumber(1))),
+                ],
+            ]);
+
+            $nestedGenClosure = new Node\Expr\Closure([
+                'stmts' => [
+                    new Node\Stmt\Return_(new Node\Expr\Closure([
+                        'stmts' => [
+                            new Node\Stmt\Expression(new Node\Expr\Yield_(new Node\Scalar\LNumber(1))),
+                        ],
+                    ])),
+                ],
+            ]);
+
+            $plainClosure = new Node\Expr\Closure([
+                'stmts' => [
+                    new Node\Stmt\Return_(new Node\Scalar\LNumber(1)),
+                ],
+            ]);
+
+            expect(FunctionContractInjector::isGenerator($directGenClosure))->toBeTrue()
+                ->and(FunctionContractInjector::isGenerator($nestedGenClosure))->toBeFalse()
+                ->and(FunctionContractInjector::isGenerator($plainClosure))->toBeFalse()
+            ;
+        });
+
+        test('canEliminateSetupScope evaluates native parameter satisfaction on Closure and ArrowFunction', function () {
+            $docSatisfied = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param int $x */');
+            $docRefined = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param positive-int $x */');
+            $docConditional = TypePHP\Internal\Docblock\DocblockExtractor::parseDocString('/** @param int $x @return ($x is positive-int ? string : int) */');
+
+            $arrow = new Node\Expr\ArrowFunction([
+                'params' => [new Node\Param(new Node\Expr\Variable('x'), null, new Node\Identifier('int'))],
+                'expr' => new Node\Expr\Variable('x'),
+            ]);
+
+            $closureVariadic = new Node\Expr\Closure([
+                'params' => [new Node\Param(new Node\Expr\Variable('x'), null, new Node\Identifier('int'), false, true)],
+                'stmts' => [],
+            ]);
+
+            $satisfiedTypes = ['x' => new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('int')];
+            $refinedTypes = ['x' => new PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('positive-int')];
+            $conditionalReturn = TypePHP\Internal\Docblock\DocblockExtractor::getReturnTag($docConditional)?->type;
+
+            expect(FunctionContractInjector::canEliminateSetupScope($arrow, $docSatisfied, false, false, false, null, false, $satisfiedTypes))->toBeTrue()
+                ->and(FunctionContractInjector::canEliminateSetupScope($arrow, $docRefined, false, false, false, null, false, $refinedTypes))->toBeFalse()
+                ->and(FunctionContractInjector::canEliminateSetupScope($arrow, $docConditional, false, false, false, $conditionalReturn, true, $satisfiedTypes))->toBeFalse()
+                ->and(FunctionContractInjector::canEliminateSetupScope($closureVariadic, $docSatisfied, false, false, false, null, false, $satisfiedTypes))->toBeFalse()
+            ;
+        });
+    });
 });

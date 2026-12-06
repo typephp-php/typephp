@@ -25,6 +25,7 @@ use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
+use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\RuntimeTypeChecker;
 use TypePHP\Internal\Util\ClassNameValidator;
 use TypePHP\Internal\Util\Config;
@@ -463,7 +464,12 @@ final class GenericValidator implements TypeValidatorInterface
                 default => 0,
             };
 
-            if ($valFast === 0 && $valNode->getAttribute('typephp_recursive_alias') === null && ClassNameValidator::isValid($vName) && (class_exists($vName, false) || interface_exists($vName, false))) {
+            if (
+                $valFast === 0
+                && $valNode->getAttribute('typephp_recursive_alias') === null
+                && ! SpecialTypeResolver::isBuiltInTypeKeyword($vName)
+                && ClassNameValidator::isValid($vName)
+            ) {
                 $valFast = 8;
                 $valExtra = $vName;
             }
@@ -488,7 +494,11 @@ final class GenericValidator implements TypeValidatorInterface
                         $valFast = 11;
                     } elseif ($oLower === 'bool' || $oLower === 'boolean') {
                         $valFast = 13;
-                    } elseif ($other->getAttribute('typephp_recursive_alias') === null && ClassNameValidator::isValid($other->name) && (class_exists($other->name, false) || interface_exists($other->name, false))) {
+                    } elseif (
+                        $other->getAttribute('typephp_recursive_alias') === null
+                        && ! SpecialTypeResolver::isBuiltInTypeKeyword($other->name)
+                        && ClassNameValidator::isValid($other->name)
+                    ) {
                         $valFast = 14;
                         $valExtra = $other->name;
                     }
@@ -1679,5 +1689,106 @@ final class GenericValidator implements TypeValidatorInterface
         }
 
         return null;
+    }
+
+    /**
+     * Validates a single key-value entry against a `class-string-map<T of X, V>` or `class-string-map<T, V>` contract.
+     */
+    public static function validateClassStringMapSingleEntry(
+        mixed $key,
+        mixed $value,
+        GenericTypeNode $mapNode,
+        string $keyContext,
+        string $valueContext,
+        TypeValidatorRegistry $registry,
+        bool $isSensitive = false
+    ): ?ErrorMessage {
+        $keyArg = $mapNode->genericTypes[0] ?? null;
+        $valNode = $mapNode->genericTypes[1] ?? null;
+
+        $templateName = null;
+        $classBound = new IdentifierTypeNode('object');
+
+        if ($keyArg instanceof TemplateDeclarationTypeNode) {
+            $templateName = $keyArg->name;
+            $classBound = $keyArg->bound;
+        } elseif ($keyArg instanceof IdentifierTypeNode) {
+            $templateName = $keyArg->name;
+        }
+
+        $keyContract = new GenericTypeNode(new IdentifierTypeNode('class-string'), [$classBound]);
+        $keyErr = $registry->validate($key, $keyContract, $keyContext, $isSensitive);
+        if ($keyErr !== null) {
+            return $keyErr;
+        }
+
+        if (! \is_string($key) || $valNode === null) {
+            return null;
+        }
+
+        $fqcn = ltrim($key, '\\');
+
+        if ($templateName !== null && $valNode instanceof IdentifierTypeNode && $valNode->name === $templateName) {
+            if (! \is_object($value) || ! ($value instanceof $fqcn)) {
+                return ErrorFactory::createError($valueContext . ' must be of type ' . $fqcn . ', ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
+            }
+
+            return null;
+        }
+
+        if ($templateName !== null) {
+            $keyClassNode = new IdentifierTypeNode($fqcn);
+            $keyClassNode->setAttribute('typephp_resolved', true);
+            $bindings = [$templateName => $keyClassNode];
+            $resolvedValType = TemplateSubstitutor::substitute($valNode, $bindings);
+
+            if (! ($resolvedValType instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($resolvedValType)) {
+                $resolvedValType = ConditionalChecker::resolve($resolvedValType, [], $bindings, $registry);
+            }
+        } else {
+            $resolvedValType = $valNode;
+        }
+
+        return $registry->validate($value, $resolvedValType, $valueContext, $isSensitive);
+    }
+
+    /**
+     * Validates a single key-value entry against a key-declared template contract `<K of Bound, V>`.
+     */
+    public static function validateDependentSingleEntry(
+        mixed $key,
+        mixed $value,
+        TemplateDeclarationTypeNode $keyDecl,
+        ?TypeNode $valNode,
+        string $keyContext,
+        string $valueContext,
+        TypeValidatorRegistry $registry,
+        bool $isSensitive = false
+    ): ?ErrorMessage {
+        $keyErr = $registry->validate($key, $keyDecl->bound, $keyContext, $isSensitive);
+        if ($keyErr !== null) {
+            return $keyErr;
+        }
+
+        if ($valNode === null) {
+            return null;
+        }
+
+        if (\is_int($key)) {
+            $keyLiteral = new ConstTypeNode(new ConstExprIntegerNode((string) $key));
+        } elseif (\is_string($key)) {
+            $keyLiteral = new ConstTypeNode(new ConstExprStringNode($key, ConstExprStringNode::SINGLE_QUOTED));
+        } else {
+            $keyLiteral = TemplateManager::inferTypeFromValue($key);
+        }
+
+        $bindings = [$keyDecl->name => $keyLiteral];
+        $resolvedValType = TemplateSubstitutor::substitute($valNode, $bindings);
+
+        if (! ($resolvedValType instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($resolvedValType)) {
+            $resolvedValType = ConditionalChecker::resolve($resolvedValType, [], $bindings, $registry);
+        }
+
+        return $registry->validate($value, $resolvedValType, $valueContext, $isSensitive);
     }
 }

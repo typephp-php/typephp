@@ -12,6 +12,7 @@ use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use Traversable;
@@ -27,6 +28,7 @@ use TypePHP\Internal\Reporting\ViolationCollector;
 use TypePHP\Internal\Resolver\CallerBoundaryResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\IgnoreManager;
+use TypePHP\Internal\Validator\GenericValidator;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
 
 /**
@@ -395,6 +397,36 @@ final class IterableWrapper
         string $prefix,
         string $function = ''
     ): \Closure {
+        if ($keyTypeNode instanceof TemplateDeclarationTypeNode) {
+            return function (mixed $key, mixed $value) use ($registry, $keyTypeNode, $itemTypeNode, $prefix, $function): void {
+                $err = GenericValidator::validateDependentSingleEntry(
+                    $key,
+                    $value,
+                    $keyTypeNode,
+                    $itemTypeNode,
+                    "$prefix key",
+                    "$prefix value",
+                    $registry
+                );
+                if ($err !== null) {
+                    if ($function !== '' && CallerBoundaryResolver::shouldBypass($function)) {
+                        return;
+                    }
+                    if (CallerBoundaryResolver::isCallerVendor()) {
+                        return;
+                    }
+                    if (IgnoreManager::isCallerIgnored()) {
+                        return;
+                    }
+
+                    $handled = ViolationCollector::handle($err, 'yield', null, function: $function);
+                    if ($handled instanceof ErrorMessage) {
+                        throw ErrorFactory::prepareException(new TypePHPTypeError($err->getMessage()));
+                    }
+                }
+            };
+        }
+
         $keyName = $keyTypeNode instanceof IdentifierTypeNode ? strtolower($keyTypeNode->name) : null;
         if ($keyName === 'mixed' || $keyName === 'array-key') {
             $keyTypeNode = null;

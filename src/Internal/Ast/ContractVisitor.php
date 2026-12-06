@@ -173,6 +173,8 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private int $hoistTempCounter = 0;
 
+    private int $closureCounter = 0;
+
     public function __construct(private string $currentFile = '')
     {
         $this->scopeManager = new ScopeManager();
@@ -186,6 +188,17 @@ final class ContractVisitor extends NodeVisitorAbstract
     public function enterNode(Node $node): Node|array|null
     {
         $this->trackDeclarationEntry($node);
+
+        if (
+            ($node instanceof Node\Arg || $node instanceof Node\ArrayItem)
+            && ($node->value instanceof Node\Expr\Closure || $node->value instanceof Node\Expr\ArrowFunction)
+            && $node->value->getDocComment() === null
+        ) {
+            $wrapperDoc = $node->getDocComment();
+            if ($wrapperDoc !== null && self::hasClosureContractTag($wrapperDoc->getText())) {
+                $node->value->setAttribute('typephp_closure_doc', $wrapperDoc);
+            }
+        }
 
         if ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod || $node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             $this->byRefStack[] = $node->byRef;
@@ -213,9 +226,9 @@ final class ContractVisitor extends NodeVisitorAbstract
                         }
                     }
                 }
-            } elseif ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\StaticCall) {
-                // If a static property is passed as an argument to any method call, mark write context
-                // so it cannot be broken by rewriting into a function call if the method takes by-ref.
+            } elseif ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\StaticCall || $node instanceof Node\Expr\New_) {
+                // If a static property is passed as an argument to any method/constructor call, mark write context
+                // so it cannot be broken by rewriting into a function call if the callee takes by-ref.
                 foreach ($node->getArgs() as $arg) {
                     if ($arg->value instanceof Node\Expr\StaticPropertyFetch) {
                         $this->markWriteContext($arg->value);
@@ -239,7 +252,14 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
             }
             $this->scopeManager->pushScope(isIsolated: true, initialBindings: $capturedVars);
-            $this->registerParamInferredTypes($node->params, $node->getDocComment()?->getText());
+            $closureDoc = $node->getDocComment();
+            if ($closureDoc === null) {
+                $attrDoc = $node->getAttribute('typephp_closure_doc');
+                if ($attrDoc instanceof \PhpParser\Comment\Doc) {
+                    $closureDoc = $attrDoc;
+                }
+            }
+            $this->registerParamInferredTypes($node->params, $closureDoc?->getText());
         } elseif ($this->isSoftScopeBoundary($node)) {
             $this->scopeManager->pushScope(isIsolated: false);
         } elseif ($node instanceof Node\Stmt\If_) {
@@ -370,6 +390,28 @@ final class ContractVisitor extends NodeVisitorAbstract
         if ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod) {
             $classContext = $this->classStack !== [] ? end($this->classStack) : null;
             FunctionContractInjector::inject($node, $classContext, $this->currentFile, $this->currentNamespace);
+        }
+
+        if ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
+            $closureDoc = $node->getDocComment();
+            if ($closureDoc === null) {
+                $attrDoc = $node->getAttribute('typephp_closure_doc');
+                if ($attrDoc instanceof \PhpParser\Comment\Doc) {
+                    $closureDoc = $attrDoc;
+                }
+            }
+
+            if ($closureDoc !== null && self::hasClosureContractTag($closureDoc->getText())) {
+                $classContext = $this->classStack !== [] ? end($this->classStack) : null;
+                ClosureContractInjector::inject(
+                    $node,
+                    $closureDoc,
+                    $classContext,
+                    $this->currentFile,
+                    $this->currentNamespace,
+                    ++$this->closureCounter
+                );
+            }
         }
 
         $this->trackDeclarationExit($node);
@@ -1882,7 +1924,19 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         $doc = $node->getDocComment();
-        if ($doc === null || ! str_contains($doc->getText(), '@var')) {
+        if ($doc === null) {
+            return;
+        }
+
+        if (
+            ($node->expr instanceof Node\Expr\Closure || $node->expr instanceof Node\Expr\ArrowFunction)
+            && $node->expr->getDocComment() === null
+            && self::hasClosureContractTag($doc->getText())
+        ) {
+            $node->expr->setAttribute('typephp_closure_doc', $doc);
+        }
+
+        if (! str_contains($doc->getText(), '@var')) {
             return;
         }
 
@@ -1915,6 +1969,16 @@ final class ContractVisitor extends NodeVisitorAbstract
         $doc = $node->getDocComment();
         if ($doc !== null && str_contains($doc->getText(), '@var')) {
             $this->scopeManager->extractVarDocblock($doc->getText(), $node->expr);
+        }
+
+        if (
+            $doc !== null
+            && $node->expr instanceof Node\Expr\Assign
+            && ($node->expr->expr instanceof Node\Expr\Closure || $node->expr->expr instanceof Node\Expr\ArrowFunction)
+            && $node->expr->expr->getDocComment() === null
+            && self::hasClosureContractTag($doc->getText())
+        ) {
+            $node->expr->expr->setAttribute('typephp_closure_doc', $doc);
         }
 
         if (! ($node->expr instanceof Node\Expr\Assign) || ! $this->isDestructuring($node->expr->var)) {
@@ -2080,34 +2144,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                     $pendingGenericTypeString = $this->extractPendingGenericTypeString($parsedType, $expr);
 
                     if ($pendingGenericTypeString !== null) {
-                        $constructorArgs = $expr->args;
-                        $factoryArrow = new Node\Expr\ArrowFunction([
-                            'params' => [new Node\Param(new Node\Expr\Variable('_typephpCtorArgs'), null, null, false, true)],
-                            'expr' => new Node\Expr\New_(
-                                $expr->class,
-                                [new Node\Arg(new Node\Expr\Variable('_typephpCtorArgs'), false, true)]
-                            ),
-                        ]);
-
-                        $wrappedNew = new Node\Expr\StaticCall(
-                            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
-                            'withPendingGeneric',
-                            [
-                                new Node\Arg(new Node\Scalar\String_($pendingGenericTypeString)),
-                                new Node\Arg($factoryArrow),
-                                new Node\Arg(new Node\Scalar\MagicConst\File()),
-                                ...$constructorArgs,
-                            ]
-                        );
-
-                        if ($expr->getEndLine() > $expr->getStartLine() && $expr->getStartLine() > 0) {
-                            $wrappedNew->setAttribute('typephp_multiline_call', [
-                                'startLine' => $expr->getStartLine(),
-                                'endLine' => $expr->getEndLine(),
-                                'forwardedStartIndex' => 3,
-                            ]);
-                        }
-
+                        $wrappedNew = $this->wrapPendingGenericNew($expr, $pendingGenericTypeString);
                         $node->expr = $this->wrapVariableCheck($wrappedNew, $typeString, $varName, $node->var->getStartLine());
 
                         return null;
@@ -2146,6 +2183,160 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         return null;
+    }
+
+    private function wrapPendingGenericNew(Node\Expr\New_ $expr, string $pendingGenericTypeString): Node\Expr
+    {
+        $hasReferenceableArg = false;
+        foreach ($expr->args as $arg) {
+            if (self::isReferenceableArg($arg)) {
+                $hasReferenceableArg = true;
+
+                break;
+            }
+        }
+
+        if (! $hasReferenceableArg) {
+            $constructorArgs = $expr->args;
+            $factoryArrow = new Node\Expr\ArrowFunction([
+                'params' => [new Node\Param(new Node\Expr\Variable('_typephpCtorArgs'), null, null, false, true)],
+                'expr' => new Node\Expr\New_(
+                    $expr->class,
+                    [new Node\Arg(new Node\Expr\Variable('_typephpCtorArgs'), false, true)]
+                ),
+            ]);
+
+            $wrappedNew = new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'withPendingGeneric',
+                [
+                    new Node\Arg(new Node\Scalar\String_($pendingGenericTypeString)),
+                    new Node\Arg($factoryArrow),
+                    new Node\Arg(new Node\Scalar\MagicConst\File()),
+                    ...$constructorArgs,
+                ]
+            );
+
+            if ($expr->getEndLine() > $expr->getStartLine() && $expr->getStartLine() > 0) {
+                $wrappedNew->setAttribute('typephp_multiline_call', [
+                    'startLine' => $expr->getStartLine(),
+                    'endLine' => $expr->getEndLine(),
+                    'forwardedStartIndex' => 3,
+                ]);
+            }
+
+            return $wrappedNew;
+        }
+
+        /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
+        $preAssignments = [];
+
+        foreach ($expr->args as $arg) {
+            if (! ($arg instanceof Node\Arg)) {
+                continue;
+            }
+
+            if (! self::isReferenceableArg($arg)) {
+                if ($this->containsCallLike($arg->value)) {
+                    $arg->value = $this->createHoistedTemp($arg->value, $preAssignments);
+                }
+            } elseif ($arg->value instanceof Node\Expr\PropertyFetch || $arg->value instanceof Node\Expr\ArrayDimFetch) {
+                if ($this->containsCallLike($arg->value)) {
+                    $arg->value = $this->hoistCallLikeSubExpressions($arg->value, $preAssignments);
+                }
+            }
+        }
+
+        $beginCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'beginPendingGeneric',
+            [
+                new Node\Arg(new Node\Scalar\String_($pendingGenericTypeString)),
+                new Node\Arg(new Node\Scalar\MagicConst\File()),
+            ]
+        );
+
+        $finishCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'finishPendingGeneric',
+            [
+                new Node\Arg($beginCall),
+                new Node\Arg($expr),
+            ]
+        );
+
+        return $this->wrapWithPreEvaluations($preAssignments, $finishCall);
+    }
+
+    private static function isReferenceableArg(Node $arg): bool
+    {
+        if (! ($arg instanceof Node\Arg) || $arg->unpack) {
+            return false;
+        }
+
+        if ($arg->byRef) {
+            return true;
+        }
+
+        $val = $arg->value;
+
+        if ($val instanceof Node\Expr\Variable) {
+            return $val->name !== 'this';
+        }
+
+        if ($val instanceof Node\Expr\PropertyFetch || $val instanceof Node\Expr\StaticPropertyFetch) {
+            return true;
+        }
+
+        if ($val instanceof Node\Expr\ArrayDimFetch) {
+            return $val->dim !== null;
+        }
+
+        return false;
+    }
+
+    private function containsCallLike(Node $node): bool
+    {
+        return (new NodeFinder())->findFirst($node, static function (Node $n): bool {
+            return $n instanceof Node\Expr\CallLike;
+        }) !== null;
+    }
+
+    /**
+     * Hoists CallLike/New_ sub-expressions inside a referenceable PropertyFetch or ArrayDimFetch
+     * while preserving the outer slot itself so PHP can still bind it by reference.
+     *
+     * @param list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments
+     */
+    private function hoistCallLikeSubExpressions(Node\Expr $target, array &$preAssignments): Node\Expr
+    {
+        if ($target instanceof Node\Expr\PropertyFetch) {
+            $newVar = $this->containsCallLike($target->var)
+                ? $this->createHoistedTemp($target->var, $preAssignments)
+                : $target->var;
+            $newName = ($target->name instanceof Node\Expr && $this->containsCallLike($target->name))
+                ? $this->createHoistedTemp($target->name, $preAssignments)
+                : $target->name;
+
+            return new Node\Expr\PropertyFetch($newVar, $newName);
+        }
+
+        if ($target instanceof Node\Expr\ArrayDimFetch) {
+            $newVar = $this->containsCallLike($target->var)
+                ? $this->hoistCallLikeSubExpressions($target->var, $preAssignments)
+                : $target->var;
+            $newDim = ($target->dim !== null && $this->containsCallLike($target->dim))
+                ? $this->createHoistedTemp($target->dim, $preAssignments)
+                : $target->dim;
+
+            return new Node\Expr\ArrayDimFetch($newVar, $newDim);
+        }
+
+        if ($this->containsCallLike($target)) {
+            return $this->createHoistedTemp($target, $preAssignments);
+        }
+
+        return $target;
     }
 
     private function extractPendingGenericTypeString(TypeNode $typeNode, Node\Expr\New_ $newExpr): ?string
@@ -3495,5 +3686,17 @@ final class ContractVisitor extends NodeVisitorAbstract
 
             return null;
         }
+    }
+
+    private static function hasClosureContractTag(string $docText): bool
+    {
+        if (! str_contains($docText, '@')) {
+            return false;
+        }
+
+        return preg_match(
+            '/@(?:phpstan-|psalm-)?(?:param-out|param|return|template(?:-covariant|-contravariant)?)\b/',
+            $docText
+        ) === 1;
     }
 }
