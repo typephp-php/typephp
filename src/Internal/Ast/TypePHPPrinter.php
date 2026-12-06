@@ -125,8 +125,8 @@ final class TypePHPPrinter extends Standard
                     $cleaned = str_starts_with($commentBody, '//')
                         ? substr($commentBody, 2)
                         : substr($commentBody, 1);
-                    $cleaned = str_replace('*/', '* /', $cleaned);
-                    $formatted .= '/*' . $cleaned . ' */';
+                    $cleaned = str_replace('*/', '* /', trim($cleaned));
+                    $formatted .= $cleaned !== '' ? '/* ' . $cleaned . ' */' : '/* */';
                 } else {
                     $formatted .= preg_replace('/\s+/', ' ', $token->text) ?? $token->text;
                 }

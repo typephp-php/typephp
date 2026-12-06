@@ -240,16 +240,18 @@ final class InlineChecker
             $normalized = DocblockNormalizer::normalize($typeString);
             [$typeNode, $needsContext] = self::parseTypeString($normalized);
 
-            if ($file !== '') {
+            $fallbackMeta = [0, []];
+            if ($needsContext && $caller !== null && $caller !== '') {
+                [$typeNode, $fallbackMeta] = self::resolveCallerContextWithFallback($typeNode, $caller, $thisOrClass);
+                if ($file !== '') {
+                    $callerNamespace = self::extractNamespaceFromCaller($caller);
+                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
+                }
+            } elseif ($file !== '') {
                 $callerNamespace = self::extractNamespaceFromCaller($caller);
                 $nsKey = $callerNamespace ?? "\0";
                 $typeNode = self::$resolvedFileTypeCache[$file][$nsKey][$normalized]
                     ??= SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
-            }
-
-            $fallbackMeta = [0, []];
-            if ($needsContext && $caller !== null) {
-                [$typeNode, $fallbackMeta] = self::resolveCallerContextWithFallback($typeNode, $caller, $thisOrClass);
             }
 
             if (! self::shouldValidateType($typeNode)) {
@@ -325,7 +327,8 @@ final class InlineChecker
         string $file,
         TypeValidatorRegistry $registry,
         ?string $caller = null,
-        mixed $thisOrClass = null
+        mixed $thisOrClass = null,
+        ?int $currentCount = null
     ): ErrorMessage|bool {
         if (\count($path) !== 1 || $path[0][0] !== 'dim') {
             return false;
@@ -335,15 +338,17 @@ final class InlineChecker
             $normalized = DocblockNormalizer::normalize($typeString);
             [$typeNode, $needsContext] = self::parseTypeString($normalized);
 
-            if ($file !== '') {
+            if ($needsContext && $caller !== null && $caller !== '') {
+                $typeNode = self::resolveCallerContext($typeNode, $caller, $thisOrClass);
+                if ($file !== '') {
+                    $callerNamespace = self::extractNamespaceFromCaller($caller);
+                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
+                }
+            } elseif ($file !== '') {
                 $callerNamespace = self::extractNamespaceFromCaller($caller);
                 $nsKey = $callerNamespace ?? "\0";
                 $typeNode = self::$resolvedFileTypeCache[$file][$nsKey][$normalized]
                     ??= SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
-            }
-
-            if ($needsContext && $caller !== null) {
-                $typeNode = self::resolveCallerContext($typeNode, $caller, $thisOrClass);
             }
 
             $key = $path[0][1];
@@ -401,8 +406,14 @@ final class InlineChecker
                 }
 
                 if ($base === 'list' || $base === 'non-empty-list') {
-                    if ($key !== null && ! \is_int($key)) {
-                        return ErrorFactory::createError("Variable \${$varName} must be a list, non-integer key '{$keyStr}' given");
+                    if ($key !== null) {
+                        if (! \is_int($key)) {
+                            return ErrorFactory::createError("Variable \${$varName} must be a list, non-integer key '{$keyStr}' given");
+                        }
+
+                        if ($currentCount !== null && ($key < 0 || $key > $currentCount)) {
+                            return ErrorFactory::createError("Variable \${$varName} must be a list, non-sequential array (index {$key}) given");
+                        }
                     }
 
                     $valueType = $typeNode->genericTypes[0] ?? null;
@@ -748,15 +759,17 @@ final class InlineChecker
             $normalized = DocblockNormalizer::normalize($typeString);
             [$typeNode, $needsContext] = self::parseTypeString($normalized);
 
-            if ($file !== '') {
+            if ($needsContext && $caller !== null && $caller !== '') {
+                $typeNode = self::resolveCallerContext($typeNode, $caller, $thisOrClass);
+                if ($file !== '') {
+                    $callerNamespace = self::extractNamespaceFromCaller($caller);
+                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
+                }
+            } elseif ($file !== '') {
                 $callerNamespace = self::extractNamespaceFromCaller($caller);
                 $nsKey = $callerNamespace ?? "\0";
                 $typeNode = self::$resolvedFileTypeCache[$file][$nsKey][$normalized]
                     ??= SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
-            }
-
-            if ($needsContext && $caller !== null) {
-                $typeNode = self::resolveCallerContext($typeNode, $caller, $thisOrClass);
             }
 
             if (! self::typeContainsCallableSignature($typeNode)) {

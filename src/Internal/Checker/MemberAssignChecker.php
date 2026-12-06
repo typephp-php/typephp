@@ -223,7 +223,8 @@ final class MemberAssignChecker
                 $file,
                 $registry,
                 $caller,
-                $thisOrClass
+                $thisOrClass,
+                \is_array($root) ? \count($root) : null
             );
 
             if ($directRes instanceof ErrorMessage) {
@@ -651,7 +652,8 @@ final class MemberAssignChecker
                     $chain[0][1],
                     $value,
                     $contract,
-                    $registry
+                    $registry,
+                    \is_array($currentVal) ? \count($currentVal) : null
                 );
 
                 if ($directErr instanceof ErrorMessage) {
@@ -720,14 +722,21 @@ final class MemberAssignChecker
         mixed $key,
         mixed $value,
         array $contract,
-        ?TypeValidatorRegistry $registry
+        ?TypeValidatorRegistry $registry,
+        ?int $currentCount = null
     ): ?ErrorMessage {
         try {
             if ($contract['isList']) {
-                if ($key !== null && ! \is_int($key)) {
-                    $keyStr = \is_string($key) ? $key : '';
+                if ($key !== null) {
+                    if (! \is_int($key)) {
+                        $keyStr = \is_string($key) ? $key : '';
 
-                    return ErrorFactory::createError("Property {$className}::\${$propName} must be a list, non-integer key '{$keyStr}' given");
+                        return ErrorFactory::createError("Property {$className}::\${$propName} must be a list, non-integer key '{$keyStr}' given");
+                    }
+
+                    if ($currentCount !== null && ($key < 0 || $key > $currentCount)) {
+                        return ErrorFactory::createError("Property {$className}::\${$propName} must be a list, non-sequential array (index {$key}) given");
+                    }
                 }
             } elseif ($key !== null && $contract['keyOp'] !== self::OP_NONE) {
                 $keyOp = $contract['keyOp'];

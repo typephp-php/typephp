@@ -134,7 +134,9 @@ final class ClosureContractInjector
                 $returnTypeNode,
                 $hasReturn,
                 $resolvedParamTypes,
-                $effectiveTemplates
+                $effectiveTemplates,
+                $currentFile,
+                $currentNamespace
             )
         ) {
             $hasParam = false;
@@ -234,6 +236,7 @@ final class ClosureContractInjector
             return;
         }
 
+        $originalExpr = $node->expr;
         $descVar = new Node\Expr\Variable('_typephpClosureDesc');
         $innerDescExpr = $hasParam ? $descVar : $descriptorAst;
         $bodyExpr = $node->expr;
@@ -307,7 +310,10 @@ final class ClosureContractInjector
                         : $assign;
                 }
 
-                if (FunctionContractInjector::isIterableCandidate($param, $pTypeNode, $effectiveTemplates)) {
+                if (
+                    FunctionContractInjector::isIterableCandidate($param, $pTypeNode, $effectiveTemplates)
+                    && FunctionContractInjector::isIterableProxySafe([new Node\Stmt\Expression($originalExpr)], $pName)
+                ) {
                     $assign = new Node\Expr\Assign(
                         new Node\Expr\Variable($pName),
                         new Node\Expr\FuncCall(
@@ -416,7 +422,8 @@ final class ClosureContractInjector
                 $thisArg,
                 $needsReturnVars,
                 $resolvedParamTypes,
-                $effectiveTemplates
+                $effectiveTemplates,
+                $node->stmts
             );
         }
 
@@ -478,6 +485,7 @@ final class ClosureContractInjector
      * @param array<Node\Param> $params
      * @param array<string, TypeNode> $resolvedParamTypes
      * @param array<string, TemplateTagValueNode> $effectiveTemplates
+     * @param array<Node\Stmt> $bodyStmts
      *
      * @return list<Node\Stmt>
      */
@@ -488,7 +496,8 @@ final class ClosureContractInjector
         Node\Expr $thisArg,
         bool $needsReturnVars,
         array $resolvedParamTypes,
-        array $effectiveTemplates
+        array $effectiveTemplates,
+        array $bodyStmts = []
     ): array {
         $stmts = [];
         $argsArray = self::buildArgsArray($params);
@@ -545,7 +554,10 @@ final class ClosureContractInjector
                 );
             }
 
-            if (FunctionContractInjector::isIterableCandidate($param, $pTypeNode, $effectiveTemplates)) {
+            if (
+                FunctionContractInjector::isIterableCandidate($param, $pTypeNode, $effectiveTemplates)
+                && ($bodyStmts === [] || FunctionContractInjector::isIterableProxySafe($bodyStmts, $pName))
+            ) {
                 $stmts[] = self::buildClosureParamWrapperStmt(
                     $closureKey,
                     $descVar,
@@ -621,7 +633,8 @@ final class ClosureContractInjector
         array $effectiveAliases,
         bool &$emittedAnyCheck
     ): array {
-        FunctionContractInjector::tagPrecedingAssignments($stmts);
+        $refTaintedVars = FunctionContractInjector::collectReferenceTaintedVariables($stmts, $closureNode->params, $closureNode->uses);
+        FunctionContractInjector::tagPrecedingAssignments($stmts, $refTaintedVars);
 
         $traverser = new NodeTraverser();
         $visitor = new class (
@@ -637,13 +650,15 @@ final class ClosureContractInjector
             $returnTypeNode,
             $currentFile,
             $currentNamespace,
-            $effectiveAliases
+            $effectiveAliases,
+            $refTaintedVars
         ) extends NodeVisitorAbstract {
             public bool $emitted = false;
 
             /**
              * @param array<string> $byRefParams
              * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
+             * @param array<string, true> $refTaintedVars
              */
             public function __construct(
                 private string $closureKey,
@@ -658,7 +673,8 @@ final class ClosureContractInjector
                 private ?TypeNode $returnTypeNode,
                 private string $currentFile,
                 private ?string $currentNamespace,
-                private array $effectiveAliases
+                private array $effectiveAliases,
+                private array $refTaintedVars
             ) {
             }
 
@@ -682,9 +698,9 @@ final class ClosureContractInjector
                     || $n instanceof Node\Stmt\Case_
                     || $n instanceof Node\Stmt\Block
                 ) {
-                    FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                    FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                 } elseif ($n instanceof Node\Stmt\Declare_ && $n->stmts !== null) {
-                    FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                    FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                 }
 
                 if ($n instanceof Node\Stmt\Return_) {
@@ -770,7 +786,7 @@ final class ClosureContractInjector
         $newStmts = $traverser->traverse($stmts);
         $emitted = $visitor->emitted;
 
-        $lastStmt = end($newStmts);
+        $lastStmt = FunctionContractInjector::getLastEffectiveStatement($newStmts);
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
             $exitStmts = $byRefParams !== []
                 ? self::buildClosureParamOutCheckStmts($closureKey, $descVar, $byRefParams, $thisArg, $needsReturnVars)
@@ -851,8 +867,10 @@ final class ClosureContractInjector
             ? GeneratorEvaluator::extractContract($returnTypeNode)
             : null;
 
+        $refTaintedVars = FunctionContractInjector::collectReferenceTaintedVariables($stmts, $closureNode->params, $closureNode->uses);
+
         if ($genContract !== null) {
-            FunctionContractInjector::tagPrecedingAssignments($stmts);
+            FunctionContractInjector::tagPrecedingAssignments($stmts, $refTaintedVars);
         }
 
         $traverser = new NodeTraverser();
@@ -866,7 +884,8 @@ final class ClosureContractInjector
             $needsReturnVars,
             $byRefParams,
             $currentNamespace,
-            $effectiveAliases
+            $effectiveAliases,
+            $refTaintedVars
         ) extends NodeVisitorAbstract {
             public bool $emitted = false;
 
@@ -875,6 +894,7 @@ final class ClosureContractInjector
              * @param array{key: ?TypeNode, value: ?TypeNode, send: ?TypeNode, return: ?TypeNode}|null $explicitGenContract
              * @param array<string> $byRefParams
              * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
+             * @param array<string, true> $refTaintedVars
              */
             public function __construct(
                 private string $closureKey,
@@ -886,7 +906,8 @@ final class ClosureContractInjector
                 private bool $needsReturnVars,
                 private array $byRefParams,
                 private ?string $currentNamespace,
-                private array $effectiveAliases
+                private array $effectiveAliases,
+                private array $refTaintedVars
             ) {
             }
 
@@ -911,9 +932,9 @@ final class ClosureContractInjector
                         || $n instanceof Node\Stmt\Case_
                         || $n instanceof Node\Stmt\Block
                     ) {
-                        FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                        FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                     } elseif ($n instanceof Node\Stmt\Declare_ && $n->stmts !== null) {
-                        FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                        FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                     }
                 }
 
@@ -1089,7 +1110,7 @@ final class ClosureContractInjector
         $newStmts = $traverser->traverse($stmts);
         $emitted = $visitor->emitted;
 
-        $lastStmt = end($newStmts);
+        $lastStmt = FunctionContractInjector::getLastEffectiveStatement($newStmts);
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
             $exitStmts = $byRefParams !== []
                 ? self::buildClosureParamOutCheckStmts($closureKey, $descVar, $byRefParams, $thisArg, $needsReturnVars)
