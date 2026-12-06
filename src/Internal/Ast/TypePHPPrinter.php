@@ -25,6 +25,7 @@ final class TypePHPPrinter extends Standard
 
         $this->emptyListInsertionMap[Node\Stmt\ClassMethod::class . '->stmts'] = ['{', ' ', ' '];
         $this->emptyListInsertionMap[Node\Stmt\Function_::class . '->stmts'] = ['{', ' ', ' '];
+        $this->emptyListInsertionMap[Node\Expr\Closure::class . '->stmts'] = ['{', ' ', ' '];
     }
 
     /**
