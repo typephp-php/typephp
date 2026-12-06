@@ -2871,7 +2871,6 @@ final class RuntimeTypeChecker
             $inner->getAttribute('typephp_recursive_alias') === null
             && ! SpecialTypeResolver::isBuiltInTypeKeyword($name)
             && ClassNameValidator::isValid($name)
-            && (class_exists($name, false) || interface_exists($name, false))
         ) {
             return [self::PARAM_CHECK_CLASS, $name];
         }

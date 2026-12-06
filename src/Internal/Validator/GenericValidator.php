@@ -25,6 +25,7 @@ use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
+use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\RuntimeTypeChecker;
 use TypePHP\Internal\Util\ClassNameValidator;
 use TypePHP\Internal\Util\Config;
@@ -463,7 +464,12 @@ final class GenericValidator implements TypeValidatorInterface
                 default => 0,
             };
 
-            if ($valFast === 0 && $valNode->getAttribute('typephp_recursive_alias') === null && ClassNameValidator::isValid($vName) && (class_exists($vName, false) || interface_exists($vName, false))) {
+            if (
+                $valFast === 0
+                && $valNode->getAttribute('typephp_recursive_alias') === null
+                && ! SpecialTypeResolver::isBuiltInTypeKeyword($vName)
+                && ClassNameValidator::isValid($vName)
+            ) {
                 $valFast = 8;
                 $valExtra = $vName;
             }
@@ -488,7 +494,11 @@ final class GenericValidator implements TypeValidatorInterface
                         $valFast = 11;
                     } elseif ($oLower === 'bool' || $oLower === 'boolean') {
                         $valFast = 13;
-                    } elseif ($other->getAttribute('typephp_recursive_alias') === null && ClassNameValidator::isValid($other->name) && (class_exists($other->name, false) || interface_exists($other->name, false))) {
+                    } elseif (
+                        $other->getAttribute('typephp_recursive_alias') === null
+                        && ! SpecialTypeResolver::isBuiltInTypeKeyword($other->name)
+                        && ClassNameValidator::isValid($other->name)
+                    ) {
                         $valFast = 14;
                         $valExtra = $other->name;
                     }

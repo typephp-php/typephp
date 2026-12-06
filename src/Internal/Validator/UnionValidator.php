@@ -576,7 +576,11 @@ final class UnionValidator implements TypeValidatorInterface
 
                         break;
                     default:
-                        if ($type->getAttribute('typephp_recursive_alias') === null && ! SpecialTypeResolver::isBuiltInTypeKeyword($name) && ClassNameValidator::isValid($name) && (class_exists($name, false) || interface_exists($name, false))) {
+                        if (
+                            $type->getAttribute('typephp_recursive_alias') === null
+                            && ! SpecialTypeResolver::isBuiltInTypeKeyword($name)
+                            && ClassNameValidator::isValid($name)
+                        ) {
                             $classes[] = $name;
                         }
 

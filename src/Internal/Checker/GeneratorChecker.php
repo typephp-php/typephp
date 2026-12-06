@@ -558,7 +558,7 @@ final class GeneratorChecker
                 'array-key' => [self::OP_ARRAY_KEY, null],
                 'array' => [self::OP_ARRAY, null],
                 'object' => [self::OP_OBJECT, null],
-                default => (ClassNameValidator::isValid($name) && (class_exists($name, false) || interface_exists($name, false)))
+                default => ($typeNode->getAttribute('typephp_recursive_alias') === null && ! SpecialTypeResolver::isBuiltInTypeKeyword($name) && ClassNameValidator::isValid($name))
                     ? [self::OP_CLASS, $name]
                     : [self::OP_FALLBACK, null],
             };

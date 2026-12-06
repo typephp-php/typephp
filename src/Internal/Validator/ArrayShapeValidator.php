@@ -21,6 +21,7 @@ use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
+use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
 use WeakMap;
 
@@ -162,7 +163,7 @@ final class ArrayShapeValidator implements TypeValidatorInterface
                 self::CHECK_NULL => $v === null,
                 self::CHECK_MIXED => true,
                 self::CHECK_SCALAR => \is_scalar($v),
-                self::CHECK_CLASS => \is_object($v) && \is_string($item[4]) && is_a($v, $item[4]),
+                self::CHECK_CLASS => \is_object($v) && \is_string($item[4]) && ($v instanceof $item[4]),
                 self::CHECK_NEGATIVE_INT => \is_int($v) && $v < 0,
                 self::CHECK_NON_NEGATIVE_INT => \is_int($v) && $v >= 0,
                 self::CHECK_NON_POSITIVE_INT => \is_int($v) && $v <= 0,
@@ -357,7 +358,7 @@ final class ArrayShapeValidator implements TypeValidatorInterface
                 'true' => [self::CHECK_TRUE, null, false],
                 'false' => [self::CHECK_FALSE, null, false],
                 'scalar' => [self::CHECK_SCALAR, null, false],
-                default => ($typeNode->getAttribute('typephp_recursive_alias') === null && ClassNameValidator::isValid($name) && (class_exists($name, false) || interface_exists($name, false)))
+                default => ($typeNode->getAttribute('typephp_recursive_alias') === null && ! SpecialTypeResolver::isBuiltInTypeKeyword($name) && ClassNameValidator::isValid($name))
                     ? [self::CHECK_CLASS, $name, false]
                     : [self::CHECK_FALLBACK, null, false],
             };
