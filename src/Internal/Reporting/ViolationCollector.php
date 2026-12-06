@@ -608,6 +608,13 @@ final class ViolationCollector
             return $genericDecl;
         }
 
+        if (DocblockParser::isClosureKey($function)) {
+            $meta = DocblockParser::getClosureMetadata($function);
+            if ($meta !== null && $meta['file'] !== '') {
+                return self::normalizeRelativePath($meta['file']) . ':' . $meta['line'];
+            }
+        }
+
         if ($kind === 'variable' || $kind === 'constant') {
             return self::normalizeRelativePath($resolvedFile) . ':' . $resolvedLine;
         }

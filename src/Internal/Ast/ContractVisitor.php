@@ -173,6 +173,8 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private int $hoistTempCounter = 0;
 
+    private int $closureCounter = 0;
+
     public function __construct(private string $currentFile = '')
     {
         $this->scopeManager = new ScopeManager();
@@ -186,6 +188,17 @@ final class ContractVisitor extends NodeVisitorAbstract
     public function enterNode(Node $node): Node|array|null
     {
         $this->trackDeclarationEntry($node);
+
+        if (
+            ($node instanceof Node\Arg || $node instanceof Node\ArrayItem)
+            && ($node->value instanceof Node\Expr\Closure || $node->value instanceof Node\Expr\ArrowFunction)
+            && $node->value->getDocComment() === null
+        ) {
+            $wrapperDoc = $node->getDocComment();
+            if ($wrapperDoc !== null && self::hasClosureContractTag($wrapperDoc->getText())) {
+                $node->value->setAttribute('typephp_closure_doc', $wrapperDoc);
+            }
+        }
 
         if ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod || $node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             $this->byRefStack[] = $node->byRef;
@@ -239,7 +252,14 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
             }
             $this->scopeManager->pushScope(isIsolated: true, initialBindings: $capturedVars);
-            $this->registerParamInferredTypes($node->params, $node->getDocComment()?->getText());
+            $closureDoc = $node->getDocComment();
+            if ($closureDoc === null) {
+                $attrDoc = $node->getAttribute('typephp_closure_doc');
+                if ($attrDoc instanceof \PhpParser\Comment\Doc) {
+                    $closureDoc = $attrDoc;
+                }
+            }
+            $this->registerParamInferredTypes($node->params, $closureDoc?->getText());
         } elseif ($this->isSoftScopeBoundary($node)) {
             $this->scopeManager->pushScope(isIsolated: false);
         } elseif ($node instanceof Node\Stmt\If_) {
@@ -370,6 +390,28 @@ final class ContractVisitor extends NodeVisitorAbstract
         if ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod) {
             $classContext = $this->classStack !== [] ? end($this->classStack) : null;
             FunctionContractInjector::inject($node, $classContext, $this->currentFile, $this->currentNamespace);
+        }
+
+        if ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
+            $closureDoc = $node->getDocComment();
+            if ($closureDoc === null) {
+                $attrDoc = $node->getAttribute('typephp_closure_doc');
+                if ($attrDoc instanceof \PhpParser\Comment\Doc) {
+                    $closureDoc = $attrDoc;
+                }
+            }
+
+            if ($closureDoc !== null && self::hasClosureContractTag($closureDoc->getText())) {
+                $classContext = $this->classStack !== [] ? end($this->classStack) : null;
+                ClosureContractInjector::inject(
+                    $node,
+                    $closureDoc,
+                    $classContext,
+                    $this->currentFile,
+                    $this->currentNamespace,
+                    ++$this->closureCounter
+                );
+            }
         }
 
         $this->trackDeclarationExit($node);
@@ -1882,7 +1924,19 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         $doc = $node->getDocComment();
-        if ($doc === null || ! str_contains($doc->getText(), '@var')) {
+        if ($doc === null) {
+            return;
+        }
+
+        if (
+            ($node->expr instanceof Node\Expr\Closure || $node->expr instanceof Node\Expr\ArrowFunction)
+            && $node->expr->getDocComment() === null
+            && self::hasClosureContractTag($doc->getText())
+        ) {
+            $node->expr->setAttribute('typephp_closure_doc', $doc);
+        }
+
+        if (! str_contains($doc->getText(), '@var')) {
             return;
         }
 
@@ -1915,6 +1969,16 @@ final class ContractVisitor extends NodeVisitorAbstract
         $doc = $node->getDocComment();
         if ($doc !== null && str_contains($doc->getText(), '@var')) {
             $this->scopeManager->extractVarDocblock($doc->getText(), $node->expr);
+        }
+
+        if (
+            $doc !== null
+            && $node->expr instanceof Node\Expr\Assign
+            && ($node->expr->expr instanceof Node\Expr\Closure || $node->expr->expr instanceof Node\Expr\ArrowFunction)
+            && $node->expr->expr->getDocComment() === null
+            && self::hasClosureContractTag($doc->getText())
+        ) {
+            $node->expr->expr->setAttribute('typephp_closure_doc', $doc);
         }
 
         if (! ($node->expr instanceof Node\Expr\Assign) || ! $this->isDestructuring($node->expr->var)) {
@@ -3495,5 +3559,17 @@ final class ContractVisitor extends NodeVisitorAbstract
 
             return null;
         }
+    }
+
+    private static function hasClosureContractTag(string $docText): bool
+    {
+        if (! str_contains($docText, '@')) {
+            return false;
+        }
+
+        return preg_match(
+            '/@(?:phpstan-|psalm-)?(?:param-out|param|return|template(?:-covariant|-contravariant)?)\b/',
+            $docText
+        ) === 1;
     }
 }

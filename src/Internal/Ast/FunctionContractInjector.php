@@ -299,8 +299,8 @@ final class FunctionContractInjector
      * @param array<string, TypeNode> $resolvedParamTypes
      * @param array<string, TemplateTagValueNode> $effectiveTemplates
      */
-    private static function canEliminateSetupScope(
-        Node\Stmt\Function_|Node\Stmt\ClassMethod $node,
+    public static function canEliminateSetupScope(
+        Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\Expr\Closure|Node\Expr\ArrowFunction $node,
         ?PhpDocNode $phpDocNode,
         bool $isClassMethod,
         bool $isPrivate,
@@ -903,7 +903,7 @@ final class FunctionContractInjector
     /**
      * @param array<string, TypeNode> $resolvedParamTypes
      */
-    private static function hasParamDocContracts(array $resolvedParamTypes): bool
+    public static function hasParamDocContracts(array $resolvedParamTypes): bool
     {
         foreach ($resolvedParamTypes as $typeNode) {
             if (! self::isUnconstrainedDocType($typeNode)) {
@@ -914,7 +914,7 @@ final class FunctionContractInjector
         return false;
     }
 
-    private static function isUnconstrainedDocType(TypeNode $typeNode): bool
+    public static function isUnconstrainedDocType(TypeNode $typeNode): bool
     {
         if ($typeNode instanceof IdentifierTypeNode) {
             return strtolower($typeNode->name) === 'mixed';
@@ -943,7 +943,7 @@ final class FunctionContractInjector
             : new Node\Expr\Variable('this');
     }
 
-    private static function isGenerator(Node\Stmt\Function_|Node\Stmt\ClassMethod $node): bool
+    public static function isGenerator(Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\Expr\Closure $node): bool
     {
         $visitor = new class () extends NodeVisitorAbstract {
             public bool $isGen = false;
@@ -1297,7 +1297,7 @@ final class FunctionContractInjector
         return $wrappers;
     }
 
-    private static function paramMayBeNull(Node\Param $param): bool
+    public static function paramMayBeNull(Node\Param $param): bool
     {
         if ($param->default instanceof Node\Expr\ConstFetch && strtolower($param->default->name->toString()) === 'null') {
             return true;
@@ -1323,7 +1323,7 @@ final class FunctionContractInjector
         return false;
     }
 
-    private static function paramMayBeArray(Node\Param $param): bool
+    public static function paramMayBeArray(Node\Param $param): bool
     {
         $type = $param->type;
         if ($type === null) {
@@ -1352,7 +1352,7 @@ final class FunctionContractInjector
     /**
      * @param array<string, TemplateTagValueNode> $effectiveTemplates
      */
-    private static function isCallableCandidate(
+    public static function isCallableCandidate(
         Node\Param $param,
         ?TypeNode $resolvedParamType = null,
         array $effectiveTemplates = []
@@ -1376,7 +1376,7 @@ final class FunctionContractInjector
     /**
      * @param array<string, TemplateTagValueNode> $effectiveTemplates
      */
-    private static function isIterableCandidate(
+    public static function isIterableCandidate(
         Node\Param $param,
         ?TypeNode $resolvedParamType = null,
         array $effectiveTemplates = []
@@ -1509,7 +1509,7 @@ final class FunctionContractInjector
      *
      * @return array<string, TypeNode|GenericTypeAlias>
      */
-    private static function mergeDocblockAliases(
+    public static function mergeDocblockAliases(
         PhpDocNode $phpDocNode,
         array $baseAliases,
         string $currentFile,

@@ -1484,7 +1484,7 @@ final class TemplateManager
      */
     public static function isMethodTemplate(string $function, string $templateName): bool
     {
-        if ($function === '' || ! str_contains($function, '::')) {
+        if ($function === '' || (! str_contains($function, '::') && ! DocblockParser::isClosureKey($function))) {
             return false;
         }
 
@@ -1504,7 +1504,7 @@ final class TemplateManager
      */
     public static function getMethodTemplates(string $function): array
     {
-        if ($function === '' || ! str_contains($function, '::')) {
+        if ($function === '' || (! str_contains($function, '::') && ! DocblockParser::isClosureKey($function))) {
             return [];
         }
 
