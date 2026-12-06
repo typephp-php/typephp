@@ -325,7 +325,8 @@ final class InlineChecker
         string $file,
         TypeValidatorRegistry $registry,
         ?string $caller = null,
-        mixed $thisOrClass = null
+        mixed $thisOrClass = null,
+        ?int $currentCount = null
     ): ErrorMessage|bool {
         if (\count($path) !== 1 || $path[0][0] !== 'dim') {
             return false;
@@ -401,8 +402,14 @@ final class InlineChecker
                 }
 
                 if ($base === 'list' || $base === 'non-empty-list') {
-                    if ($key !== null && ! \is_int($key)) {
-                        return ErrorFactory::createError("Variable \${$varName} must be a list, non-integer key '{$keyStr}' given");
+                    if ($key !== null) {
+                        if (! \is_int($key)) {
+                            return ErrorFactory::createError("Variable \${$varName} must be a list, non-integer key '{$keyStr}' given");
+                        }
+
+                        if ($currentCount !== null && ($key < 0 || $key > $currentCount)) {
+                            return ErrorFactory::createError("Variable \${$varName} must be a list, non-sequential array (index {$key}) given");
+                        }
                     }
 
                     $valueType = $typeNode->genericTypes[0] ?? null;
