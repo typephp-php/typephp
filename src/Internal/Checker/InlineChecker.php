@@ -34,6 +34,7 @@ use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\Config;
+use TypePHP\Internal\Validator\GenericValidator;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
 use TypePHP\Internal\Wrapper\CallableWrapper;
 
@@ -380,6 +381,21 @@ final class InlineChecker
             if ($typeNode instanceof GenericTypeNode) {
                 $base = strtolower((string) $typeNode->type);
 
+                if ($base === 'class-string-map') {
+                    if ($key === null) {
+                        return false;
+                    }
+
+                    return GenericValidator::validateClassStringMapSingleEntry(
+                        $key,
+                        $value,
+                        $typeNode,
+                        "Variable \${$varName} key",
+                        "Variable \${$varName}['{$keyStr}']",
+                        $registry
+                    ) ?? true;
+                }
+
                 if ($base === 'list' || $base === 'non-empty-list') {
                     if ($key !== null && ! \is_int($key)) {
                         return ErrorFactory::createError("Variable \${$varName} must be a list, non-integer key '{$keyStr}' given");
@@ -397,6 +413,22 @@ final class InlineChecker
 
                 if (isset(self::ARRAY_TYPES[$base])) {
                     $genericCount = \count($typeNode->genericTypes);
+
+                    if ($genericCount >= 2 && $typeNode->genericTypes[0] instanceof TemplateDeclarationTypeNode) {
+                        if ($key === null) {
+                            return false;
+                        }
+
+                        return GenericValidator::validateDependentSingleEntry(
+                            $key,
+                            $value,
+                            $typeNode->genericTypes[0],
+                            $typeNode->genericTypes[1],
+                            "Variable \${$varName} key",
+                            "Variable \${$varName}['{$keyStr}']",
+                            $registry
+                        ) ?? true;
+                    }
 
                     if ($genericCount >= 2 && $key !== null) {
                         $keyType = $typeNode->genericTypes[0];

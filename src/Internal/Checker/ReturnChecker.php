@@ -474,8 +474,9 @@ final class ReturnChecker
         }
 
         if (! isset($resolvedType)) {
+            $ignoredTemplates = $templates !== [] ? array_fill_keys(array_keys($templates), true) : [];
             $resolvedType = $isDynamicReturn
-                ? SpecialTypeResolver::resolve($returnTypeNode, $function, $thisObj)
+                ? SpecialTypeResolver::resolve($returnTypeNode, $function, $thisObj, $ignoredTemplates)
                 : $returnTypeNode;
 
             if ($resolvedType instanceof IdentifierTypeNode && isset($aliases[$resolvedType->name])) {

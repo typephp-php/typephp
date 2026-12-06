@@ -13,6 +13,7 @@ use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use TypePHP\Internal\Ast\Elimination\Evaluator\GeneratorEvaluator;
@@ -353,7 +354,8 @@ final class ParamChecker
         }
         $declaredTemplates = $allTemplates;
 
-        $baseTypes = self::resolveBaseTypes($contract['types'], $effectiveFunction, $thisObj, $aliases, $paramsAreDynamic);
+        $ignoredTemplates = $allTemplates !== [] ? array_fill_keys(array_keys($allTemplates), true) : [];
+        $baseTypes = self::resolveBaseTypes($contract['types'], $effectiveFunction, $thisObj, $aliases, $paramsAreDynamic, $ignoredTemplates);
 
         return self::validateAllParameters(
             $contract['types'],
@@ -584,12 +586,20 @@ final class ParamChecker
      *
      * @return array<string, TypeNode>
      */
+    /**
+     * @param array<string, TypeNode> $types
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
+     * @param array<string, true> $ignoredTemplates
+     *
+     * @return array<string, TypeNode>
+     */
     private static function resolveBaseTypes(
         array $types,
         string $effectiveFunction,
         ?object $thisObj,
         array $aliases,
-        bool $paramsAreDynamic = false
+        bool $paramsAreDynamic = false,
+        array $ignoredTemplates = []
     ): array {
         if (! $paramsAreDynamic && isset(self::$baseTypeCache[$effectiveFunction]) && \count(self::$baseTypeCache[$effectiveFunction]) === \count($types)) {
             return self::$baseTypeCache[$effectiveFunction];
@@ -618,7 +628,7 @@ final class ParamChecker
                     : $aliasEntry;
             }
 
-            $resolved = SpecialTypeResolver::resolve($typeNode, $effectiveFunction, $thisObj);
+            $resolved = SpecialTypeResolver::resolve($typeNode, $effectiveFunction, $thisObj, $ignoredTemplates);
 
             if (! $isParamDynamic) {
                 self::$baseTypeCache[$effectiveFunction][$paramName] = $resolved;
@@ -1607,6 +1617,7 @@ final class ParamChecker
                 $keyTName = null;
                 $keyTargetObj = null;
                 $keyIsUnconstrained = false;
+                $shadowedKeyTemplate = $keyTypeNode instanceof TemplateDeclarationTypeNode ? $keyTypeNode->name : null;
 
                 if ($keyTypeNode instanceof IdentifierTypeNode) {
                     $candidateKey = $keyTypeNode->name;
@@ -1627,7 +1638,7 @@ final class ParamChecker
                 $valTargetObj = null;
                 if ($valTypeNode instanceof IdentifierTypeNode) {
                     $candidateVal = $valTypeNode->name;
-                    if (isset($templates[$candidateVal])) {
+                    if ($candidateVal !== $shadowedKeyTemplate && isset($templates[$candidateVal])) {
                         $valTargetObj = ($thisObj !== null && isset($classTemplates[$candidateVal]) && ! TemplateManager::isMethodTemplate($effectiveFunction, $candidateVal))
                             ? $thisObj
                             : null;
@@ -1718,7 +1729,10 @@ final class ParamChecker
                 }
 
                 if ($valTypeNode instanceof ArrayShapeNode || $valTypeNode instanceof ObjectShapeNode) {
-                    self::inferShapeTemplatesFromArraySamples($valTypeNode, $sampleItems, $effectiveFunction, $thisObj, $templates, $classTemplates);
+                    $valTemplates = $shadowedKeyTemplate !== null
+                        ? array_diff_key($templates, [$shadowedKeyTemplate => true])
+                        : $templates;
+                    self::inferShapeTemplatesFromArraySamples($valTypeNode, $sampleItems, $effectiveFunction, $thisObj, $valTemplates, $classTemplates);
                 }
 
                 return $isPlainArrayOrIterable
@@ -2265,19 +2279,23 @@ final class ParamChecker
             }
         } elseif (\is_array($value)) {
             $innerType = null;
+            $valTemplates = $templates;
             if ($typeNode instanceof ArrayTypeNode) {
                 $innerType = $typeNode->type;
             } elseif ($typeNode instanceof GenericTypeNode) {
                 $baseName = strtolower((string) $typeNode->type);
                 if (isset(self::COLLECTION_TYPES[$baseName])) {
                     $innerType = $typeNode->genericTypes[1] ?? $typeNode->genericTypes[0] ?? null;
+                    if (isset($typeNode->genericTypes[0]) && $typeNode->genericTypes[0] instanceof TemplateDeclarationTypeNode) {
+                        $valTemplates = array_diff_key($templates, [$typeNode->genericTypes[0]->name => true]);
+                    }
                 }
             }
 
             if ($innerType !== null && ! ($innerType instanceof IdentifierTypeNode)) {
                 foreach ($value as $item) {
                     if (\is_object($item)) {
-                        self::inferGenericObjectNode($innerType, $item, $effectiveFunction, $thisObj, $templates, $classTemplates);
+                        self::inferGenericObjectNode($innerType, $item, $effectiveFunction, $thisObj, $valTemplates, $classTemplates);
                     }
                 }
             }

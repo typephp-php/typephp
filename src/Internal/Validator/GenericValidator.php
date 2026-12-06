@@ -1680,4 +1680,105 @@ final class GenericValidator implements TypeValidatorInterface
 
         return null;
     }
+
+    /**
+     * Validates a single key-value entry against a `class-string-map<T of X, V>` or `class-string-map<T, V>` contract.
+     */
+    public static function validateClassStringMapSingleEntry(
+        mixed $key,
+        mixed $value,
+        GenericTypeNode $mapNode,
+        string $keyContext,
+        string $valueContext,
+        TypeValidatorRegistry $registry,
+        bool $isSensitive = false
+    ): ?ErrorMessage {
+        $keyArg = $mapNode->genericTypes[0] ?? null;
+        $valNode = $mapNode->genericTypes[1] ?? null;
+
+        $templateName = null;
+        $classBound = new IdentifierTypeNode('object');
+
+        if ($keyArg instanceof TemplateDeclarationTypeNode) {
+            $templateName = $keyArg->name;
+            $classBound = $keyArg->bound;
+        } elseif ($keyArg instanceof IdentifierTypeNode) {
+            $templateName = $keyArg->name;
+        }
+
+        $keyContract = new GenericTypeNode(new IdentifierTypeNode('class-string'), [$classBound]);
+        $keyErr = $registry->validate($key, $keyContract, $keyContext, $isSensitive);
+        if ($keyErr !== null) {
+            return $keyErr;
+        }
+
+        if (! \is_string($key) || $valNode === null) {
+            return null;
+        }
+
+        $fqcn = ltrim($key, '\\');
+
+        if ($templateName !== null && $valNode instanceof IdentifierTypeNode && $valNode->name === $templateName) {
+            if (! \is_object($value) || ! ($value instanceof $fqcn)) {
+                return ErrorFactory::createError($valueContext . ' must be of type ' . $fqcn . ', ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
+            }
+
+            return null;
+        }
+
+        if ($templateName !== null) {
+            $keyClassNode = new IdentifierTypeNode($fqcn);
+            $keyClassNode->setAttribute('typephp_resolved', true);
+            $bindings = [$templateName => $keyClassNode];
+            $resolvedValType = TemplateSubstitutor::substitute($valNode, $bindings);
+
+            if (! ($resolvedValType instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($resolvedValType)) {
+                $resolvedValType = ConditionalChecker::resolve($resolvedValType, [], $bindings, $registry);
+            }
+        } else {
+            $resolvedValType = $valNode;
+        }
+
+        return $registry->validate($value, $resolvedValType, $valueContext, $isSensitive);
+    }
+
+    /**
+     * Validates a single key-value entry against a key-declared template contract `<K of Bound, V>`.
+     */
+    public static function validateDependentSingleEntry(
+        mixed $key,
+        mixed $value,
+        TemplateDeclarationTypeNode $keyDecl,
+        ?TypeNode $valNode,
+        string $keyContext,
+        string $valueContext,
+        TypeValidatorRegistry $registry,
+        bool $isSensitive = false
+    ): ?ErrorMessage {
+        $keyErr = $registry->validate($key, $keyDecl->bound, $keyContext, $isSensitive);
+        if ($keyErr !== null) {
+            return $keyErr;
+        }
+
+        if ($valNode === null) {
+            return null;
+        }
+
+        if (\is_int($key)) {
+            $keyLiteral = new ConstTypeNode(new ConstExprIntegerNode((string) $key));
+        } elseif (\is_string($key)) {
+            $keyLiteral = new ConstTypeNode(new ConstExprStringNode($key, ConstExprStringNode::SINGLE_QUOTED));
+        } else {
+            $keyLiteral = TemplateManager::inferTypeFromValue($key);
+        }
+
+        $bindings = [$keyDecl->name => $keyLiteral];
+        $resolvedValType = TemplateSubstitutor::substitute($valNode, $bindings);
+
+        if (! ($resolvedValType instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($resolvedValType)) {
+            $resolvedValType = ConditionalChecker::resolve($resolvedValType, [], $bindings, $registry);
+        }
+
+        return $registry->validate($value, $resolvedValType, $valueContext, $isSensitive);
+    }
 }

@@ -9,6 +9,7 @@ use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use ReflectionClass;
@@ -29,6 +30,7 @@ use TypePHP\Internal\Util\ClassNameValidator;
 use TypePHP\Internal\Util\Config;
 use TypePHP\Internal\Util\StructureMutator;
 use TypePHP\Internal\Util\StubManager;
+use TypePHP\Internal\Validator\GenericValidator;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
 use WeakMap;
 
@@ -513,6 +515,24 @@ final class MemberAssignChecker
                     $contract = self::resolveElementContractFromPlan($objectOrClass, $className, $propName, $propPlan);
                 }
 
+                if ($contract === null && $chain[0][1] !== null) {
+                    $dependentErr = self::validateDependentPropertyDimMutation(
+                        $objectOrClass,
+                        $className,
+                        $propName,
+                        $propPlan,
+                        $chain[0][1],
+                        $value,
+                        $registry
+                    );
+                    if ($dependentErr instanceof ErrorMessage) {
+                        return $dependentErr;
+                    }
+                    if ($dependentErr === true) {
+                        return $value;
+                    }
+                }
+
                 if ($contract !== null) {
                     self::$fastObjectContractCache ??= new WeakMap();
                     $fastEntry = self::$fastObjectContractCache[$objectOrClass] ?? null;
@@ -622,9 +642,13 @@ final class MemberAssignChecker
                 if ($directErr instanceof ErrorMessage) {
                     return $directErr;
                 }
+
+                return $value;
             }
 
-            return $value;
+            if ($isObjectDimAccess) {
+                return $value;
+            }
         }
 
         if ($isObjectDimAccess) {
@@ -960,6 +984,10 @@ final class MemberAssignChecker
             $rawType = (string) $typeNode->type;
             $base = strtolower($rawType);
 
+            if ($base === 'class-string-map' || (isset($typeNode->genericTypes[0]) && $typeNode->genericTypes[0] instanceof TemplateDeclarationTypeNode)) {
+                return null;
+            }
+
             if ($base === 'list' || $base === 'non-empty-list') {
                 $valueType = $typeNode->genericTypes[0] ?? null;
                 [$valOp, $valExtra] = self::compileCheckOp($valueType);
@@ -1291,6 +1319,73 @@ final class MemberAssignChecker
         }
 
         return [];
+    }
+
+    /**
+     * @param array{
+     *     rawType: TypeNode,
+     *     classTemplates: array<string, TemplateTagValueNode>,
+     *     usesTemplates: bool,
+     *     isNativeNonNullArray: bool,
+     *     isMagicOrMissing: bool
+     * } $propPlan
+     */
+    private static function validateDependentPropertyDimMutation(
+        object $object,
+        string $className,
+        string $propName,
+        array $propPlan,
+        mixed $key,
+        mixed $value,
+        ?TypeValidatorRegistry $registry
+    ): ErrorMessage|bool {
+        $typeNode = $propPlan['rawType'];
+        if ($propPlan['usesTemplates']) {
+            $boundTemplates = TemplateManager::getInstanceBindingsFast($object);
+            $typeNode = TemplateSubstitutor::substitute($typeNode, $boundTemplates, $propPlan['classTemplates']);
+        }
+
+        while ($typeNode instanceof NullableTypeNode) {
+            $typeNode = $typeNode->type;
+        }
+
+        if (! ($typeNode instanceof GenericTypeNode)) {
+            return false;
+        }
+
+        $base = strtolower((string) $typeNode->type);
+        $keyStr = \is_string($key) ? $key : (\is_int($key) ? (string) $key : '');
+        $keyContext = "Property {$className}::\${$propName} key";
+        $valueContext = "Property {$className}::\${$propName}['{$keyStr}']";
+
+        if ($base === 'class-string-map') {
+            return GenericValidator::validateClassStringMapSingleEntry(
+                $key,
+                $value,
+                $typeNode,
+                $keyContext,
+                $valueContext,
+                $registry ?? RuntimeTypeChecker::getRegistry()
+            ) ?? true;
+        }
+
+        if (
+            \in_array($base, ['array', 'non-empty-array', 'iterable'], true)
+            && \count($typeNode->genericTypes) >= 2
+            && $typeNode->genericTypes[0] instanceof TemplateDeclarationTypeNode
+        ) {
+            return GenericValidator::validateDependentSingleEntry(
+                $key,
+                $value,
+                $typeNode->genericTypes[0],
+                $typeNode->genericTypes[1],
+                $keyContext,
+                $valueContext,
+                $registry ?? RuntimeTypeChecker::getRegistry()
+            ) ?? true;
+        }
+
+        return false;
     }
 
     /**

@@ -11,10 +11,12 @@ use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprIntegerNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\ConstTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Parser\TokenIterator;
 use TypePHP\Internal\Diagnostic\DebugLog;
@@ -60,14 +62,41 @@ final class TypeDeducer
             $base = strtolower((string) $typeNode->type);
             $count = \count($typeNode->genericTypes);
 
+            if ($base === 'class-string-map') {
+                if ($count < 2) {
+                    return null;
+                }
+
+                $first = $typeNode->genericTypes[0];
+                $second = $typeNode->genericTypes[1];
+
+                if ($first instanceof TemplateDeclarationTypeNode) {
+                    return (string) TemplateSubstitutor::substitute($second, [$first->name => $first->bound]);
+                }
+
+                if ($first instanceof IdentifierTypeNode) {
+                    return (string) TemplateSubstitutor::substitute($second, [$first->name => new IdentifierTypeNode('object')]);
+                }
+
+                return (string) $second;
+            }
+
             if (\in_array($base, ['list', 'non-empty-list'], true) && $count >= 1) {
                 return (string) $typeNode->genericTypes[0];
             }
 
             if (\in_array($base, ['array', 'non-empty-array', 'iterable'], true)) {
-                return $count >= 2
-                    ? (string) $typeNode->genericTypes[1]
-                    : (string) ($typeNode->genericTypes[0] ?? 'mixed');
+                if ($count >= 2) {
+                    $keyNode = $typeNode->genericTypes[0];
+                    $valNode = $typeNode->genericTypes[1];
+                    if ($keyNode instanceof TemplateDeclarationTypeNode) {
+                        return (string) TemplateSubstitutor::substitute($valNode, [$keyNode->name => $keyNode->bound]);
+                    }
+
+                    return (string) $valNode;
+                }
+
+                return (string) ($typeNode->genericTypes[0] ?? 'mixed');
             }
         }
 
@@ -107,12 +136,23 @@ final class TypeDeducer
             $base = strtolower((string) $typeNode->type);
             $count = \count($typeNode->genericTypes);
 
+            if ($base === 'class-string-map') {
+                $first = $typeNode->genericTypes[0] ?? null;
+                $bound = $first instanceof TemplateDeclarationTypeNode
+                    ? $first->bound
+                    : new IdentifierTypeNode('object');
+
+                return (string) new GenericTypeNode(new IdentifierTypeNode('class-string'), [$bound]);
+            }
+
             if (\in_array($base, ['list', 'non-empty-list'], true)) {
                 return 'int';
             }
 
             if (\in_array($base, ['array', 'non-empty-array', 'iterable'], true) && $count >= 2) {
-                return (string) $typeNode->genericTypes[0];
+                $keyNode = $typeNode->genericTypes[0];
+
+                return (string) ($keyNode instanceof TemplateDeclarationTypeNode ? $keyNode->bound : $keyNode);
             }
         }
 
@@ -169,6 +209,21 @@ final class TypeDeducer
             if ($typeNode->unsealedType !== null) {
                 return (string) $typeNode->unsealedType->valueType;
             }
+        }
+
+        if (
+            $typeNode instanceof GenericTypeNode
+            && $dimExpr !== null
+            && \count($typeNode->genericTypes) >= 2
+            && $typeNode->genericTypes[0] instanceof TemplateDeclarationTypeNode
+            && ($dimExpr instanceof String_ || $dimExpr instanceof LNumber)
+        ) {
+            $keyDecl = $typeNode->genericTypes[0];
+            $keyLiteral = $dimExpr instanceof String_
+                ? new ConstTypeNode(new ConstExprStringNode($dimExpr->value, ConstExprStringNode::SINGLE_QUOTED))
+                : new ConstTypeNode(new ConstExprIntegerNode((string) $dimExpr->value));
+
+            return (string) TemplateSubstitutor::substitute($typeNode->genericTypes[1], [$keyDecl->name => $keyLiteral]);
         }
 
         return self::deduceElementType($containerTypeString);

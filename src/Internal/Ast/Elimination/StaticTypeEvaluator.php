@@ -184,12 +184,16 @@ final class StaticTypeEvaluator
 
         if ($typeNode instanceof GenericTypeNode) {
             $base = strtolower((string) $typeNode->type);
-            if ($base !== 'array' && $base !== 'iterable') {
+            if ($base !== 'array' && $base !== 'iterable' && $base !== 'class-string-map') {
                 return false;
             }
 
             if (\count($chain) === 1) {
                 return true;
+            }
+
+            if ($base === 'class-string-map') {
+                return false;
             }
 
             $genericCount = \count($typeNode->genericTypes);

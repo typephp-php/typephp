@@ -3719,7 +3719,7 @@ final class TemplateManager
         }
 
         if ($existing instanceof GenericTypeNode && $expected instanceof GenericTypeNode) {
-            if (self::checkNestedGenericVariance($existing, $expected)) {
+            if (self::checkNestedGenericVariance($existing, $expected, $variance)) {
                 return true;
             }
 
@@ -4134,16 +4134,37 @@ final class TemplateManager
         return $members;
     }
 
-    private static function checkNestedGenericVariance(GenericTypeNode $existing, GenericTypeNode $expected): bool
+    private static function checkNestedGenericVariance(GenericTypeNode $existing, GenericTypeNode $expected, string $variance = GenericTypeNode::VARIANCE_INVARIANT): bool
     {
         $expectedClassName = (string) $expected->type;
         $lowerExpected = strtolower($expectedClassName);
+
+        if ($lowerExpected === 'class-string') {
+            if (strtolower((string) $existing->type) !== 'class-string') {
+                return false;
+            }
+
+            $exInner = $existing->genericTypes[0] ?? new IdentifierTypeNode('object');
+            $expInner = $expected->genericTypes[0] ?? new IdentifierTypeNode('object');
+
+            return self::checkVariance($exInner, $expInner, $variance);
+        }
+
         $isCollection = isset(self::COLLECTION_SUBTYPES[$lowerExpected]);
 
         if ($isCollection) {
             $lowerExisting = strtolower((string) $existing->type);
             if (! isset(self::COLLECTION_SUBTYPES[$lowerExpected][$lowerExisting])) {
                 return false;
+            }
+
+            if (
+                $lowerExisting === 'class-string-map'
+                || $lowerExpected === 'class-string-map'
+                || (isset($existing->genericTypes[0]) && $existing->genericTypes[0] instanceof TemplateDeclarationTypeNode)
+                || (isset($expected->genericTypes[0]) && $expected->genericTypes[0] instanceof TemplateDeclarationTypeNode)
+            ) {
+                return self::checkDependentCollectionVariance($existing, $lowerExisting, $expected, $lowerExpected, $variance);
             }
 
             $existingArgs = self::normalizeCollectionTypeArgs($existing->genericTypes);
@@ -4194,6 +4215,106 @@ final class TemplateManager
         }
 
         return true;
+    }
+
+    private static function checkDependentCollectionVariance(
+        GenericTypeNode $existing,
+        string $lowerExisting,
+        GenericTypeNode $expected,
+        string $lowerExpected,
+        string $variance
+    ): bool {
+        $existingIsCsm = $lowerExisting === 'class-string-map';
+        $expectedIsCsm = $lowerExpected === 'class-string-map';
+        $existingIsDep = $existingIsCsm || (isset($existing->genericTypes[0]) && $existing->genericTypes[0] instanceof TemplateDeclarationTypeNode);
+        $expectedIsDep = $expectedIsCsm || (isset($expected->genericTypes[0]) && $expected->genericTypes[0] instanceof TemplateDeclarationTypeNode);
+
+        // Both are class-string-map: compare bounds & alpha-renamed value types
+        if ($existingIsCsm && $expectedIsCsm) {
+            [$exName, $exBound, $exVal] = self::extractClassStringMapParts($existing);
+            [$expName, $expBound, $expVal] = self::extractClassStringMapParts($expected);
+
+            if (! self::checkVariance($exBound, $expBound, $variance)) {
+                return false;
+            }
+
+            if ($exName !== null && $expName !== null && $exName !== $expName) {
+                $exVal = TemplateSubstitutor::substitute($exVal, [$exName => new IdentifierTypeNode($expName)]);
+            }
+
+            return self::checkVariance($exVal, $expVal, $variance);
+        }
+
+        // Both declare key templates via TemplateDeclarationTypeNode (non-csm)
+        if ($existingIsDep && $expectedIsDep && ! $existingIsCsm && ! $expectedIsCsm) {
+            if ($variance === GenericTypeNode::VARIANCE_INVARIANT && $lowerExisting !== $lowerExpected) {
+                return false;
+            }
+
+            /** @var TemplateDeclarationTypeNode $exKey */
+            $exKey = $existing->genericTypes[0];
+            /** @var TemplateDeclarationTypeNode $expKey */
+            $expKey = $expected->genericTypes[0];
+
+            if (! self::checkVariance($exKey->bound, $expKey->bound, $variance)) {
+                return false;
+            }
+
+            $exVal = $existing->genericTypes[1] ?? (self::$mixedNode ??= new IdentifierTypeNode('mixed'));
+            $expVal = $expected->genericTypes[1] ?? (self::$mixedNode ??= new IdentifierTypeNode('mixed'));
+
+            if ($exKey->name !== $expKey->name) {
+                $exVal = TemplateSubstitutor::substitute($exVal, [$exKey->name => new IdentifierTypeNode($expKey->name)]);
+            }
+
+            return self::checkVariance($exVal, $expVal, $variance);
+        }
+
+        // Dependent existing vs non-dependent expected collection (covariant widening only)
+        if ($existingIsDep && ! $expectedIsDep && $variance === GenericTypeNode::VARIANCE_COVARIANT) {
+            if ($existingIsCsm) {
+                [$exName, $exBound, $exVal] = self::extractClassStringMapParts($existing);
+                $widenedKey = new GenericTypeNode(new IdentifierTypeNode('class-string'), [$exBound]);
+                $widenedVal = $exName !== null
+                    ? TemplateSubstitutor::substitute($exVal, [$exName => $exBound])
+                    : $exVal;
+            } else {
+                /** @var TemplateDeclarationTypeNode $exKey */
+                $exKey = $existing->genericTypes[0];
+                $exVal = $existing->genericTypes[1] ?? (self::$mixedNode ??= new IdentifierTypeNode('mixed'));
+                $widenedKey = $exKey->bound;
+                $widenedVal = TemplateSubstitutor::substitute($exVal, [$exKey->name => $exKey->bound]);
+            }
+
+            $expectedArgs = self::normalizeCollectionTypeArgs($expected->genericTypes);
+            if (\count($expectedArgs) === 1) {
+                $expectedArgs = self::expandCollectionTypeArgs($lowerExpected, $expectedArgs);
+            }
+
+            return self::checkVariance($widenedKey, $expectedArgs[0], GenericTypeNode::VARIANCE_COVARIANT)
+                && self::checkVariance($widenedVal, $expectedArgs[1], GenericTypeNode::VARIANCE_COVARIANT);
+        }
+
+        return false;
+    }
+
+    /**
+     * @return array{0: ?string, 1: TypeNode, 2: TypeNode}
+     */
+    private static function extractClassStringMapParts(GenericTypeNode $node): array
+    {
+        $first = $node->genericTypes[0] ?? null;
+        $val = $node->genericTypes[1] ?? (self::$mixedNode ??= new IdentifierTypeNode('mixed'));
+
+        if ($first instanceof TemplateDeclarationTypeNode) {
+            return [$first->name, $first->bound, $val];
+        }
+
+        if ($first instanceof IdentifierTypeNode) {
+            return [$first->name, new IdentifierTypeNode('object'), $val];
+        }
+
+        return [null, new IdentifierTypeNode('object'), $val];
     }
 
     /**
