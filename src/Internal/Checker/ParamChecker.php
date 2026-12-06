@@ -781,10 +781,12 @@ final class ParamChecker
             ? $actualClassName . '::' . $methodName
             : $function;
 
-        if ($thisObj !== null && $traitAliases !== []) {
+        if ($traitAliases !== []) {
+            $normalizedFunction = ltrim($function, '\\');
             $isTargetOfAlias = false;
+
             foreach ($traitAliases as $originalTarget) {
-                if (str_ends_with($originalTarget, '::' . $methodName)) {
+                if (strcasecmp(ltrim($originalTarget, '\\'), $normalizedFunction) === 0) {
                     $isTargetOfAlias = true;
 
                     break;
@@ -792,14 +794,32 @@ final class ParamChecker
             }
 
             if ($isTargetOfAlias) {
-                $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 6);
-                foreach ($trace as $frame) {
-                    $frameFunc = $frame['function'];
+                $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 8);
+                for ($i = 1, $count = \count($trace); $i < $count; $i++) {
+                    $frame = $trace[$i];
                     $frameClass = $frame['class'] ?? '';
-                    if (($frameClass === $actualClassName || $frameClass === $classOrTrait) && isset($traitAliases[$frameFunc])) {
-                        return self::$effectiveFunctionCache[$actualClassName][$function] = $actualClassName . '::' . $frameFunc;
+                    if ($frameClass !== '' && str_starts_with($frameClass, 'TypePHP\\Internal\\')) {
+                        continue;
                     }
+
+                    $frameFunc = $frame['function'];
+                    if (
+                        $frameClass !== ''
+                        && (
+                            $frameClass === $actualClassName
+                            || $frameClass === $classOrTrait
+                            || is_a($actualClassName, $frameClass, true)
+                        )
+                        && isset($traitAliases[$frameFunc])
+                        && strcasecmp(ltrim($traitAliases[$frameFunc], '\\'), $normalizedFunction) === 0
+                    ) {
+                        return $actualClassName . '::' . $frameFunc;
+                    }
+
+                    break;
                 }
+
+                return $effectiveFunction;
             }
         }
 

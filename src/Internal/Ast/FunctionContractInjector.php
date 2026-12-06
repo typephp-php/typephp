@@ -245,7 +245,8 @@ final class FunctionContractInjector
                 $needsReturnVars,
                 $useDynamicMethodKey,
                 $resolvedParamTypes,
-                $effectiveTemplates
+                $effectiveTemplates,
+                $isTrait
             );
         }
 
@@ -268,7 +269,8 @@ final class FunctionContractInjector
                     $trustedParamTypes,
                     $useDynamicMethodKey,
                     $currentNamespace,
-                    $effectiveAliases
+                    $effectiveAliases,
+                    $isTrait
                 )
                 : self::wrapNonGeneratorReturns(
                     $node->stmts,
@@ -288,7 +290,8 @@ final class FunctionContractInjector
                     ! $isMagicGet && ! $isMagicCall,
                     $currentNamespace,
                     $effectiveAliases,
-                    $isMagicGet
+                    $isMagicGet,
+                    $isTrait
                 );
         }
 
@@ -747,7 +750,8 @@ final class FunctionContractInjector
     public static function buildSelfOutCheckStmt(
         Node\Expr $thisArg,
         bool $needsReturnVars = false,
-        bool $useDynamicMethodKey = false
+        bool $useDynamicMethodKey = false,
+        bool $isTrait = false
     ): Node\Stmt\If_ {
         $varsArg = $needsReturnVars
             ? new Node\Expr\Variable('_typephpArgs')
@@ -778,12 +782,32 @@ final class FunctionContractInjector
         );
         $noSelfOutFetch->setAttribute('typephp_checked', true);
 
+        $cond = new Node\Expr\BooleanNot(
+            new Node\Expr\Isset_([
+                new Node\Expr\ArrayDimFetch($noSelfOutFetch, $cacheKeyExpr),
+            ])
+        );
+
+        if ($isTrait) {
+            $hasTraitAliasesFetch = new Node\Expr\StaticPropertyFetch(
+                new Node\Name\FullyQualified('TypePHP\Internal\Resolver\HierarchyResolver'),
+                'hasTraitAliasesCache'
+            );
+            $hasTraitAliasesFetch->setAttribute('typephp_checked', true);
+
+            $hasTraitAliasesCheck = new Node\Expr\BinaryOp\Coalesce(
+                new Node\Expr\ArrayDimFetch(
+                    $hasTraitAliasesFetch,
+                    new Node\Expr\ClassConstFetch(new Node\Name('static'), 'class')
+                ),
+                new Node\Expr\ConstFetch(new Node\Name('true'))
+            );
+
+            $cond = new Node\Expr\BinaryOp\BooleanOr($cond, $hasTraitAliasesCheck);
+        }
+
         $ifStmt = new Node\Stmt\If_(
-            new Node\Expr\BooleanNot(
-                new Node\Expr\Isset_([
-                    new Node\Expr\ArrayDimFetch($noSelfOutFetch, $cacheKeyExpr),
-                ])
-            ),
+            $cond,
             ['stmts' => [new Node\Stmt\Expression($checkCall)]]
         );
         $ifStmt->setAttribute('typephp_injected', true);
@@ -796,7 +820,8 @@ final class FunctionContractInjector
         Node\Expr $thisArg,
         bool $needsReturnVars = false,
         bool $useDynamicMethodKey = false,
-        ?int $line = null
+        ?int $line = null,
+        bool $isTrait = false
     ): Node\Expr\Ternary {
         $cacheKeyExpr = $useDynamicMethodKey
             ? new Node\Expr\BinaryOp\Concat(
@@ -820,9 +845,31 @@ final class FunctionContractInjector
             new Node\Expr\ConstFetch(new Node\Name('false'))
         );
 
+        $cacheHitExpr = new Node\Expr\Isset_([new Node\Expr\ArrayDimFetch($noReturnFetch, $cacheKeyExpr)]);
+
+        if ($isTrait) {
+            $hasTraitAliasesFetch = new Node\Expr\StaticPropertyFetch(
+                new Node\Name\FullyQualified('TypePHP\Internal\Resolver\HierarchyResolver'),
+                'hasTraitAliasesCache'
+            );
+            $hasTraitAliasesFetch->setAttribute('typephp_checked', true);
+
+            $noTraitAliasesExpr = new Node\Expr\BooleanNot(
+                new Node\Expr\BinaryOp\Coalesce(
+                    new Node\Expr\ArrayDimFetch(
+                        $hasTraitAliasesFetch,
+                        new Node\Expr\ClassConstFetch(new Node\Name('static'), 'class')
+                    ),
+                    new Node\Expr\ConstFetch(new Node\Name('true'))
+                )
+            );
+
+            $cacheHitExpr = new Node\Expr\BinaryOp\BooleanAnd($cacheHitExpr, $noTraitAliasesExpr);
+        }
+
         $fastSkipCond = new Node\Expr\BinaryOp\BooleanOr(
             $assignAndFalse,
-            new Node\Expr\Isset_([new Node\Expr\ArrayDimFetch($noReturnFetch, $cacheKeyExpr)])
+            $cacheHitExpr
         );
 
         $checkCall = self::buildReturnCheckCall(new Node\Expr\Variable('__typephpRet'), $thisArg, $needsReturnVars);
@@ -987,9 +1034,10 @@ final class FunctionContractInjector
         bool $needsReturnVars = false,
         bool $useDynamicMethodKey = false,
         array $resolvedParamTypes = [],
-        array $effectiveTemplates = []
+        array $effectiveTemplates = [],
+        bool $isTrait = false
     ): array {
-        $setupScopeStmts = self::buildSetupScopeStmt($params, $thisArg, $needsReturnVars, $useDynamicMethodKey);
+        $setupScopeStmts = self::buildSetupScopeStmt($params, $thisArg, $needsReturnVars, $useDynamicMethodKey, $isTrait);
         $callableWrappers = self::buildParamWrappers($params, $thisArg, [self::class, 'isCallableCandidate'], 'wrapCallable', $isReadonlyClass, $resolvedParamTypes, $effectiveTemplates);
         $iterableWrappers = self::buildParamWrappers($params, $thisArg, [self::class, 'isIterableCandidate'], 'wrapIterable', $isReadonlyClass, $resolvedParamTypes, $effectiveTemplates);
 
@@ -1005,7 +1053,8 @@ final class FunctionContractInjector
         array $params,
         Node\Expr $thisArg,
         bool $needsReturnVars = false,
-        bool $useDynamicMethodKey = false
+        bool $useDynamicMethodKey = false,
+        bool $isTrait = false
     ): array {
         $arrayItems = [];
         foreach ($params as $param) {
@@ -1076,6 +1125,24 @@ final class FunctionContractInjector
         );
 
         $combinedCondition = new Node\Expr\BinaryOp\BooleanOr($noParamCacheCheck, $hasTemplatesCheck);
+
+        if ($isTrait) {
+            $hasTraitAliasesFetch = new Node\Expr\StaticPropertyFetch(
+                new Node\Name\FullyQualified('TypePHP\Internal\Resolver\HierarchyResolver'),
+                'hasTraitAliasesCache'
+            );
+            $hasTraitAliasesFetch->setAttribute('typephp_checked', true);
+
+            $hasTraitAliasesCheck = new Node\Expr\BinaryOp\Coalesce(
+                new Node\Expr\ArrayDimFetch(
+                    $hasTraitAliasesFetch,
+                    new Node\Expr\ClassConstFetch(new Node\Name('static'), 'class')
+                ),
+                new Node\Expr\ConstFetch(new Node\Name('true'))
+            );
+
+            $combinedCondition = new Node\Expr\BinaryOp\BooleanOr($combinedCondition, $hasTraitAliasesCheck);
+        }
 
         $checkIfStmt = new Node\Stmt\If_(
             $combinedCondition,
@@ -1920,7 +1987,8 @@ final class FunctionContractInjector
         array $trustedParamTypes = [],
         bool $useDynamicMethodKey = false,
         ?string $currentNamespace = null,
-        array $effectiveAliases = []
+        array $effectiveAliases = [],
+        bool $isTrait = false
     ): array {
         $canEliminate = $functionNode !== null
             && ! $hasMethodTemplates
@@ -1951,7 +2019,8 @@ final class FunctionContractInjector
             $trustedParamTypes,
             $useDynamicMethodKey,
             $currentNamespace,
-            $effectiveAliases
+            $effectiveAliases,
+            $isTrait
         ) extends NodeVisitorAbstract {
             /**
              * @param array{key: ?TypeNode, value: ?TypeNode, send: ?TypeNode, return: ?TypeNode}|null $genContract
@@ -1971,7 +2040,8 @@ final class FunctionContractInjector
                 private array $trustedParamTypes,
                 private bool $useDynamicMethodKey,
                 private ?string $currentNamespace,
-                private array $effectiveAliases
+                private array $effectiveAliases,
+                private bool $isTrait
             ) {
             }
 
@@ -2087,7 +2157,7 @@ final class FunctionContractInjector
 
                     $exitStmts = [];
                     if ($this->hasSelfOut) {
-                        $exitStmts[] = FunctionContractInjector::buildSelfOutCheckStmt($this->thisArg, $this->needsReturnVars, $this->useDynamicMethodKey);
+                        $exitStmts[] = FunctionContractInjector::buildSelfOutCheckStmt($this->thisArg, $this->needsReturnVars, $this->useDynamicMethodKey, $this->isTrait);
                     }
 
                     $paramOutStmts = $this->byRefParams !== []
@@ -2165,7 +2235,7 @@ final class FunctionContractInjector
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
             $exitStmts = [];
             if ($hasSelfOut) {
-                $exitStmts[] = self::buildSelfOutCheckStmt($thisArg, $needsReturnVars, $useDynamicMethodKey);
+                $exitStmts[] = self::buildSelfOutCheckStmt($thisArg, $needsReturnVars, $useDynamicMethodKey, $isTrait);
             }
 
             $paramOutStmts = $byRefParams !== []
@@ -2240,7 +2310,8 @@ final class FunctionContractInjector
         bool $canGuardReturnCache = true,
         ?string $currentNamespace = null,
         array $effectiveAliases = [],
-        bool $isMagicGet = false
+        bool $isMagicGet = false,
+        bool $isTrait = false
     ): array {
         self::tagPrecedingAssignments($stmts);
 
@@ -2262,7 +2333,8 @@ final class FunctionContractInjector
             $canGuardReturnCache,
             $currentNamespace,
             $effectiveAliases,
-            $isMagicGet
+            $isMagicGet,
+            $isTrait
         ) extends NodeVisitorAbstract {
             /**
              * @param array<string> $byRefParams
@@ -2287,7 +2359,8 @@ final class FunctionContractInjector
                 private bool $canGuardReturnCache,
                 private ?string $currentNamespace,
                 private array $effectiveAliases,
-                private bool $isMagicGet
+                private bool $isMagicGet,
+                private bool $isTrait
             ) {
             }
 
@@ -2319,7 +2392,7 @@ final class FunctionContractInjector
                 if ($n instanceof Node\Stmt\Return_) {
                     $exitStmts = [];
                     if ($this->hasSelfOut) {
-                        $exitStmts[] = FunctionContractInjector::buildSelfOutCheckStmt($this->thisArg, $this->needsReturnVars, $this->useDynamicMethodKey);
+                        $exitStmts[] = FunctionContractInjector::buildSelfOutCheckStmt($this->thisArg, $this->needsReturnVars, $this->useDynamicMethodKey, $this->isTrait);
                     }
 
                     $paramOutStmts = $this->byRefParams !== []
@@ -2389,7 +2462,8 @@ final class FunctionContractInjector
                             $this->thisArg,
                             $this->needsReturnVars,
                             $this->useDynamicMethodKey,
-                            $n->getStartLine()
+                            $n->getStartLine(),
+                            $this->isTrait
                         );
                     } else {
                         $checkCall = FunctionContractInjector::buildReturnCheckCall($exprToWrap, $this->thisArg, $this->needsReturnVars);
@@ -2413,7 +2487,7 @@ final class FunctionContractInjector
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
             $exitStmts = [];
             if ($hasSelfOut) {
-                $exitStmts[] = self::buildSelfOutCheckStmt($thisArg, $needsReturnVars, $useDynamicMethodKey);
+                $exitStmts[] = self::buildSelfOutCheckStmt($thisArg, $needsReturnVars, $useDynamicMethodKey, $isTrait);
             }
 
             $paramOutStmts = $byRefParams !== []
@@ -2447,7 +2521,8 @@ final class FunctionContractInjector
                             $thisArg,
                             $needsReturnVars,
                             $useDynamicMethodKey,
-                            $fallbackLine
+                            $fallbackLine,
+                            $isTrait
                         )
                         : self::buildTernaryReturnExpr($checkCall, $fallbackLine);
 

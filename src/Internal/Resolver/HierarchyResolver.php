@@ -36,12 +36,12 @@ final class HierarchyResolver
     private static array $traitAliasCache = [];
 
     /**
-     * Boolean fast-path cache: true if class has trait aliases, false if not.
+     * Boolean fast-path cache: true if class (or any ancestor) has trait aliases, false if not.
      * Avoids array allocation and comparison for the common "no traits" case.
      *
      * @var array<string, bool>
      */
-    private static array $hasTraitAliasesCache = [];
+    public static array $hasTraitAliasesCache = [];
 
     /**
      * Cache for 4-way class/interface/trait/enum existence checks.
@@ -113,7 +113,16 @@ final class HierarchyResolver
         try {
             /** @var class-string<object> $className */
             $ref = new ReflectionClass($className);
-            $aliases = $ref->getTraitAliases();
+            $aliases = [];
+            $current = $ref;
+            while ($current !== false) {
+                foreach ($current->getTraitAliases() as $aliasName => $target) {
+                    if (! isset($aliases[$aliasName])) {
+                        $aliases[$aliasName] = $target;
+                    }
+                }
+                $current = $current->getParentClass();
+            }
 
             self::$hasTraitAliasesCache[$className] = ($aliases !== []);
 
@@ -189,14 +198,49 @@ final class HierarchyResolver
             }
         }
 
-        foreach ($targetClass->getTraits() as $trait) {
-            if ($trait->hasMethod($methodName)) {
-                $m = $trait->getMethod($methodName);
-                $key = $m->class . '::' . $m->getName();
-                if (! isset($seen[$key])) {
-                    $seen[$key] = true;
-                    $hierarchy[] = $m;
+        /** @var array<string, true> $aliasedTargets */
+        $aliasedTargets = [];
+        foreach ($traitAliases as $target) {
+            $aliasedTargets[strtolower(ltrim($target, '\\'))] = true;
+        }
+
+        $refFile = $ref->getFileName();
+        $refStartLine = $ref->getStartLine();
+        $traits = $targetClass->getTraits();
+        $originTraitName = null;
+
+        if ($refFile !== false && $refStartLine !== false) {
+            foreach ($traits as $trait) {
+                if ($trait->hasMethod($methodName)) {
+                    $tm = $trait->getMethod($methodName);
+                    if ($tm->getFileName() === $refFile && $tm->getStartLine() === $refStartLine) {
+                        $originTraitName = $trait->getName();
+
+                        break;
+                    }
                 }
+            }
+        }
+
+        foreach ($traits as $trait) {
+            if (! $trait->hasMethod($methodName)) {
+                continue;
+            }
+
+            $traitName = $trait->getName();
+            if ($originTraitName !== null && $traitName !== $originTraitName) {
+                continue;
+            }
+
+            if ($originTraitName === null && isset($aliasedTargets[strtolower($traitName . '::' . $methodName)])) {
+                continue;
+            }
+
+            $m = $trait->getMethod($methodName);
+            $key = $m->class . '::' . $m->getName();
+            if (! isset($seen[$key])) {
+                $seen[$key] = true;
+                $hierarchy[] = $m;
             }
         }
 
