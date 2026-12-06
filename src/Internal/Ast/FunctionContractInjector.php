@@ -19,6 +19,7 @@ use PHPStan\PhpDocParser\Ast\Type\ConditionalTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\InvalidTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
@@ -31,6 +32,7 @@ use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\GenericTypeAlias;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\Config;
@@ -55,7 +57,7 @@ final class FunctionContractInjector
     ];
 
     /**
-     * @param array{name?: ?string, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool, isTrait?: bool, aliases?: array<string, TypeNode>, templates?: array<string, TemplateTagValueNode>}|null $classContext
+     * @param array{name?: ?string, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool, isTrait?: bool, aliases?: array<string, TypeNode|GenericTypeAlias>, templates?: array<string, TemplateTagValueNode>}|null $classContext
      */
     public static function inject(
         Node\Stmt\Function_|Node\Stmt\ClassMethod $node,
@@ -1503,9 +1505,9 @@ final class FunctionContractInjector
     }
 
     /**
-     * @param array<string, TypeNode> $baseAliases
+     * @param array<string, TypeNode|GenericTypeAlias> $baseAliases
      *
-     * @return array<string, TypeNode>
+     * @return array<string, TypeNode|GenericTypeAlias>
      */
     private static function mergeDocblockAliases(
         PhpDocNode $phpDocNode,
@@ -1516,14 +1518,14 @@ final class FunctionContractInjector
         $aliases = $baseAliases;
 
         foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
-            if ($tag->value instanceof TypeAliasTagValueNode) {
-                $aliases[$tag->value->alias] = $tag->value->type;
+            if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
+                $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
             }
         }
 
         foreach ($phpDocNode->getTagsByName('@phpstan-type') as $tag) {
-            if ($tag->value instanceof TypeAliasTagValueNode) {
-                $aliases[$tag->value->alias] = $tag->value->type;
+            if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
+                $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
             }
         }
 
@@ -1566,7 +1568,13 @@ final class FunctionContractInjector
             }
         }
 
+        DocblockExtractor::wireGenericAliasScopes($aliases);
+
         foreach ($aliases as $name => $type) {
+            if (! ($type instanceof TypeNode)) {
+                continue;
+            }
+
             $substituted = DocblockParser::substituteAliases($type, $aliases, [$name => true]);
             if (
                 $substituted instanceof IdentifierTypeNode
@@ -1578,7 +1586,9 @@ final class FunctionContractInjector
         }
 
         foreach ($aliases as $name => $type) {
-            $aliases[$name] = DocblockParser::bindRecursiveAliases($type, $aliases);
+            if ($type instanceof TypeNode) {
+                $aliases[$name] = DocblockParser::bindRecursiveAliases($type, $aliases);
+            }
         }
 
         return $aliases;
@@ -1820,7 +1830,7 @@ final class FunctionContractInjector
      * Determines whether a Return_ node already wrapped by ContractVisitor::handleReturn()
      * safely subsumes the enclosing function/generator return contract.
      *
-     * @param array<string, TypeNode> $effectiveAliases
+     * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
      */
     public static function inlineVarSubsumesReturn(
         Node\Stmt\Return_ $returnNode,
@@ -1891,7 +1901,7 @@ final class FunctionContractInjector
      * @param array{name?: ?string, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool}|null $classContext
      * @param array<string> $byRefParams
      * @param array<string, TypeNode> $trustedParamTypes
-     * @param array<string, TypeNode> $effectiveAliases
+     * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
      *
      * @return array<Node\Stmt>
      */
@@ -1948,7 +1958,7 @@ final class FunctionContractInjector
              * @param array{key: ?TypeNode, value: ?TypeNode, send: ?TypeNode, return: ?TypeNode}|null $explicitGenContract
              * @param array<string> $byRefParams
              * @param array<string, TypeNode> $trustedParamTypes
-             * @param array<string, TypeNode> $effectiveAliases
+             * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
              */
             public function __construct(
                 private Node\Expr $thisArg,
@@ -2208,7 +2218,7 @@ final class FunctionContractInjector
      * @param array<string> $byRefParams
      * @param array{name?: ?string, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool}|null $classContext
      * @param array<string, TypeNode> $trustedParamTypes
-     * @param array<string, TypeNode> $effectiveAliases
+     * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
      *
      * @return array<Node\Stmt>
      */
@@ -2258,7 +2268,7 @@ final class FunctionContractInjector
              * @param array<string> $byRefParams
              * @param array{name?: ?string, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool}|null $classContext
              * @param array<string, TypeNode> $trustedParamTypes
-             * @param array<string, TypeNode> $effectiveAliases
+             * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
              */
             public function __construct(
                 private Node\Expr $thisArg,

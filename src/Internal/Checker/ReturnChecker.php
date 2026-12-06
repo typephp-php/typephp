@@ -13,6 +13,7 @@ use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use Traversable;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\GenericTypeAlias;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
@@ -352,7 +353,7 @@ final class ReturnChecker
      * Unified return value validation pipeline.
      *
      * @param array<int|string, mixed> $vars
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, TemplateTagValueNode> $templates
      * @param FunctionContract|array{} $contract
      */
@@ -478,7 +479,10 @@ final class ReturnChecker
                 : $returnTypeNode;
 
             if ($resolvedType instanceof IdentifierTypeNode && isset($aliases[$resolvedType->name])) {
-                $resolvedType = $aliases[$resolvedType->name];
+                $aliasEntry = $aliases[$resolvedType->name];
+                $resolvedType = $aliasEntry instanceof GenericTypeAlias
+                    ? DocblockParser::substituteAliases($resolvedType, $aliases)
+                    : $aliasEntry;
             }
 
             if ($hasConditionals || (! ($resolvedType instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($resolvedType))) {

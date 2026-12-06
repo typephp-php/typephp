@@ -15,6 +15,7 @@ use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\VarTagValueNode;
+use PHPStan\PhpDocParser\Ast\Type\InvalidTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Lexer\Lexer;
 use PHPStan\PhpDocParser\Parser\ConstExprParser;
@@ -553,9 +554,10 @@ final class DocblockExtractor
 
     /**
      * Extracts local and imported type aliases (@phpstan-type/@psalm-type and @phpstan-import-type/@psalm-import-type) from a PHPDoc node.
+     * Supports both plain aliases (TypeNode) and generic aliases (GenericTypeAlias).
      * Prioritizes @phpstan-* > @psalm-* within the same docblock, and child class overrides over parent classes across inheritance.
      *
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod $ref
      */
     public static function extractAliases(
@@ -563,22 +565,22 @@ final class DocblockExtractor
         array &$aliases,
         \ReflectionClass|\ReflectionFunction|\ReflectionMethod $ref
     ): void {
-        /** @var array<string, TypeNode> $currentDocAliases */
+        /** @var array<string, TypeNode|GenericTypeAlias> $currentDocAliases */
         $currentDocAliases = [];
 
         foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
-            if ($tag->value instanceof TypeAliasTagValueNode) {
-                $currentDocAliases[$tag->value->alias] = $tag->value->type;
+            if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
+                $currentDocAliases[$tag->value->alias] = self::buildAliasEntry($tag->value);
             }
         }
 
         foreach ($phpDocNode->getTagsByName('@phpstan-type') as $tag) {
-            if ($tag->value instanceof TypeAliasTagValueNode) {
-                $currentDocAliases[$tag->value->alias] = $tag->value->type;
+            if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
+                $currentDocAliases[$tag->value->alias] = self::buildAliasEntry($tag->value);
             }
         }
 
-        /** @var array<string, TypeNode> $currentDocImports */
+        /** @var array<string, TypeNode|GenericTypeAlias> $currentDocImports */
         $currentDocImports = [];
         $importTags = [
             ...$phpDocNode->getTagsByName('@psalm-import-type'),
@@ -600,23 +602,112 @@ final class DocblockExtractor
             }
         }
 
-        $docScopeAliases = [...$currentDocImports, ...$currentDocAliases];
-        foreach ($currentDocAliases as $name => $type) {
-            $currentDocAliases[$name] = DocblockParser::substituteAliases($type, $docScopeAliases, [$name => true]);
+        /** @var array<string, true> $allAliasNames */
+        $allAliasNames = [];
+        foreach (array_keys($aliases) as $k) {
+            $allAliasNames[$k] = true;
+        }
+        foreach (array_keys($currentDocImports) as $k) {
+            $allAliasNames[$k] = true;
+        }
+        foreach (array_keys($currentDocAliases) as $k) {
+            $allAliasNames[$k] = true;
         }
 
-        foreach ($currentDocAliases as $name => $type) {
-            $currentDocAliases[$name] = SpecialTypeResolver::resolve($type, $ref);
-        }
-
-        foreach ([...$currentDocImports, ...$currentDocAliases] as $name => $type) {
-            if (! isset($aliases[$name])) {
-                $aliases[$name] = $type;
+        /** @var array<string, TypeNode> $plainScopeAliases */
+        $plainScopeAliases = [];
+        foreach ([...$aliases, ...$currentDocImports, ...$currentDocAliases] as $k => $v) {
+            if ($v instanceof TypeNode) {
+                $plainScopeAliases[$k] = $v;
             }
         }
 
-        foreach ($aliases as $name => $type) {
-            $substituted = DocblockParser::substituteAliases($type, $aliases, [$name => true]);
+        // Pass 1: Resolve generic alias definitions (expanding plain aliases in bounds/defaults/body while preserving generic references)
+        foreach ($currentDocAliases as $name => $entry) {
+            if (! ($entry instanceof GenericTypeAlias)) {
+                continue;
+            }
+
+            /** @var array<string, true> $localTemplateNames */
+            $localTemplateNames = [];
+            foreach ($entry->templateTypes as $tTag) {
+                $localTemplateNames[$tTag->name] = true;
+            }
+
+            $ignoredForBody = [...$allAliasNames, ...$localTemplateNames];
+            $scopedPlain = array_diff_key($plainScopeAliases, $localTemplateNames);
+
+            $resolvedTemplateTypes = [];
+            /** @var array<string, true> $declaredSoFar */
+            $declaredSoFar = [];
+            foreach ($entry->templateTypes as $tTag) {
+                $ignoredForParam = [...$allAliasNames, ...$declaredSoFar, $tTag->name => true];
+                $paramPlainScope = array_diff_key($plainScopeAliases, $declaredSoFar, [$tTag->name => true]);
+
+                $bound = $tTag->bound;
+                if ($bound !== null) {
+                    if ($paramPlainScope !== []) {
+                        $bound = DocblockParser::substituteAliases($bound, $paramPlainScope, [], $ref);
+                    }
+                    $bound = SpecialTypeResolver::resolve($bound, $ref, null, $ignoredForParam);
+                }
+
+                $default = $tTag->default;
+                if ($default !== null) {
+                    if ($paramPlainScope !== []) {
+                        $default = DocblockParser::substituteAliases($default, $paramPlainScope, [], $ref);
+                    }
+                    $default = SpecialTypeResolver::resolve($default, $ref, null, $ignoredForParam);
+                }
+
+                $lowerBound = $tTag->lowerBound;
+                if ($lowerBound !== null) {
+                    if ($paramPlainScope !== []) {
+                        $lowerBound = DocblockParser::substituteAliases($lowerBound, $paramPlainScope, [], $ref);
+                    }
+                    $lowerBound = SpecialTypeResolver::resolve($lowerBound, $ref, null, $ignoredForParam);
+                }
+
+                $declaredSoFar[$tTag->name] = true;
+                $resolvedTemplateTypes[] = new TemplateTagValueNode($tTag->name, $bound, $tTag->description, $default, $lowerBound);
+            }
+
+            $body = $scopedPlain !== []
+                ? DocblockParser::substituteAliases($entry->type, $scopedPlain, [$name => true], $ref)
+                : $entry->type;
+            $body = SpecialTypeResolver::resolve($body, $ref, null, $ignoredForBody);
+
+            $currentDocAliases[$name] = new GenericTypeAlias($body, $resolvedTemplateTypes, $entry->originalName ?? $name);
+        }
+
+        // Wire sibling generic alias scopes so imported/mutually recursive generic aliases can resolve each other
+        $docScopeAliases = [...$aliases, ...$currentDocImports, ...$currentDocAliases];
+        self::wireGenericAliasScopes($docScopeAliases);
+
+        // Pass 2: Expand and resolve plain aliases (which may instantiate generic aliases like `IntPair = Pair<int>`)
+        foreach ($currentDocAliases as $name => $entry) {
+            if (! ($entry instanceof TypeNode)) {
+                continue;
+            }
+
+            $expanded = DocblockParser::substituteAliases($entry, $docScopeAliases, [$name => true], $ref);
+            $currentDocAliases[$name] = SpecialTypeResolver::resolve($expanded, $ref);
+        }
+
+        foreach ([...$currentDocImports, ...$currentDocAliases] as $name => $entry) {
+            if (! isset($aliases[$name])) {
+                $aliases[$name] = $entry;
+            }
+        }
+
+        self::wireGenericAliasScopes($aliases);
+
+        foreach ($aliases as $name => $entry) {
+            if (! ($entry instanceof TypeNode)) {
+                continue;
+            }
+
+            $substituted = DocblockParser::substituteAliases($entry, $aliases, [$name => true], $ref);
             if (
                 $substituted instanceof \PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode
                 && $substituted->getAttribute('typephp_recursive_alias_name') !== null
@@ -626,15 +717,55 @@ final class DocblockExtractor
             $aliases[$name] = $substituted;
         }
 
-        foreach ($aliases as $name => $type) {
-            $aliases[$name] = DocblockParser::bindRecursiveAliases($type, $aliases);
+        foreach ($aliases as $name => $entry) {
+            if ($entry instanceof TypeNode) {
+                $aliases[$name] = DocblockParser::bindRecursiveAliases($entry, $aliases);
+            }
+        }
+    }
+
+    public static function buildAliasEntry(TypeAliasTagValueNode $tag): TypeNode|GenericTypeAlias
+    {
+        if ($tag->templateTypes === []) {
+            return $tag->type;
+        }
+
+        return new GenericTypeAlias($tag->type, array_values($tag->templateTypes), $tag->alias);
+    }
+
+    /**
+     * Links sibling GenericTypeAlias instances within the same declaration scope
+     * so imported or mutually recursive generic aliases stay self-contained.
+     *
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
+     */
+    public static function wireGenericAliasScopes(array $aliases): void
+    {
+        /** @var array<string, GenericTypeAlias> $generics */
+        $generics = [];
+        foreach ($aliases as $name => $entry) {
+            if ($entry instanceof GenericTypeAlias) {
+                $generics[$name] = $entry;
+            }
+        }
+
+        if (\count($generics) <= 1) {
+            return;
+        }
+
+        foreach ($generics as $name => $entry) {
+            $siblings = $generics;
+            unset($siblings[$name]);
+            $entry->scopeAliases = $entry->scopeAliases !== []
+                ? [...$entry->scopeAliases, ...$siblings]
+                : $siblings;
         }
     }
 
     /**
      * Resolves an imported type alias (@phpstan-import-type / @psalm-import-type) from a target class, interface, trait, or enum iteratively.
      */
-    public static function resolveImportedTypeAlias(string $fqcn, string $importedAlias): ?TypeNode
+    public static function resolveImportedTypeAlias(string $fqcn, string $importedAlias): TypeNode|GenericTypeAlias|null
     {
         $visited = [];
 

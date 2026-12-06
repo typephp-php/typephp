@@ -20,6 +20,7 @@ use TypePHP\Internal\Checker\ConditionalChecker;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\GenericTypeAlias;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Reporting\ViolationCollector;
@@ -45,7 +46,7 @@ final class IterableWrapper
     /**
      * @var array<string, array<string, ?array{
      *     typeNode: TypeNode,
-     *     aliases: array<string, TypeNode>,
+     *     aliases: array<string, TypeNode|GenericTypeAlias>,
      *     templates: array<string, \PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode>,
      *     hasMethodTemplates: bool,
      *     hasConditionals: bool,
@@ -98,7 +99,7 @@ final class IterableWrapper
      * Wraps a Traversable or Generator using an already-resolved TypeNode AST
      * (preserving resolved class/method generics, conditionals, aliases, and magic @method contracts).
      *
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      */
     public static function wrapTypeNode(
         TypeNode $typeNode,
@@ -351,14 +352,17 @@ final class IterableWrapper
     /**
      * Extracts key and value TypeNodes from an iterable type node AST or type alias.
      *
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      *
      * @return array{?TypeNode, ?TypeNode}
      */
     private static function extractKeyAndItemTypeNodes(?TypeNode $typeNode, array $aliases): array
     {
         if ($typeNode instanceof IdentifierTypeNode && isset($aliases[$typeNode->name])) {
-            $typeNode = $aliases[$typeNode->name];
+            $aliasEntry = $aliases[$typeNode->name];
+            $typeNode = $aliasEntry instanceof GenericTypeAlias
+                ? DocblockParser::substituteAliases($typeNode, $aliases)
+                : $aliasEntry;
         }
 
         $itemTypeNode = null;
@@ -494,7 +498,7 @@ final class IterableWrapper
     /**
      * Extracts the unique matching Traversable/iterable TypeNode from a direct, nullable, or union TypeNode.
      *
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      */
     private static function extractTraversableTypeNode(TypeNode $typeNode, mixed $iterable = null, array $aliases = []): ?TypeNode
     {
@@ -530,7 +534,7 @@ final class IterableWrapper
     }
 
     /**
-     * @param array<string, TypeNode> $aliases
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param list<TypeNode> $matches
      */
     private static function collectTraversableBranches(
@@ -545,7 +549,10 @@ final class IterableWrapper
         }
 
         if ($typeNode instanceof IdentifierTypeNode && isset($aliases[$typeNode->name])) {
-            $typeNode = $aliases[$typeNode->name];
+            $aliasEntry = $aliases[$typeNode->name];
+            $typeNode = $aliasEntry instanceof GenericTypeAlias
+                ? DocblockParser::substituteAliases($typeNode, $aliases)
+                : $aliasEntry;
             while ($typeNode instanceof NullableTypeNode) {
                 $typeNode = $typeNode->type;
             }

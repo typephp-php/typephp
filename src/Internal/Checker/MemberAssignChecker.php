@@ -213,7 +213,7 @@ final class MemberAssignChecker
             && \count($chain) === 1
             && $chain[0][0] === 'dim'
         ) {
-            $directErr = InlineChecker::validateCollectionElementMutation(
+            $directRes = InlineChecker::validateCollectionElementMutation(
                 $value,
                 $chain,
                 $typeString,
@@ -224,11 +224,13 @@ final class MemberAssignChecker
                 $thisOrClass
             );
 
-            if ($directErr instanceof ErrorMessage) {
-                return $directErr;
+            if ($directRes instanceof ErrorMessage) {
+                return $directRes;
             }
 
-            return $value;
+            if ($directRes === true) {
+                return $value;
+            }
         }
 
         if ($isObjectDimAccess) {
