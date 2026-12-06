@@ -669,8 +669,8 @@ final class ContractVisitor extends NodeVisitorAbstract
         $paramsByName = [];
 
         foreach ($callableParams as $idx => $pNode) {
-            $pName = $pNode->parameterName !== null ? ltrim($pNode->parameterName, '$') : null;
-            if ($pName !== null) {
+            $pName = $pNode->parameterName !== null ? ltrim($pNode->parameterName, '$') : '';
+            if ($pName !== '') {
                 $paramsByName[$pName] = $pNode;
             } elseif (isset($closure->params[$idx])) {
                 $closureParam = $closure->params[$idx];
@@ -680,10 +680,10 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
-        foreach ($closure->params as $param) {
+        foreach ($closure->params as $idx => $param) {
             if ($param->var instanceof Node\Expr\Variable && \is_string($param->var->name)) {
                 $pName = $param->var->name;
-                $pContract = $paramsByName[$pName] ?? null;
+                $pContract = $paramsByName[$pName] ?? ($callableParams[$idx] ?? null);
 
                 if ($pContract !== null) {
                     $typeStr = (string) $pContract->type;

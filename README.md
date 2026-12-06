@@ -273,7 +273,7 @@ Tested on a real-world Laravel application (**430 tests, 2,652 assertions**, **2
 | **TypePHP Disabled (`TYPEPHP_DISABLE=true`)** | `54.46s` | — |
 | **TypePHP Enabled** | `55.12s` | **`+0.66s` (~1.2%)** |
 
-In typical web frameworks (**Laravel**, **Symfony**, **Shopware**) where database queries, HTTP routing, container bootstrapping, and I/O dominate execution time, TypePHP's runtime overhead is **negligible (~1%)**—practically indistinguishable from normal run-to-run variance.
+In typical web frameworks (**Laravel**, **Symfony**, **Shopware**) where database queries, HTTP routing, container bootstrapping, and I/O dominate execution time, TypePHP's runtime overhead is **negligible (~1%)** and practically indistinguishable from normal run-to-run variance.
 
 ### Pure-CPU Stress Benchmark ([`noctud/collection`](https://github.com/noctud/collection))
 
