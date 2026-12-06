@@ -386,8 +386,34 @@ final class ParamChecker
             return self::refineInferredTypeFromBound($val, $bound->type, $defaultInferred);
         }
 
+        if ($bound instanceof IdentifierTypeNode && strtolower($bound->name) === 'class-string') {
+            if (\is_string($val) && ClassNameValidator::isValidClassString($val)) {
+                return new \PHPStan\PhpDocParser\Ast\Type\ConstTypeNode(
+                    new \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode(
+                        ltrim($val, '\\'),
+                        \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode::SINGLE_QUOTED
+                    )
+                );
+            }
+
+            return $defaultInferred;
+        }
+
         if ($bound instanceof GenericTypeNode) {
             $base = strtolower((string) $bound->type);
+            if ($base === 'class-string') {
+                if (\is_string($val) && ClassNameValidator::isValidClassString($val)) {
+                    return new \PHPStan\PhpDocParser\Ast\Type\ConstTypeNode(
+                        new \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode(
+                            ltrim($val, '\\'),
+                            \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode::SINGLE_QUOTED
+                        )
+                    );
+                }
+
+                return $defaultInferred;
+            }
+
             if ($base === 'key-of' || $base === 'value-of') {
                 $expanded = TemplateManager::expandKeyOrValueOf($bound);
                 if ($expanded !== null) {
@@ -404,6 +430,9 @@ final class ParamChecker
                 $bound->constExpr instanceof \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprTrueNode => true,
                 $bound->constExpr instanceof \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprFalseNode => false,
                 $bound->constExpr instanceof \PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprNullNode => null,
+                $bound->constExpr instanceof \PHPStan\PhpDocParser\Ast\ConstExpr\ConstFetchNode
+                    && $bound->constExpr->className !== ''
+                    && strtolower($bound->constExpr->name) === 'class' => ltrim($bound->constExpr->className, '\\'),
                 default => null,
             };
 
@@ -3078,9 +3107,13 @@ final class ParamChecker
             return true;
         }
 
+        if ($node instanceof IdentifierTypeNode) {
+            return strtolower($node->name) === 'class-string';
+        }
+
         if ($node instanceof GenericTypeNode) {
             $base = strtolower((string) $node->type);
-            if ($base === 'key-of' || $base === 'value-of') {
+            if ($base === 'key-of' || $base === 'value-of' || $base === 'class-string') {
                 return true;
             }
         }
@@ -3258,7 +3291,11 @@ final class ParamChecker
         $boundErr = $registry->validate($val, $resolvedBound, $context . ' (template ' . $templateName . ')');
 
         if ($boundErr === null) {
-            $newInferred = TemplateManager::inferTypeFromValue($val);
+            $newInferred = self::refineInferredTypeFromBound(
+                $val,
+                $resolvedBound,
+                TemplateManager::inferTypeFromValue($val)
+            );
             $unifiedType = self::unifyTypes($currentType, $newInferred);
             TemplateManager::bindTemplate($function, $targetObj, $templateName, $unifiedType);
 

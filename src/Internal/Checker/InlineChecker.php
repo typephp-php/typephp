@@ -253,7 +253,9 @@ final class InlineChecker
             $isObjectGeneric = false;
             if ($typeNode instanceof GenericTypeNode) {
                 $baseName = strtolower((string) $typeNode->type);
-                $isObjectGeneric = ! isset(self::ARRAY_TYPES[$baseName]) && ! isset(self::SCALAR_GENERIC_TYPES[$baseName]);
+                $isObjectGeneric = ! isset(self::ARRAY_TYPES[$baseName])
+                    && ! isset(self::SCALAR_GENERIC_TYPES[$baseName])
+                    && $baseName !== 'new';
 
                 if ($isObjectGeneric) {
                     if (! Config::isInlineGenericsEnabled() && Config::isInlineObjectsEnabled()) {
@@ -1219,6 +1221,10 @@ final class InlineChecker
 
             if (isset(self::SCALAR_GENERIC_TYPES[$lower])) {
                 return Config::isInlineScalarsEnabled();
+            }
+
+            if ($lower === 'new') {
+                return Config::isInlineObjectsEnabled();
             }
 
             if (Config::isInlineGenericsEnabled()) {

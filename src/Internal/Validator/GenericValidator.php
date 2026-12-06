@@ -22,6 +22,7 @@ use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
 use TypePHP\Internal\Generics\TemplateManager;
+use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\RuntimeTypeChecker;
 use TypePHP\Internal\Util\ClassNameValidator;
 use TypePHP\Internal\Util\Config;
@@ -44,6 +45,7 @@ final class GenericValidator implements TypeValidatorInterface
     private const KIND_INT_MASK_OF = 10;
     private const KIND_OBJECT_GENERIC = 11;
     private const KIND_FLOAT_RANGE = 12;
+    private const KIND_NEW_OBJECT = 13;
 
     private const BUILTIN_GENERICS = [
         'int' => true,
@@ -64,6 +66,7 @@ final class GenericValidator implements TypeValidatorInterface
         'value-of' => true,
         'int-mask' => true,
         'int-mask-of' => true,
+        'new' => true,
     ];
 
     /**
@@ -263,6 +266,19 @@ final class GenericValidator implements TypeValidatorInterface
             return $this->validateIntMaskOf($value, $genericNode, $context, $isSensitive);
         }
 
+        if ($kind === self::KIND_NEW_OBJECT) {
+            $resolvedTarget = $compiled[1];
+            if ($resolvedTarget instanceof TypeNode) {
+                return $registry->validate($value, $resolvedTarget, $context, $isSensitive);
+            }
+
+            if (! \is_object($value)) {
+                return ErrorFactory::createError($context . ' must be of type object, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
+            }
+
+            return null;
+        }
+
         if ($kind === self::KIND_OBJECT_GENERIC) {
             $targetClass = $compiled[1];
             if (! \is_string($targetClass)) {
@@ -317,6 +333,12 @@ final class GenericValidator implements TypeValidatorInterface
             'value-of' => [self::KIND_VALUE_OF, null],
             'int-mask' => [self::KIND_INT_MASK, null],
             'int-mask-of' => [self::KIND_INT_MASK_OF, null],
+            'new' => [
+                self::KIND_NEW_OBJECT,
+                isset($node->genericTypes[0])
+                    ? TemplateSubstitutor::resolveNewType($node->genericTypes[0])
+                    : new IdentifierTypeNode('object'),
+            ],
             default => [
                 self::KIND_OBJECT_GENERIC,
                 ClassNameValidator::isValid($typeName) ? $typeName : null,

@@ -6,6 +6,7 @@ namespace TypePHP\Internal\Generics;
 
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprIntegerNode;
 use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprStringNode;
+use PHPStan\PhpDocParser\Ast\ConstExpr\ConstFetchNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayShapeItemNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
@@ -25,7 +26,10 @@ use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
+use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Resolver\SpecialTypeResolver;
+use TypePHP\Internal\Util\ClassNameValidator;
 
 /**
  * @internal Recursively substitutes template placeholders (like T) with their bound concrete types (like int).
@@ -383,13 +387,155 @@ final class TemplateSubstitutor
      * @param array<string, true> $visited
      * @param array<int, IdentifierTypeNode> $recursiveMemo
      */
+    /**
+     * Evaluates the inner type argument of `new<Arg>` into its instantiated object TypeNode,
+     * or returns null if the argument still contains unresolved templates.
+     */
+    public static function resolveNewType(TypeNode $arg): ?TypeNode
+    {
+        while ($arg instanceof NullableTypeNode) {
+            $arg = $arg->type;
+        }
+
+        if ($arg instanceof UnionTypeNode) {
+            $resolvedMembers = [];
+            foreach ($arg->types as $member) {
+                $resolved = self::resolveNewType($member);
+                if ($resolved === null) {
+                    return null;
+                }
+                $resolvedMembers[] = $resolved;
+            }
+
+            return $resolvedMembers !== [] ? self::normalizeUnion($resolvedMembers) : new IdentifierTypeNode('object');
+        }
+
+        if ($arg instanceof ConstTypeNode) {
+            $expr = $arg->constExpr;
+            if ($expr instanceof ConstExprStringNode) {
+                $className = ltrim($expr->value, '\\');
+                if (ClassNameValidator::isValidClassString($className)) {
+                    $resolved = new IdentifierTypeNode($className);
+                    $resolved->setAttribute('typephp_resolved', true);
+
+                    return $resolved;
+                }
+
+                return null;
+            }
+
+            if ($expr instanceof ConstFetchNode) {
+                if ($expr->className !== '' && strtolower($expr->name) === 'class') {
+                    $className = ltrim($expr->className, '\\');
+                    $lowerClass = strtolower($className);
+                    if (
+                        $lowerClass !== 'self'
+                        && $lowerClass !== 'static'
+                        && $lowerClass !== 'parent'
+                        && $lowerClass !== '$this'
+                        && ClassNameValidator::isValid($className)
+                    ) {
+                        $resolved = new IdentifierTypeNode($className);
+                        $resolved->setAttribute('typephp_resolved', true);
+
+                        return $resolved;
+                    }
+
+                    return null;
+                }
+
+                $rawVal = self::resolveConstantFetchString($expr->className, $expr->name);
+                if ($rawVal !== null) {
+                    $className = ltrim($rawVal, '\\');
+                    if (ClassNameValidator::isValidClassString($className)) {
+                        $resolved = new IdentifierTypeNode($className);
+                        $resolved->setAttribute('typephp_resolved', true);
+
+                        return $resolved;
+                    }
+                }
+
+                return null;
+            }
+
+            return null;
+        }
+
+        if ($arg instanceof GenericTypeNode) {
+            $base = strtolower((string) $arg->type);
+            if ($base === 'class-string') {
+                return $arg->genericTypes[0] ?? new IdentifierTypeNode('object');
+            }
+
+            if ($base === 'value-of' || $base === 'key-of') {
+                $expanded = TemplateManager::expandKeyOrValueOf($arg);
+                if ($expanded !== null) {
+                    return self::resolveNewType($expanded);
+                }
+            }
+
+            return null;
+        }
+
+        if ($arg instanceof IdentifierTypeNode) {
+            $lower = strtolower($arg->name);
+            if ($lower === 'class-string' || $lower === 'mixed' || $lower === 'string' || $lower === 'object') {
+                return new IdentifierTypeNode('object');
+            }
+
+            return null;
+        }
+
+        return null;
+    }
+
+    private static function resolveConstantFetchString(string $fqcn, string $constName): ?string
+    {
+        try {
+            if ($fqcn !== '') {
+                $lowerClass = strtolower($fqcn);
+                if ($lowerClass === 'self' || $lowerClass === 'static' || $lowerClass === 'parent' || $lowerClass === '$this') {
+                    return null;
+                }
+
+                if (ClassNameValidator::isValid($fqcn) && (class_exists($fqcn) || interface_exists($fqcn) || enum_exists($fqcn))) {
+                    /** @var class-string<object> $fqcn */
+                    $refClass = new \ReflectionClass($fqcn);
+                    if ($refClass->hasConstant($constName)) {
+                        $val = $refClass->getConstant($constName);
+
+                        return \is_string($val) ? $val : null;
+                    }
+                }
+
+                return null;
+            }
+
+            if (\defined($constName)) {
+                $val = \constant($constName);
+
+                return \is_string($val) ? $val : null;
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, TypeNode> $boundTemplates
+     * @param array<string, TemplateTagValueNode> $declaredTemplates
+     * @param array<string, true> $visited
+     * @param array<int, IdentifierTypeNode> $recursiveMemo
+     */
     private static function substituteGeneric(
         GenericTypeNode $node,
         array $boundTemplates,
         array $declaredTemplates,
         array $visited,
         array &$recursiveMemo
-    ): GenericTypeNode {
+    ): TypeNode {
         $type = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         $changed = ($type !== $node->type);
         $genericTypes = [];
@@ -401,12 +547,20 @@ final class TemplateSubstitutor
             $genericTypes[] = $sub;
         }
 
+        $baseType = $type instanceof IdentifierTypeNode ? $type : $node->type;
+        if ($baseType instanceof IdentifierTypeNode && strtolower($baseType->name) === 'new' && isset($genericTypes[0])) {
+            $resolvedNew = self::resolveNewType($genericTypes[0]);
+            if ($resolvedNew !== null) {
+                return $resolvedNew;
+            }
+        }
+
         if (! $changed) {
             return $node;
         }
 
         return new GenericTypeNode(
-            $type instanceof IdentifierTypeNode ? $type : $node->type,
+            $baseType,
             $genericTypes,
             $node->variances
         );
@@ -491,17 +645,40 @@ final class TemplateSubstitutor
         $baseType = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         $offsetType = self::substituteNode($node->offset, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
 
-        if ($baseType instanceof ArrayShapeNode) {
-            $offsetKey = null;
-            if ($offsetType instanceof ConstTypeNode) {
-                if ($offsetType->constExpr instanceof ConstExprStringNode) {
-                    $offsetKey = $offsetType->constExpr->value;
-                } elseif ($offsetType->constExpr instanceof ConstExprIntegerNode) {
-                    $offsetKey = (int) $offsetType->constExpr->value;
+        if ($offsetType instanceof UnionTypeNode) {
+            $unionResults = [];
+            $allResolved = true;
+            foreach ($offsetType->types as $offsetMember) {
+                $memberResult = self::resolveSingleOffset($baseType, $offsetMember);
+                if ($memberResult === null) {
+                    $allResolved = false;
+
+                    break;
                 }
-            } elseif ($offsetType instanceof IdentifierTypeNode) {
-                $offsetKey = $offsetType->name;
+                $unionResults[] = $memberResult;
             }
+
+            if ($allResolved && $unionResults !== []) {
+                return self::normalizeUnion($unionResults);
+            }
+        } else {
+            $resolved = self::resolveSingleOffset($baseType, $offsetType);
+            if ($resolved !== null) {
+                return $resolved;
+            }
+        }
+
+        if ($baseType === $node->type && $offsetType === $node->offset) {
+            return $node;
+        }
+
+        return new OffsetAccessTypeNode($baseType, $offsetType);
+    }
+
+    private static function resolveSingleOffset(TypeNode $baseType, TypeNode $offsetType): ?TypeNode
+    {
+        if ($baseType instanceof ArrayShapeNode) {
+            $offsetKey = self::extractOffsetKey($offsetType);
 
             if ($offsetKey !== null) {
                 $autoIdx = 0;
@@ -526,6 +703,15 @@ final class TemplateSubstitutor
                     return $baseType->unsealedType->valueType;
                 }
             }
+        } elseif ($baseType instanceof ConstTypeNode && $baseType->constExpr instanceof ConstFetchNode) {
+            $offsetKey = self::extractOffsetKey($offsetType);
+            if ($offsetKey !== null) {
+                return SpecialTypeResolver::resolveConstantOffsetValue(
+                    $baseType->constExpr->className,
+                    $baseType->constExpr->name,
+                    $offsetKey
+                );
+            }
         } elseif ($baseType instanceof GenericTypeNode) {
             $baseName = strtolower((string) $baseType->type);
             if (\in_array($baseName, ['list', 'non-empty-list', 'non-empty-array-list'], true)) {
@@ -538,10 +724,22 @@ final class TemplateSubstitutor
             return $baseType->type;
         }
 
-        if ($baseType === $node->type && $offsetType === $node->offset) {
-            return $node;
+        return null;
+    }
+
+    private static function extractOffsetKey(TypeNode $offsetType): string|int|null
+    {
+        if ($offsetType instanceof ConstTypeNode) {
+            if ($offsetType->constExpr instanceof ConstExprStringNode) {
+                return $offsetType->constExpr->value;
+            }
+            if ($offsetType->constExpr instanceof ConstExprIntegerNode) {
+                return (int) $offsetType->constExpr->value;
+            }
+        } elseif ($offsetType instanceof IdentifierTypeNode) {
+            return $offsetType->name;
         }
 
-        return new OffsetAccessTypeNode($baseType, $offsetType);
+        return null;
     }
 }

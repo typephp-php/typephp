@@ -373,7 +373,7 @@ final class DocblockParser
                 if (! ($inner instanceof IdentifierTypeNode)) {
                     if ($inner instanceof GenericTypeNode) {
                         $base = strtolower((string) $inner->type);
-                        if (! \in_array($base, ['class-string', 'int', 'integer', 'float', 'double', 'int-mask', 'int-mask-of', 'key-of', 'value-of'], true)) {
+                        if (! \in_array($base, ['class-string', 'int', 'integer', 'float', 'double', 'int-mask', 'int-mask-of', 'key-of', 'value-of', 'new'], true)) {
                             $paramsNeedPreInference = true;
                         }
                     } else {
