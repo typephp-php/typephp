@@ -786,7 +786,7 @@ final class ClosureContractInjector
         $newStmts = $traverser->traverse($stmts);
         $emitted = $visitor->emitted;
 
-        $lastStmt = end($newStmts);
+        $lastStmt = FunctionContractInjector::getLastEffectiveStatement($newStmts);
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
             $exitStmts = $byRefParams !== []
                 ? self::buildClosureParamOutCheckStmts($closureKey, $descVar, $byRefParams, $thisArg, $needsReturnVars)
@@ -1110,7 +1110,7 @@ final class ClosureContractInjector
         $newStmts = $traverser->traverse($stmts);
         $emitted = $visitor->emitted;
 
-        $lastStmt = end($newStmts);
+        $lastStmt = FunctionContractInjector::getLastEffectiveStatement($newStmts);
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
             $exitStmts = $byRefParams !== []
                 ? self::buildClosureParamOutCheckStmts($closureKey, $descVar, $byRefParams, $thisArg, $needsReturnVars)

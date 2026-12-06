@@ -362,8 +362,11 @@ final class StreamWrapper implements StreamWrapperInterface
                     if ($isPrecedingInjection) {
                         $commentText = rtrim($token->text, "\r\n");
                         $trailingNewlines = substr($token->text, \strlen($commentText));
-                        $cleaned = ltrim($commentText, '/# ');
-                        $result .= '/* ' . $cleaned . ' */' . $trailingNewlines;
+                        $cleaned = str_starts_with($commentText, '//')
+                            ? substr($commentText, 2)
+                            : substr($commentText, 1);
+                        $cleaned = str_replace('*/', '* /', trim($cleaned));
+                        $result .= ($cleaned !== '' ? '/* ' . $cleaned . ' */' : '/* */') . $trailingNewlines;
 
                         continue;
                     }

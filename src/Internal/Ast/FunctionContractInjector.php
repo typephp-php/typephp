@@ -2143,6 +2143,24 @@ final class FunctionContractInjector
     }
 
     /**
+     * Returns the last meaningful (non-Nop) statement in a statement list, ignoring
+     * trailing PhpParser Nop nodes emitted for trailing comments or empty semicolons.
+     *
+     * @param array<Node\Stmt> $stmts
+     */
+    public static function getLastEffectiveStatement(array $stmts): ?Node\Stmt
+    {
+        $last = null;
+        foreach ($stmts as $stmt) {
+            if (! ($stmt instanceof Node\Stmt\Nop)) {
+                $last = $stmt;
+            }
+        }
+
+        return $last;
+    }
+
+    /**
      * @param array<Node\Stmt> $stmts
      * @param array{name?: ?string, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool}|null $classContext
      * @param array<string> $byRefParams
@@ -2415,7 +2433,7 @@ final class FunctionContractInjector
         /** @var array<Node\Stmt> $newStmts */
         $newStmts = $traverser->traverse($stmts);
 
-        $lastStmt = end($newStmts);
+        $lastStmt = self::getLastEffectiveStatement($newStmts);
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
             $exitStmts = [];
             if ($hasSelfOut) {
@@ -2671,7 +2689,7 @@ final class FunctionContractInjector
         /** @var array<Node\Stmt> $newStmts */
         $newStmts = $traverser->traverse($stmts);
 
-        $lastStmt = end($newStmts);
+        $lastStmt = self::getLastEffectiveStatement($newStmts);
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
             $exitStmts = [];
             if ($hasSelfOut) {
