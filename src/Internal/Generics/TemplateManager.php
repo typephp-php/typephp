@@ -991,7 +991,7 @@ final class TemplateManager
         }
 
         $pending = self::$pendingInstantiations[$lastIdx];
-        if ($pending['targetClass'] !== '' && is_a($instance, $pending['targetClass'])) {
+        if (! $pending['consumed'] && $pending['targetClass'] !== '' && is_a($instance, $pending['targetClass'])) {
             self::$pendingInstantiations[$lastIdx]['consumed'] = true;
             self::bindInstance($instance, $pending['typeString'], $pending['file']);
         }

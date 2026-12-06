@@ -31,6 +31,7 @@ use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Generics\PendingGenericScope;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Reporting\ViolationCollector;
 use TypePHP\Internal\Resolver\CallerBoundaryResolver;
@@ -872,18 +873,22 @@ final class RuntimeTypeChecker
     /**
      * Pre-binds generic template state on a class before its constructor executes.
      *
-     * @param \Closure(mixed ...$args): mixed $factory
+     * @param \Closure(mixed ...$args): mixed $__typephpFactory
      */
-    public static function withPendingGeneric(string $typeString, \Closure $factory, string $file = '', mixed ...$args): mixed
-    {
+    public static function withPendingGeneric(
+        string $__typephpTypeString,
+        \Closure $__typephpFactory,
+        string $__typephpFile = '',
+        mixed ...$__typephpArgs
+    ): mixed {
         if (! self::$isEnabled || ! Config::isInlineGenericsEnabled()) {
-            return $factory(...$args);
+            return $__typephpFactory(...$__typephpArgs);
         }
 
-        TemplateManager::pushPendingInstantiation($typeString, $file);
+        TemplateManager::pushPendingInstantiation($__typephpTypeString, $__typephpFile);
 
         try {
-            $result = $factory(...$args);
+            $result = $__typephpFactory(...$__typephpArgs);
             if (\is_object($result)) {
                 TemplateManager::applyPendingInstantiationIfUnconsumed($result);
             }
@@ -891,6 +896,40 @@ final class RuntimeTypeChecker
             return $result;
         } finally {
             TemplateManager::popPendingInstantiation();
+        }
+    }
+
+    /**
+     * Pushes a pending generic instantiation and returns an RAII scope guard that pops it on exit or unwind.
+     */
+    public static function beginPendingGeneric(string $typeString, string $file = ''): ?PendingGenericScope
+    {
+        if (! self::$isEnabled || ! Config::isInlineGenericsEnabled()) {
+            return null;
+        }
+
+        TemplateManager::pushPendingInstantiation($typeString, $file);
+
+        return new PendingGenericScope();
+    }
+
+    /**
+     * Applies any unconsumed pending generic binding to a freshly constructed object and releases the scope guard.
+     */
+    public static function finishPendingGeneric(?PendingGenericScope $scope, mixed $result): mixed
+    {
+        if ($scope === null) {
+            return $result;
+        }
+
+        try {
+            if (\is_object($result)) {
+                TemplateManager::applyPendingInstantiationIfUnconsumed($result);
+            }
+
+            return $result;
+        } finally {
+            $scope->release();
         }
     }
 
