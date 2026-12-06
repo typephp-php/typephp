@@ -349,25 +349,28 @@ final class PathMatcher
             || (! $isSystemVar && str_contains($canon, '/var/'))
             || ($isSystemVar && str_contains($canonAfterSystemVar, '/var/'))
         ) {
-            if (! self::hasIncludeMatchingPrefix('var/', $includes)) {
+            if (! self::hasIncludeMatchingPrefix('var/', $includes) && ! self::isPathIncluded($canon, $includes, $excludes)) {
                 return false;
             }
         }
 
         if (str_contains($canon, '/storage/') || str_starts_with($canon, 'storage/')) {
-            if (! self::hasIncludeMatchingPrefix('storage/', $includes)) {
+            if (! self::hasIncludeMatchingPrefix('storage/', $includes) && ! self::isPathIncluded($canon, $includes, $excludes)) {
                 return false;
             }
         }
 
         if (str_contains($canon, '/tests/') || str_starts_with($canon, 'tests/')) {
-            if (! self::hasIncludeMatchingPrefix('tests/', $includes)) {
+            if (! self::hasIncludeMatchingPrefix('tests/', $includes) && ! self::isPathIncluded($canon, $includes, $excludes)) {
                 return false;
             }
         }
 
         if (str_contains($canon, '/Migration/') || str_contains($canon, '/migration/')) {
-            if (self::hasIncludeMatchingPrefix('Migration', $excludes) || self::hasIncludeMatchingPrefix('migration', $excludes)) {
+            if (
+                (self::hasIncludeMatchingPrefix('Migration', $excludes) || self::hasIncludeMatchingPrefix('migration', $excludes))
+                && ! self::isPathIncluded($canon, $includes, $excludes)
+            ) {
                 return false;
             }
         }
