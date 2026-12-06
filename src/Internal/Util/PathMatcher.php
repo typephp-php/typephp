@@ -59,6 +59,13 @@ final class PathMatcher
     private static array $canonicalPathCache = [];
 
     /**
+     * Cache for mayPathBeIncluded pre-filter decisions per raw path.
+     *
+     * @var array<string, bool>
+     */
+    private static array $mayIncludeCache = [];
+
+    /**
      * Resets compiled pattern, prefix, directory, and canonical path caches.
      */
     public static function reset(): void
@@ -67,6 +74,7 @@ final class PathMatcher
         self::$compiledExcludesCache = [];
         self::$includePrefixCache = [];
         self::$canonicalPathCache = [];
+        self::$mayIncludeCache = [];
         self::$cachedCacheDir = null;
         self::$cachedLibSrcDir = null;
         self::$cachedLibBinPath = null;
@@ -297,6 +305,15 @@ final class PathMatcher
      * High-speed string pre-filter to reject non-application paths before executing regex matching.
      */
     public static function mayPathBeIncluded(string $normalizedPath): bool
+    {
+        if (isset(self::$mayIncludeCache[$normalizedPath])) {
+            return self::$mayIncludeCache[$normalizedPath];
+        }
+
+        return self::$mayIncludeCache[$normalizedPath] = self::computeMayPathBeIncluded($normalizedPath);
+    }
+
+    private static function computeMayPathBeIncluded(string $normalizedPath): bool
     {
         $canon = self::canonicalizePath($normalizedPath);
         $lower = strtolower($canon);

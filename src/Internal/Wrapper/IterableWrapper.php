@@ -27,6 +27,7 @@ use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Reporting\ViolationCollector;
 use TypePHP\Internal\Resolver\CallerBoundaryResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
+use TypePHP\Internal\Util\Config;
 use TypePHP\Internal\Util\IgnoreManager;
 use TypePHP\Internal\Validator\GenericValidator;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
@@ -409,10 +410,7 @@ final class IterableWrapper
                     $registry
                 );
                 if ($err !== null) {
-                    if ($function !== '' && CallerBoundaryResolver::shouldBypass($function)) {
-                        return;
-                    }
-                    if (CallerBoundaryResolver::isCallerVendor()) {
+                    if ($function !== '' ? CallerBoundaryResolver::shouldBypass($function) : (Config::isVendorBoundaryOnlyEnabled() && CallerBoundaryResolver::isCallerVendor())) {
                         return;
                     }
                     if (IgnoreManager::isCallerIgnored()) {
@@ -447,10 +445,7 @@ final class IterableWrapper
                 if (! $keyOk) {
                     $err = $registry->validate($key, $keyTypeNode, '');
                     if ($err !== null) {
-                        if ($function !== '' && CallerBoundaryResolver::shouldBypass($function)) {
-                            return;
-                        }
-                        if (CallerBoundaryResolver::isCallerVendor()) {
+                        if ($function !== '' ? CallerBoundaryResolver::shouldBypass($function) : (Config::isVendorBoundaryOnlyEnabled() && CallerBoundaryResolver::isCallerVendor())) {
                             return;
                         }
                         if (IgnoreManager::isCallerIgnored()) {
@@ -477,10 +472,7 @@ final class IterableWrapper
                 if (! $valOk) {
                     $err = $registry->validate($value, $itemTypeNode, '');
                     if ($err !== null) {
-                        if ($function !== '' && CallerBoundaryResolver::shouldBypass($function)) {
-                            return;
-                        }
-                        if (CallerBoundaryResolver::isCallerVendor()) {
+                        if ($function !== '' ? CallerBoundaryResolver::shouldBypass($function) : (Config::isVendorBoundaryOnlyEnabled() && CallerBoundaryResolver::isCallerVendor())) {
                             return;
                         }
                         if (IgnoreManager::isCallerIgnored()) {
