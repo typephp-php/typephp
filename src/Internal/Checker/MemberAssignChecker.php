@@ -248,11 +248,26 @@ final class MemberAssignChecker
             $file,
             $registry,
             $caller,
-            $thisOrClass
+            $thisOrClass,
+            wrapCallables: false
         );
 
         if ($res instanceof ErrorMessage) {
             return $res;
+        }
+
+        if (Config::isInlineCallablesEnabled()) {
+            return InlineChecker::wrapMutatedVariableLeaf(
+                $value,
+                $chain,
+                $copy,
+                $typeString,
+                $varName,
+                $file,
+                $registry,
+                $caller,
+                $thisOrClass
+            );
         }
 
         return $value;
@@ -465,7 +480,7 @@ final class MemberAssignChecker
                             );
 
                             if ($innerErr === null) {
-                                return $value;
+                                return self::wrapPropertyElementCallableIfNeeded($className, $propName, $innerKey, $value, $innerContract, $registry);
                             }
                         }
                     }
@@ -611,7 +626,7 @@ final class MemberAssignChecker
                     );
 
                     if ($directErr === null) {
-                        return $value;
+                        return self::wrapPropertyElementCallableIfNeeded($className, $propName, $key, $value, $contract, $registry);
                     }
                 }
             }
@@ -643,7 +658,7 @@ final class MemberAssignChecker
                     return $directErr;
                 }
 
-                return $value;
+                return self::wrapPropertyElementCallableIfNeeded($className, $propName, $chain[0][1], $value, $contract, $registry);
             }
 
             if ($isObjectDimAccess) {
@@ -656,17 +671,30 @@ final class MemberAssignChecker
         }
 
         $copy = StructureMutator::mutateCopy($currentVal, $chain, $value);
+        $reg = $registry ?? RuntimeTypeChecker::getRegistry();
 
         $res = InlineChecker::checkProperty(
             $copy,
             $objectOrClass,
             $propName,
             $file,
-            $registry ?? RuntimeTypeChecker::getRegistry()
+            $reg,
+            wrapCallables: false
         );
 
         if ($res instanceof ErrorMessage) {
             return $res;
+        }
+
+        if (Config::isInlineCallablesEnabled()) {
+            return InlineChecker::wrapMutatedPropertyLeaf(
+                $value,
+                $chain,
+                $copy,
+                $objectOrClass,
+                $propName,
+                $reg
+            );
         }
 
         return $value;
@@ -1386,6 +1414,41 @@ final class MemberAssignChecker
         }
 
         return false;
+    }
+
+    /**
+     * @param array{
+     *     isList: bool,
+     *     quoteKey: bool,
+     *     keyType: ?TypeNode,
+     *     valueType: ?TypeNode,
+     *     keyOp: int,
+     *     keyExtra: string|int|null,
+     *     valOp: int,
+     *     valExtra: string|int|null
+     * } $contract
+     */
+    private static function wrapPropertyElementCallableIfNeeded(
+        string $className,
+        string $propName,
+        mixed $key,
+        mixed $value,
+        array $contract,
+        ?TypeValidatorRegistry $registry
+    ): mixed {
+        if ($contract['valOp'] !== self::OP_FALLBACK || $contract['valueType'] === null || ! Config::isInlineCallablesEnabled()) {
+            return $value;
+        }
+
+        $keyStr = \is_string($key) ? $key : (\is_int($key) ? (string) $key : '');
+        $formattedKey = $key !== null ? ($contract['quoteKey'] ? "['{$keyStr}']" : "[{$keyStr}]") : '[]';
+
+        return InlineChecker::wrapValueCallables(
+            $contract['valueType'],
+            $value,
+            "Property {$className}::\${$propName}{$formattedKey}",
+            $registry ?? RuntimeTypeChecker::getRegistry()
+        );
     }
 
     /**
