@@ -24,6 +24,7 @@ use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeItemNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use TypePHP\Internal\Diagnostic\DebugLog;
@@ -180,6 +181,12 @@ final class TemplateSubstitutor
             $inner = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
 
             return $inner === $node->type ? $node : new ArrayTypeNode($inner);
+        }
+
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            $bound = self::substituteNode($node->bound, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
+
+            return $bound === $node->bound ? $node : new TemplateDeclarationTypeNode($node->name, $bound);
         }
 
         if ($node instanceof GenericTypeNode) {
@@ -538,16 +545,30 @@ final class TemplateSubstitutor
     ): TypeNode {
         $type = self::substituteNode($node->type, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         $changed = ($type !== $node->type);
+        $baseType = $type instanceof IdentifierTypeNode ? $type : $node->type;
+        $isClassStringMap = $baseType instanceof IdentifierTypeNode && strtolower($baseType->name) === 'class-string-map';
+
+        $argBound = $boundTemplates;
+        $argDeclared = $declaredTemplates;
         $genericTypes = [];
-        foreach ($node->genericTypes as $gt) {
-            $sub = self::substituteNode($gt, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
+
+        foreach ($node->genericTypes as $idx => $gt) {
+            if ($idx === 0 && $gt instanceof TemplateDeclarationTypeNode) {
+                $sub = self::substituteNode($gt, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
+                unset($argBound[$gt->name], $argDeclared[$gt->name]);
+            } elseif ($idx === 0 && $isClassStringMap && $gt instanceof IdentifierTypeNode) {
+                $sub = $gt;
+                unset($argBound[$gt->name], $argDeclared[$gt->name]);
+            } else {
+                $sub = self::substituteNode($gt, $argBound, $argDeclared, $visited, $recursiveMemo);
+            }
+
             if ($sub !== $gt) {
                 $changed = true;
             }
             $genericTypes[] = $sub;
         }
 
-        $baseType = $type instanceof IdentifierTypeNode ? $type : $node->type;
         if ($baseType instanceof IdentifierTypeNode && strtolower($baseType->name) === 'new' && isset($genericTypes[0])) {
             $resolvedNew = self::resolveNewType($genericTypes[0]);
             if ($resolvedNew !== null) {
@@ -559,11 +580,7 @@ final class TemplateSubstitutor
             return $node;
         }
 
-        return new GenericTypeNode(
-            $baseType,
-            $genericTypes,
-            $node->variances
-        );
+        return new GenericTypeNode($baseType, $genericTypes, $node->variances);
     }
 
     /**
@@ -590,10 +607,15 @@ final class TemplateSubstitutor
 
         $newUnsealed = null;
         if ($node->unsealedType !== null) {
+            $valBound = $boundTemplates;
+            $valDeclared = $declaredTemplates;
             $unsealedKey = $node->unsealedType->keyType !== null
                 ? self::substituteNode($node->unsealedType->keyType, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo)
                 : null;
-            $unsealedVal = self::substituteNode($node->unsealedType->valueType, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
+            if ($node->unsealedType->keyType instanceof TemplateDeclarationTypeNode) {
+                unset($valBound[$node->unsealedType->keyType->name], $valDeclared[$node->unsealedType->keyType->name]);
+            }
+            $unsealedVal = self::substituteNode($node->unsealedType->valueType, $valBound, $valDeclared, $visited, $recursiveMemo);
             $newUnsealed = new ArrayShapeUnsealedTypeNode($unsealedVal, $unsealedKey);
         }
 

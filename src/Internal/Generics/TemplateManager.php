@@ -26,6 +26,7 @@ use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeItemNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ThisTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
@@ -392,6 +393,7 @@ final class TemplateManager
             'list' => true,
             'non-empty-array' => true,
             'non-empty-list' => true,
+            'class-string-map' => true,
         ],
         'list' => [
             'list' => true,
@@ -404,9 +406,13 @@ final class TemplateManager
             'non-empty-array' => true,
             'non-empty-list' => true,
             'traversable' => true,
+            'class-string-map' => true,
         ],
         'traversable' => [
             'traversable' => true,
+        ],
+        'class-string-map' => [
+            'class-string-map' => true,
         ],
     ];
 
@@ -3225,10 +3231,23 @@ final class TemplateManager
                 return self::$intNode ??= new IdentifierTypeNode('int');
             }
 
+            if ($base === 'class-string-map') {
+                $first = $target->genericTypes[0] ?? null;
+                $bound = $first instanceof TemplateDeclarationTypeNode
+                    ? $first->bound
+                    : new IdentifierTypeNode('object');
+
+                return new GenericTypeNode(new IdentifierTypeNode('class-string'), [$bound]);
+            }
+
             if (\in_array($base, ['array', 'non-empty-array', 'iterable', 'traversable', 'generator', 'iterator'], true)) {
-                return \count($target->genericTypes) >= 2
-                    ? $target->genericTypes[0]
-                    : new IdentifierTypeNode('array-key');
+                if (\count($target->genericTypes) >= 2) {
+                    $k = $target->genericTypes[0];
+
+                    return $k instanceof TemplateDeclarationTypeNode ? $k->bound : $k;
+                }
+
+                return new IdentifierTypeNode('array-key');
             }
 
             return null;
@@ -3320,10 +3339,32 @@ final class TemplateManager
                 return $target->genericTypes[0] ?? (self::$mixedNode ??= new IdentifierTypeNode('mixed'));
             }
 
+            if ($base === 'class-string-map') {
+                $first = $target->genericTypes[0] ?? null;
+                $second = $target->genericTypes[1] ?? null;
+                if ($second === null) {
+                    return self::$mixedNode ??= new IdentifierTypeNode('mixed');
+                }
+                if ($first instanceof TemplateDeclarationTypeNode) {
+                    return TemplateSubstitutor::substitute($second, [$first->name => $first->bound]);
+                }
+                if ($first instanceof IdentifierTypeNode) {
+                    return TemplateSubstitutor::substitute($second, [$first->name => new IdentifierTypeNode('object')]);
+                }
+
+                return $second;
+            }
+
             if (\in_array($base, ['array', 'non-empty-array', 'iterable', 'traversable', 'generator', 'iterator'], true)) {
                 $count = \count($target->genericTypes);
                 if ($count >= 2) {
-                    return $target->genericTypes[1];
+                    $k = $target->genericTypes[0];
+                    $v = $target->genericTypes[1];
+                    if ($k instanceof TemplateDeclarationTypeNode) {
+                        return TemplateSubstitutor::substitute($v, [$k->name => $k->bound]);
+                    }
+
+                    return $v;
                 }
                 if ($count === 1) {
                     return $target->genericTypes[0];

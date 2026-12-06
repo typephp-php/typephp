@@ -13,11 +13,14 @@ use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\ConstTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
+use TypePHP\Internal\Checker\ConditionalChecker;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Util\ClassNameValidator;
 use WeakMap;
 
@@ -196,6 +199,40 @@ final class ArrayShapeValidator implements TypeValidatorInterface
         if ($compiled['unsealedValueType'] !== null) {
             $unsealedKeyType = $compiled['unsealedKeyType'];
             $unsealedValueType = $compiled['unsealedValueType'];
+
+            if ($unsealedKeyType instanceof TemplateDeclarationTypeNode) {
+                $tName = $unsealedKeyType->name;
+                $keyBound = $unsealedKeyType->bound;
+                $hasConditional = ConditionalChecker::containsConditional($unsealedValueType);
+
+                foreach ($value as $k => $v) {
+                    if (isset($knownKeys[$k])) {
+                        continue;
+                    }
+
+                    $err = $registry->validate($k, $keyBound, '');
+                    if ($err !== null) {
+                        return ErrorFactory::createError($context . " extra key '{$k}'" . $err->getMessage());
+                    }
+
+                    $keyLiteral = \is_int($k)
+                        ? new ConstTypeNode(new ConstExprIntegerNode((string) $k))
+                        : new ConstTypeNode(new ConstExprStringNode($k, ConstExprStringNode::SINGLE_QUOTED));
+
+                    $bindings = [$tName => $keyLiteral];
+                    $resolvedValType = TemplateSubstitutor::substitute($unsealedValueType, $bindings);
+                    if ($hasConditional || (! ($resolvedValType instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($resolvedValType))) {
+                        $resolvedValType = ConditionalChecker::resolve($resolvedValType, [], $bindings, $registry);
+                    }
+
+                    $err = $registry->validate($v, $resolvedValType, '', $isSensitive);
+                    if ($err !== null) {
+                        return ErrorFactory::createError($context . "['{$k}']" . $err->getMessage());
+                    }
+                }
+
+                return null;
+            }
 
             foreach ($value as $k => $v) {
                 if (isset($knownKeys[$k])) {

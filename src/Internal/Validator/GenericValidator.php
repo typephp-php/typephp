@@ -16,8 +16,10 @@ use PHPStan\PhpDocParser\Ast\Type\ConstTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
+use TypePHP\Internal\Checker\ConditionalChecker;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
@@ -46,6 +48,8 @@ final class GenericValidator implements TypeValidatorInterface
     private const KIND_OBJECT_GENERIC = 11;
     private const KIND_FLOAT_RANGE = 12;
     private const KIND_NEW_OBJECT = 13;
+    private const KIND_CLASS_STRING_MAP = 14;
+    private const KIND_DEPENDENT_ARRAY = 15;
 
     private const BUILTIN_GENERICS = [
         'int' => true,
@@ -66,6 +70,7 @@ final class GenericValidator implements TypeValidatorInterface
         'value-of' => true,
         'int-mask' => true,
         'int-mask-of' => true,
+        'class-string-map' => true,
         'new' => true,
     ];
 
@@ -191,6 +196,20 @@ final class GenericValidator implements TypeValidatorInterface
             return $this->validateArrayWithPlan($value, $plan, $context, $registry, $isSensitive);
         }
 
+        if ($kind === self::KIND_CLASS_STRING_MAP) {
+            /** @var array{templateName: ?string, keyContract: GenericTypeNode, valNode: ?TypeNode, isIdentityValue: bool, valHasConditional: bool} $plan */
+            $plan = $compiled[1];
+
+            return $this->validateClassStringMap($value, $plan, $context, $registry, $isSensitive);
+        }
+
+        if ($kind === self::KIND_DEPENDENT_ARRAY) {
+            /** @var array{requireNonEmpty: bool, baseName: string, templateName: string, keyBound: TypeNode, valNode: TypeNode, valHasConditional: bool} $plan */
+            $plan = $compiled[1];
+
+            return $this->validateDependentArray($value, $plan, $context, $registry, $isSensitive);
+        }
+
         if ($kind === self::KIND_INT_RANGE) {
             if (! \is_int($value)) {
                 return ErrorFactory::createError($context . ' must be of type int, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
@@ -312,8 +331,13 @@ final class GenericValidator implements TypeValidatorInterface
         return match ($baseType) {
             'list' => [self::KIND_LIST, $node->genericTypes[0] ?? null],
             'non-empty-list', 'non-empty-array-list' => [self::KIND_NON_EMPTY_LIST, $node->genericTypes[0] ?? null],
-            'array', 'iterable', 'traversable', 'generator', 'iterator' => [self::KIND_ARRAY, $this->compileArrayPlan($node, $typeName, false)],
-            'non-empty-array' => [self::KIND_NON_EMPTY_ARRAY, $this->compileArrayPlan($node, $typeName, true)],
+            'class-string-map' => [self::KIND_CLASS_STRING_MAP, $this->compileClassStringMapPlan($node)],
+            'array', 'iterable', 'traversable', 'generator', 'iterator' => isset($node->genericTypes[0], $node->genericTypes[1]) && $node->genericTypes[0] instanceof TemplateDeclarationTypeNode
+                ? [self::KIND_DEPENDENT_ARRAY, $this->compileDependentArrayPlan($node, $typeName, false)]
+                : [self::KIND_ARRAY, $this->compileArrayPlan($node, $typeName, false)],
+            'non-empty-array' => isset($node->genericTypes[0], $node->genericTypes[1]) && $node->genericTypes[0] instanceof TemplateDeclarationTypeNode
+                ? [self::KIND_DEPENDENT_ARRAY, $this->compileDependentArrayPlan($node, $typeName, true)]
+                : [self::KIND_NON_EMPTY_ARRAY, $this->compileArrayPlan($node, $typeName, true)],
             'int', 'integer' => [
                 self::KIND_INT_RANGE,
                 [
@@ -1424,5 +1448,236 @@ final class GenericValidator implements TypeValidatorInterface
         }
 
         return self::$constantCache[$cacheKey];
+    }
+
+    /**
+     * @return array{
+     *     templateName: ?string,
+     *     keyContract: GenericTypeNode,
+     *     valNode: ?TypeNode,
+     *     isIdentityValue: bool,
+     *     valHasConditional: bool
+     * }
+     */
+    private function compileClassStringMapPlan(GenericTypeNode $node): array
+    {
+        $keyArg = $node->genericTypes[0] ?? null;
+        $valNode = $node->genericTypes[1] ?? null;
+
+        $templateName = null;
+        $classBound = new IdentifierTypeNode('object');
+
+        if ($keyArg instanceof TemplateDeclarationTypeNode) {
+            $templateName = $keyArg->name;
+            $classBound = $keyArg->bound;
+        } elseif ($keyArg instanceof IdentifierTypeNode) {
+            $templateName = $keyArg->name;
+        }
+
+        $keyContract = new GenericTypeNode(new IdentifierTypeNode('class-string'), [$classBound]);
+        $isIdentityValue = $templateName !== null
+            && $valNode instanceof IdentifierTypeNode
+            && $valNode->name === $templateName;
+
+        return [
+            'templateName' => $templateName,
+            'keyContract' => $keyContract,
+            'valNode' => $valNode,
+            'isIdentityValue' => $isIdentityValue,
+            'valHasConditional' => $valNode !== null && ConditionalChecker::containsConditional($valNode),
+        ];
+    }
+
+    /**
+     * @return array{
+     *     requireNonEmpty: bool,
+     *     baseName: string,
+     *     templateName: string,
+     *     keyBound: TypeNode,
+     *     valNode: TypeNode,
+     *     valHasConditional: bool
+     * }
+     */
+    private function compileDependentArrayPlan(GenericTypeNode $node, string $baseName, bool $requireNonEmpty): array
+    {
+        /** @var TemplateDeclarationTypeNode $keyDecl */
+        $keyDecl = $node->genericTypes[0];
+        /** @var TypeNode $valNode */
+        $valNode = $node->genericTypes[1];
+
+        return [
+            'requireNonEmpty' => $requireNonEmpty,
+            'baseName' => $baseName,
+            'templateName' => $keyDecl->name,
+            'keyBound' => $keyDecl->bound,
+            'valNode' => $valNode,
+            'valHasConditional' => ConditionalChecker::containsConditional($valNode),
+        ];
+    }
+
+    /**
+     * @param array{
+     *     templateName: ?string,
+     *     keyContract: GenericTypeNode,
+     *     valNode: ?TypeNode,
+     *     isIdentityValue: bool,
+     *     valHasConditional: bool
+     * } $plan
+     */
+    private function validateClassStringMap(
+        mixed $value,
+        array $plan,
+        string $context,
+        TypeValidatorRegistry $registry,
+        bool $isSensitive = false
+    ): ?ErrorMessage {
+        if (! \is_array($value)) {
+            return ErrorFactory::createError($context . ' must be of type class-string-map, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
+        }
+
+        $count = \count($value);
+        if ($count === 0) {
+            return null;
+        }
+
+        $entries = $value;
+        if ($count > Config::HYBRID_SAMPLE_THRESHOLD && RuntimeTypeChecker::$arrayValidationHybrid) {
+            $keys = array_keys($value);
+            $sampleKeys = [$keys[0], $keys[$count - 1]];
+            $samplesToTake = min(3, $count - 2);
+            for ($i = 0; $i < $samplesToTake; $i++) {
+                $sampleKeys[] = $keys[mt_rand(1, $count - 2)];
+            }
+            $entries = [];
+            foreach ($sampleKeys as $sk) {
+                $entries[$sk] = $value[$sk];
+            }
+        }
+
+        $keyContract = $plan['keyContract'];
+        $templateName = $plan['templateName'];
+        $valNode = $plan['valNode'];
+        $isIdentityValue = $plan['isIdentityValue'];
+        $valHasConditional = $plan['valHasConditional'];
+
+        foreach ($entries as $k => $v) {
+            $keyErr = $this->validateClassString($k, $keyContract, '', $isSensitive);
+            if ($keyErr !== null) {
+                return ErrorFactory::createError($context . ' key' . $keyErr->getMessage());
+            }
+
+            if (! \is_string($k) || $valNode === null) {
+                continue;
+            }
+
+            $fqcn = ltrim($k, '\\');
+
+            if ($isIdentityValue) {
+                if (! \is_object($v) || ! ($v instanceof $fqcn)) {
+                    return ErrorFactory::createError($context . "['" . $k . "'] must be of type " . $fqcn . ', ' . TypeFormatter::formatGivenValue($v, $isSensitive) . ' given');
+                }
+
+                continue;
+            }
+
+            if ($templateName !== null) {
+                $keyClassNode = new IdentifierTypeNode($fqcn);
+                $keyClassNode->setAttribute('typephp_resolved', true);
+                $bindings = [$templateName => $keyClassNode];
+                $resolvedValType = TemplateSubstitutor::substitute($valNode, $bindings);
+
+                if ($valHasConditional || (! ($resolvedValType instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($resolvedValType))) {
+                    $resolvedValType = ConditionalChecker::resolve($resolvedValType, [], $bindings, $registry);
+                }
+            } else {
+                $resolvedValType = $valNode;
+            }
+
+            $valErr = $registry->validate($v, $resolvedValType, '', $isSensitive);
+            if ($valErr !== null) {
+                return ErrorFactory::createError($context . "['" . $k . "']" . $valErr->getMessage());
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array{
+     *     requireNonEmpty: bool,
+     *     baseName: string,
+     *     templateName: string,
+     *     keyBound: TypeNode,
+     *     valNode: TypeNode,
+     *     valHasConditional: bool
+     * } $plan
+     */
+    private function validateDependentArray(
+        mixed $value,
+        array $plan,
+        string $context,
+        TypeValidatorRegistry $registry,
+        bool $isSensitive = false
+    ): ?ErrorMessage {
+        if (! \is_array($value) && ! ($value instanceof \Traversable)) {
+            return ErrorFactory::createError($context . ' must be of type ' . $plan['baseName'] . ', ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
+        }
+
+        if (! \is_array($value)) {
+            return null;
+        }
+
+        $count = \count($value);
+        if ($plan['requireNonEmpty'] && $count === 0) {
+            return ErrorFactory::createError($context . ' must be a non-empty array, empty array given');
+        }
+
+        if ($count === 0) {
+            return null;
+        }
+
+        $entries = $value;
+        if ($count > Config::HYBRID_SAMPLE_THRESHOLD && RuntimeTypeChecker::$arrayValidationHybrid) {
+            $keys = array_keys($value);
+            $sampleKeys = [$keys[0], $keys[$count - 1]];
+            $samplesToTake = min(3, $count - 2);
+            for ($i = 0; $i < $samplesToTake; $i++) {
+                $sampleKeys[] = $keys[mt_rand(1, $count - 2)];
+            }
+            $entries = [];
+            foreach ($sampleKeys as $sk) {
+                $entries[$sk] = $value[$sk];
+            }
+        }
+
+        $templateName = $plan['templateName'];
+        $keyBound = $plan['keyBound'];
+        $valNode = $plan['valNode'];
+        $valHasConditional = $plan['valHasConditional'];
+
+        foreach ($entries as $k => $v) {
+            $keyErr = $registry->validate($k, $keyBound, '');
+            if ($keyErr !== null) {
+                return ErrorFactory::createError($context . ' key' . $keyErr->getMessage());
+            }
+
+            $keyLiteralNode = \is_int($k)
+                ? new ConstTypeNode(new ConstExprIntegerNode((string) $k))
+                : new ConstTypeNode(new ConstExprStringNode($k, ConstExprStringNode::SINGLE_QUOTED));
+
+            $bindings = [$templateName => $keyLiteralNode];
+            $resolvedValType = TemplateSubstitutor::substitute($valNode, $bindings);
+
+            if ($valHasConditional || (! ($resolvedValType instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($resolvedValType))) {
+                $resolvedValType = ConditionalChecker::resolve($resolvedValType, [], $bindings, $registry);
+            }
+
+            $valErr = $registry->validate($v, $resolvedValType, '', $isSensitive);
+            if ($valErr !== null) {
+                return ErrorFactory::createError($context . "['" . $k . "']" . $valErr->getMessage());
+            }
+        }
+
+        return null;
     }
 }

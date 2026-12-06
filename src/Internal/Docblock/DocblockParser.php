@@ -21,6 +21,7 @@ use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeItemNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use TypePHP\Internal\Checker\ConditionalChecker;
@@ -215,12 +216,36 @@ final class DocblockParser
             return isset($templateNames[$node->name]);
         }
 
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            return self::typeReferencesTemplate($node->bound, $templateNames);
+        }
+
         if ($node instanceof GenericTypeNode) {
             if (isset($templateNames[(string) $node->type])) {
                 return true;
             }
-            foreach ($node->genericTypes as $gt) {
-                if (self::typeReferencesTemplate($gt, $templateNames)) {
+
+            $isClassStringMap = $node->type instanceof IdentifierTypeNode
+                && strtolower($node->type->name) === 'class-string-map';
+            $argTemplates = $templateNames;
+
+            foreach ($node->genericTypes as $idx => $gt) {
+                if ($idx === 0 && $gt instanceof TemplateDeclarationTypeNode) {
+                    if (self::typeReferencesTemplate($gt->bound, $templateNames)) {
+                        return true;
+                    }
+                    unset($argTemplates[$gt->name]);
+
+                    continue;
+                }
+
+                if ($idx === 0 && $isClassStringMap && $gt instanceof IdentifierTypeNode) {
+                    unset($argTemplates[$gt->name]);
+
+                    continue;
+                }
+
+                if (self::typeReferencesTemplate($gt, $argTemplates)) {
                     return true;
                 }
             }
@@ -264,11 +289,17 @@ final class DocblockParser
             }
 
             if ($node->unsealedType !== null) {
-                if ($node->unsealedType->keyType !== null && self::typeReferencesTemplate($node->unsealedType->keyType, $templateNames)) {
-                    return true;
+                $valTemplates = $templateNames;
+                if ($node->unsealedType->keyType !== null) {
+                    if (self::typeReferencesTemplate($node->unsealedType->keyType, $templateNames)) {
+                        return true;
+                    }
+                    if ($node->unsealedType->keyType instanceof TemplateDeclarationTypeNode) {
+                        unset($valTemplates[$node->unsealedType->keyType->name]);
+                    }
                 }
 
-                return self::typeReferencesTemplate($node->unsealedType->valueType, $templateNames);
+                return self::typeReferencesTemplate($node->unsealedType->valueType, $valTemplates);
             }
 
             return false;
@@ -2023,6 +2054,12 @@ final class DocblockParser
             return $node;
         }
 
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            self::bindRecursiveAliases($node->bound, $aliases);
+
+            return $node;
+        }
+
         if ($node instanceof GenericTypeNode) {
             self::bindRecursiveAliases($node->type, $aliases);
             foreach ($node->genericTypes as $gt) {
@@ -2198,25 +2235,53 @@ final class DocblockParser
             return new ArrayTypeNode(self::substituteAliasesInternal($node->type, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth));
         }
 
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            $bound = self::substituteAliasesInternal($node->bound, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
+
+            return $bound === $node->bound ? $node : new TemplateDeclarationTypeNode($node->name, $bound);
+        }
+
         if ($node instanceof GenericTypeNode) {
-            $genericTypes = [];
-            foreach ($node->genericTypes as $gt) {
-                $genericTypes[] = self::substituteAliasesInternal($gt, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
+            $isGenericAliasCall = $node->type instanceof IdentifierTypeNode
+                && isset($aliases[$node->type->name])
+                && $aliases[$node->type->name] instanceof GenericTypeAlias;
+
+            if ($isGenericAliasCall) {
+                /** @var IdentifierTypeNode $aliasIdent */
+                $aliasIdent = $node->type;
+                /** @var GenericTypeAlias $entry */
+                $entry = $aliases[$aliasIdent->name];
+                $genericTypes = [];
+                foreach ($node->genericTypes as $gt) {
+                    $genericTypes[] = self::substituteAliasesInternal($gt, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
+                }
+
+                return self::expandGenericAlias(
+                    $aliasIdent->name,
+                    $entry,
+                    $genericTypes,
+                    $aliases,
+                    $visited,
+                    $hasRecursivePlaceholder,
+                    $resolverContext,
+                    $genericDepth
+                );
             }
 
-            if ($node->type instanceof IdentifierTypeNode && isset($aliases[$node->type->name])) {
-                $entry = $aliases[$node->type->name];
-                if ($entry instanceof GenericTypeAlias) {
-                    return self::expandGenericAlias(
-                        $node->type->name,
-                        $entry,
-                        $genericTypes,
-                        $aliases,
-                        $visited,
-                        $hasRecursivePlaceholder,
-                        $resolverContext,
-                        $genericDepth
-                    );
+            $isClassStringMap = $node->type instanceof IdentifierTypeNode
+                && strtolower($node->type->name) === 'class-string-map';
+            $argAliases = $aliases;
+            $genericTypes = [];
+
+            foreach ($node->genericTypes as $idx => $gt) {
+                if ($idx === 0 && $gt instanceof TemplateDeclarationTypeNode) {
+                    $genericTypes[] = self::substituteAliasesInternal($gt, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
+                    unset($argAliases[$gt->name]);
+                } elseif ($idx === 0 && $isClassStringMap && $gt instanceof IdentifierTypeNode) {
+                    $genericTypes[] = $gt;
+                    unset($argAliases[$gt->name]);
+                } else {
+                    $genericTypes[] = self::substituteAliasesInternal($gt, $argAliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
                 }
             }
 
@@ -2281,10 +2346,14 @@ final class DocblockParser
 
             $newUnsealed = null;
             if ($node->unsealedType !== null) {
+                $valAliases = $aliases;
                 $unsealedKey = $node->unsealedType->keyType !== null
                     ? self::substituteAliasesInternal($node->unsealedType->keyType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth)
                     : null;
-                $unsealedVal = self::substituteAliasesInternal($node->unsealedType->valueType, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
+                if ($node->unsealedType->keyType instanceof TemplateDeclarationTypeNode) {
+                    unset($valAliases[$node->unsealedType->keyType->name]);
+                }
+                $unsealedVal = self::substituteAliasesInternal($node->unsealedType->valueType, $valAliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
                 $newUnsealed = new ArrayShapeUnsealedTypeNode($unsealedVal, $unsealedKey);
             }
 
@@ -2488,6 +2557,10 @@ final class DocblockParser
 
         if ($node instanceof ArrayTypeNode || $node instanceof NullableTypeNode) {
             return self::isConcreteTypeForBoundCheck($node->type);
+        }
+
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            return self::isConcreteTypeForBoundCheck($node->bound);
         }
 
         if ($node instanceof GenericTypeNode) {
