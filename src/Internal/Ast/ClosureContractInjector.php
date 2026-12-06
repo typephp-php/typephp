@@ -236,6 +236,7 @@ final class ClosureContractInjector
             return;
         }
 
+        $originalExpr = $node->expr;
         $descVar = new Node\Expr\Variable('_typephpClosureDesc');
         $innerDescExpr = $hasParam ? $descVar : $descriptorAst;
         $bodyExpr = $node->expr;
@@ -309,7 +310,10 @@ final class ClosureContractInjector
                         : $assign;
                 }
 
-                if (FunctionContractInjector::isIterableCandidate($param, $pTypeNode, $effectiveTemplates)) {
+                if (
+                    FunctionContractInjector::isIterableCandidate($param, $pTypeNode, $effectiveTemplates)
+                    && FunctionContractInjector::isIterableProxySafe([new Node\Stmt\Expression($originalExpr)], $pName)
+                ) {
                     $assign = new Node\Expr\Assign(
                         new Node\Expr\Variable($pName),
                         new Node\Expr\FuncCall(
@@ -418,7 +422,8 @@ final class ClosureContractInjector
                 $thisArg,
                 $needsReturnVars,
                 $resolvedParamTypes,
-                $effectiveTemplates
+                $effectiveTemplates,
+                $node->stmts
             );
         }
 
@@ -480,6 +485,7 @@ final class ClosureContractInjector
      * @param array<Node\Param> $params
      * @param array<string, TypeNode> $resolvedParamTypes
      * @param array<string, TemplateTagValueNode> $effectiveTemplates
+     * @param array<Node\Stmt> $bodyStmts
      *
      * @return list<Node\Stmt>
      */
@@ -490,7 +496,8 @@ final class ClosureContractInjector
         Node\Expr $thisArg,
         bool $needsReturnVars,
         array $resolvedParamTypes,
-        array $effectiveTemplates
+        array $effectiveTemplates,
+        array $bodyStmts = []
     ): array {
         $stmts = [];
         $argsArray = self::buildArgsArray($params);
@@ -547,7 +554,10 @@ final class ClosureContractInjector
                 );
             }
 
-            if (FunctionContractInjector::isIterableCandidate($param, $pTypeNode, $effectiveTemplates)) {
+            if (
+                FunctionContractInjector::isIterableCandidate($param, $pTypeNode, $effectiveTemplates)
+                && ($bodyStmts === [] || FunctionContractInjector::isIterableProxySafe($bodyStmts, $pName))
+            ) {
                 $stmts[] = self::buildClosureParamWrapperStmt(
                     $closureKey,
                     $descVar,

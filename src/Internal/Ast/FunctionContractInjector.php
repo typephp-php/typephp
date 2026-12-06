@@ -248,7 +248,8 @@ final class FunctionContractInjector
                 $useDynamicMethodKey,
                 $resolvedParamTypes,
                 $effectiveTemplates,
-                $isTrait
+                $isTrait,
+                $node->stmts ?? []
             );
         }
 
@@ -828,21 +829,17 @@ final class FunctionContractInjector
         );
 
         if ($isTrait) {
-            $hasTraitAliasesFetch = new Node\Expr\StaticPropertyFetch(
+            $aliasedOriginFetch = new Node\Expr\StaticPropertyFetch(
                 new Node\Name\FullyQualified('TypePHP\Internal\Resolver\HierarchyResolver'),
-                'hasTraitAliasesCache'
+                'aliasedOriginKeyCache'
             );
-            $hasTraitAliasesFetch->setAttribute('typephp_checked', true);
+            $aliasedOriginFetch->setAttribute('typephp_checked', true);
 
-            $hasTraitAliasesCheck = new Node\Expr\BinaryOp\Coalesce(
-                new Node\Expr\ArrayDimFetch(
-                    $hasTraitAliasesFetch,
-                    new Node\Expr\ClassConstFetch(new Node\Name('static'), 'class')
-                ),
-                new Node\Expr\ConstFetch(new Node\Name('true'))
-            );
+            $isAliasedOriginCheck = new Node\Expr\Isset_([
+                new Node\Expr\ArrayDimFetch($aliasedOriginFetch, $cacheKeyExpr),
+            ]);
 
-            $cond = new Node\Expr\BinaryOp\BooleanOr($cond, $hasTraitAliasesCheck);
+            $cond = new Node\Expr\BinaryOp\BooleanOr($cond, $isAliasedOriginCheck);
         }
 
         $ifStmt = new Node\Stmt\If_(
@@ -887,23 +884,19 @@ final class FunctionContractInjector
         $cacheHitExpr = new Node\Expr\Isset_([new Node\Expr\ArrayDimFetch($noReturnFetch, $cacheKeyExpr)]);
 
         if ($isTrait) {
-            $hasTraitAliasesFetch = new Node\Expr\StaticPropertyFetch(
+            $aliasedOriginFetch = new Node\Expr\StaticPropertyFetch(
                 new Node\Name\FullyQualified('TypePHP\Internal\Resolver\HierarchyResolver'),
-                'hasTraitAliasesCache'
+                'aliasedOriginKeyCache'
             );
-            $hasTraitAliasesFetch->setAttribute('typephp_checked', true);
+            $aliasedOriginFetch->setAttribute('typephp_checked', true);
 
-            $noTraitAliasesExpr = new Node\Expr\BooleanNot(
-                new Node\Expr\BinaryOp\Coalesce(
-                    new Node\Expr\ArrayDimFetch(
-                        $hasTraitAliasesFetch,
-                        new Node\Expr\ClassConstFetch(new Node\Name('static'), 'class')
-                    ),
-                    new Node\Expr\ConstFetch(new Node\Name('true'))
-                )
+            $noAliasedOriginExpr = new Node\Expr\BooleanNot(
+                new Node\Expr\Isset_([
+                    new Node\Expr\ArrayDimFetch($aliasedOriginFetch, $cacheKeyExpr),
+                ])
             );
 
-            $cacheHitExpr = new Node\Expr\BinaryOp\BooleanAnd($cacheHitExpr, $noTraitAliasesExpr);
+            $cacheHitExpr = new Node\Expr\BinaryOp\BooleanAnd($cacheHitExpr, $noAliasedOriginExpr);
         }
 
         $fastSkipCond = new Node\Expr\BinaryOp\BooleanOr(
@@ -1063,6 +1056,7 @@ final class FunctionContractInjector
      * @param array<Node\Param> $params
      * @param array<string, TypeNode> $resolvedParamTypes
      * @param array<string, TemplateTagValueNode> $effectiveTemplates
+     * @param array<Node\Stmt> $bodyStmts
      *
      * @return array<Node\Stmt>
      */
@@ -1074,11 +1068,12 @@ final class FunctionContractInjector
         bool $useDynamicMethodKey = false,
         array $resolvedParamTypes = [],
         array $effectiveTemplates = [],
-        bool $isTrait = false
+        bool $isTrait = false,
+        array $bodyStmts = []
     ): array {
         $setupScopeStmts = self::buildSetupScopeStmt($params, $thisArg, $needsReturnVars, $useDynamicMethodKey, $isTrait);
-        $callableWrappers = self::buildParamWrappers($params, $thisArg, [self::class, 'isCallableCandidate'], 'wrapCallable', $isReadonlyClass, $resolvedParamTypes, $effectiveTemplates);
-        $iterableWrappers = self::buildParamWrappers($params, $thisArg, [self::class, 'isIterableCandidate'], 'wrapIterable', $isReadonlyClass, $resolvedParamTypes, $effectiveTemplates);
+        $callableWrappers = self::buildParamWrappers($params, $thisArg, [self::class, 'isCallableCandidate'], 'wrapCallable', $isReadonlyClass, $resolvedParamTypes, $effectiveTemplates, $bodyStmts);
+        $iterableWrappers = self::buildParamWrappers($params, $thisArg, [self::class, 'isIterableCandidate'], 'wrapIterable', $isReadonlyClass, $resolvedParamTypes, $effectiveTemplates, $bodyStmts);
 
         return [...$setupScopeStmts, ...$callableWrappers, ...$iterableWrappers];
     }
@@ -1166,21 +1161,17 @@ final class FunctionContractInjector
         $combinedCondition = new Node\Expr\BinaryOp\BooleanOr($noParamCacheCheck, $hasTemplatesCheck);
 
         if ($isTrait) {
-            $hasTraitAliasesFetch = new Node\Expr\StaticPropertyFetch(
+            $aliasedOriginFetch = new Node\Expr\StaticPropertyFetch(
                 new Node\Name\FullyQualified('TypePHP\Internal\Resolver\HierarchyResolver'),
-                'hasTraitAliasesCache'
+                'aliasedOriginKeyCache'
             );
-            $hasTraitAliasesFetch->setAttribute('typephp_checked', true);
+            $aliasedOriginFetch->setAttribute('typephp_checked', true);
 
-            $hasTraitAliasesCheck = new Node\Expr\BinaryOp\Coalesce(
-                new Node\Expr\ArrayDimFetch(
-                    $hasTraitAliasesFetch,
-                    new Node\Expr\ClassConstFetch(new Node\Name('static'), 'class')
-                ),
-                new Node\Expr\ConstFetch(new Node\Name('true'))
-            );
+            $isAliasedOriginCheck = new Node\Expr\Isset_([
+                new Node\Expr\ArrayDimFetch($aliasedOriginFetch, $cacheKeyExpr),
+            ]);
 
-            $combinedCondition = new Node\Expr\BinaryOp\BooleanOr($combinedCondition, $hasTraitAliasesCheck);
+            $combinedCondition = new Node\Expr\BinaryOp\BooleanOr($combinedCondition, $isAliasedOriginCheck);
         }
 
         $checkIfStmt = new Node\Stmt\If_(
@@ -1320,6 +1311,7 @@ final class FunctionContractInjector
      * @param callable(Node\Param, ?TypeNode, array<string, TemplateTagValueNode>): bool $predicate
      * @param array<string, TypeNode> $resolvedParamTypes
      * @param array<string, TemplateTagValueNode> $effectiveTemplates
+     * @param array<Node\Stmt> $fnBodyStmts
      *
      * @return array<Node\Stmt>
      */
@@ -1330,13 +1322,18 @@ final class FunctionContractInjector
         string $wrapperMethod,
         bool $isReadonlyClass = false,
         array $resolvedParamTypes = [],
-        array $effectiveTemplates = []
+        array $effectiveTemplates = [],
+        array $fnBodyStmts = []
     ): array {
         $wrappers = [];
 
         foreach ($params as $param) {
             $paramName = $param->var instanceof Node\Expr\Variable && \is_string($param->var->name) ? $param->var->name : '';
             if ($paramName === '') {
+                continue;
+            }
+
+            if ($wrapperMethod === 'wrapIterable' && $fnBodyStmts !== [] && ! self::isIterableProxySafe($fnBodyStmts, $paramName)) {
                 continue;
             }
 
@@ -1401,6 +1398,149 @@ final class FunctionContractInjector
         }
 
         return $wrappers;
+    }
+
+    /**
+     * Determines whether replacing an iterable parameter with IteratorProxy preserves runtime
+     * transparency (never breaks instanceof, array/property access, reflection, or Copy-on-Write delegation).
+     *
+     * @param array<Node\Stmt> $stmts
+     */
+    public static function isIterableProxySafe(array $stmts, string $paramName): bool
+    {
+        if ($stmts === []) {
+            return true;
+        }
+
+        $visitor = new class ($paramName) extends NodeVisitorAbstract {
+            private const PROXY_SAFE_INTERFACES = [
+                'traversable' => true,
+                'iterator' => true,
+                'outeriterator' => true,
+                'countable' => true,
+            ];
+
+            private const IDENTITY_INSPECTION_FUNCTIONS = [
+                'is_a' => true,
+                'is_subclass_of' => true,
+                'get_class' => true,
+                'get_debug_type' => true,
+                'method_exists' => true,
+                'property_exists' => true,
+                'spl_object_id' => true,
+                'spl_object_hash' => true,
+                'class_implements' => true,
+                'class_parents' => true,
+                'class_uses' => true,
+            ];
+
+            private const DIRECT_ITERATION_FUNCTIONS = [
+                'iterator_to_array' => true,
+                'iterator_count' => true,
+                'iterator_apply' => true,
+            ];
+
+            public bool $unsafe = false;
+
+            public bool $hasDirectIteration = false;
+
+            public bool $isPassedToCall = false;
+
+            public function __construct(private string $paramName)
+            {
+            }
+
+            public function enterNode(Node $n): ?int
+            {
+                if ($this->unsafe) {
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                if ($n instanceof Node\Stmt\Function_ || $n instanceof Node\Stmt\ClassMethod || $n instanceof Node\Stmt\Class_) {
+                    return NodeTraverser::DONT_TRAVERSE_CHILDREN;
+                }
+
+                if ($n instanceof Node\Expr\Closure || $n instanceof Node\Expr\ArrowFunction) {
+                    foreach ($n->params as $p) {
+                        if ($p->var instanceof Node\Expr\Variable && $p->var->name === $this->paramName) {
+                            return NodeTraverser::DONT_TRAVERSE_CHILDREN;
+                        }
+                    }
+
+                    return null;
+                }
+
+                if ($n instanceof Node\Expr\Instanceof_ && $this->isTargetVar($n->expr)) {
+                    if ($n->class instanceof Node\Name) {
+                        $lower = strtolower($n->class->getLast());
+                        if (! isset(self::PROXY_SAFE_INTERFACES[$lower])) {
+                            $this->unsafe = true;
+
+                            return NodeTraverser::STOP_TRAVERSAL;
+                        }
+                    } else {
+                        $this->unsafe = true;
+
+                        return NodeTraverser::STOP_TRAVERSAL;
+                    }
+                } elseif (
+                    ($n instanceof Node\Expr\PropertyFetch || $n instanceof Node\Expr\NullsafePropertyFetch || $n instanceof Node\Expr\ArrayDimFetch)
+                    && $this->isTargetVar($n->var)
+                ) {
+                    $this->unsafe = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                } elseif ($n instanceof Node\Expr\AssignRef && ($this->isTargetVar($n->var) || $this->isTargetVar($n->expr))) {
+                    $this->unsafe = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                } elseif ($n instanceof Node\Stmt\Foreach_ && $this->isTargetVar($n->expr)) {
+                    $this->hasDirectIteration = true;
+                } elseif ($n instanceof Node\Expr\YieldFrom && $this->isTargetVar($n->expr)) {
+                    $this->hasDirectIteration = true;
+                } elseif ($n instanceof Node\Expr\CallLike && ! $n->isFirstClassCallable()) {
+                    $hasTargetArg = false;
+                    foreach ($n->getArgs() as $arg) {
+                        if ($this->isTargetVar($arg->value)) {
+                            $hasTargetArg = true;
+
+                            break;
+                        }
+                    }
+
+                    if ($hasTargetArg) {
+                        if ($n instanceof Node\Expr\FuncCall && $n->name instanceof Node\Name) {
+                            $funcLower = strtolower($n->name->getLast());
+                            if (isset(self::IDENTITY_INSPECTION_FUNCTIONS[$funcLower])) {
+                                $this->unsafe = true;
+
+                                return NodeTraverser::STOP_TRAVERSAL;
+                            }
+                            if (isset(self::DIRECT_ITERATION_FUNCTIONS[$funcLower])) {
+                                $this->hasDirectIteration = true;
+
+                                return null;
+                            }
+                        }
+
+                        $this->isPassedToCall = true;
+                    }
+                }
+
+                return null;
+            }
+
+            private function isTargetVar(Node $node): bool
+            {
+                return $node instanceof Node\Expr\Variable && $node->name === $this->paramName;
+            }
+        };
+
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $traverser->traverse($stmts);
+
+        return ! $visitor->unsafe && ($visitor->hasDirectIteration || ! $visitor->isPassedToCall);
     }
 
     public static function paramMayBeNull(Node\Param $param): bool

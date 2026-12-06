@@ -44,6 +44,14 @@ final class HierarchyResolver
     public static array $hasTraitAliasesCache = [];
 
     /**
+     * O(1) lookup set of "ClassName::originMethodName" keys for trait methods targeted
+     * by a trait alias on ClassName (or any parent class).
+     *
+     * @var array<string, true>
+     */
+    public static array $aliasedOriginKeyCache = [];
+
+    /**
      * Cache for 4-way class/interface/trait/enum existence checks.
      * Avoids repeated existence checks for the same class name.
      *
@@ -60,6 +68,7 @@ final class HierarchyResolver
         self::$classHierarchyCache = [];
         self::$traitAliasCache = [];
         self::$hasTraitAliasesCache = [];
+        self::$aliasedOriginKeyCache = [];
         self::$classExistsCache = [];
     }
 
@@ -125,6 +134,12 @@ final class HierarchyResolver
             }
 
             self::$hasTraitAliasesCache[$className] = ($aliases !== []);
+            foreach ($aliases as $target) {
+                if (str_contains($target, '::')) {
+                    $origMethod = explode('::', $target, 2)[1];
+                    self::$aliasedOriginKeyCache[$className . '::' . $origMethod] = true;
+                }
+            }
 
             return self::$traitAliasCache[$className] = $aliases;
         } catch (\Throwable $e) {
