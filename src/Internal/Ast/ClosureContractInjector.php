@@ -134,7 +134,9 @@ final class ClosureContractInjector
                 $returnTypeNode,
                 $hasReturn,
                 $resolvedParamTypes,
-                $effectiveTemplates
+                $effectiveTemplates,
+                $currentFile,
+                $currentNamespace
             )
         ) {
             $hasParam = false;

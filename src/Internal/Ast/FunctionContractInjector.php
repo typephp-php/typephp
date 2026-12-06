@@ -225,7 +225,9 @@ final class FunctionContractInjector
                 $returnTypeNode,
                 $hasReturn,
                 $resolvedParamTypes,
-                $effectiveTemplates
+                $effectiveTemplates,
+                $currentFile,
+                $currentNamespace
             )
         ) {
             $hasParam = false;
@@ -311,7 +313,9 @@ final class FunctionContractInjector
         ?TypeNode $returnTypeNode,
         bool $hasReturn,
         array $resolvedParamTypes = [],
-        array $effectiveTemplates = []
+        array $effectiveTemplates = [],
+        string $currentFile = '',
+        ?string $currentNamespace = null
     ): bool {
         if (! Config::isEliminateStaticallyProvenChecksEnabled()) {
             return false;
@@ -364,7 +368,7 @@ final class FunctionContractInjector
                 return false;
             }
 
-            if (! self::nativeParamSatisfiesDocType($param->type, $docType)) {
+            if (! self::nativeParamSatisfiesDocType($param->type, $docType, $effectiveTemplates, $currentFile, $currentNamespace)) {
                 return false;
             }
         }
@@ -405,9 +409,15 @@ final class FunctionContractInjector
         return false;
     }
 
+    /**
+     * @param array<string, TemplateTagValueNode> $effectiveTemplates
+     */
     private static function nativeParamSatisfiesDocType(
         Node\Identifier|Node\Name|Node\ComplexType|null $nativeType,
-        TypeNode $docType
+        TypeNode $docType,
+        array $effectiveTemplates = [],
+        string $currentFile = '',
+        ?string $currentNamespace = null
     ): bool {
         if ($docType instanceof IdentifierTypeNode && strtolower($docType->name) === 'mixed') {
             return true;
@@ -417,9 +427,13 @@ final class FunctionContractInjector
             return false;
         }
 
+        if ($nativeType instanceof Node\Identifier && strtolower($nativeType->name) === 'null') {
+            return self::docTypeAllowsNull($docType);
+        }
+
         if ($nativeType instanceof Node\NullableType) {
             if ($docType instanceof NullableTypeNode) {
-                return self::nativeParamSatisfiesDocType($nativeType->type, $docType->type);
+                return self::nativeParamSatisfiesDocType($nativeType->type, $docType->type, $effectiveTemplates, $currentFile, $currentNamespace);
             }
 
             if ($docType instanceof UnionTypeNode) {
@@ -432,7 +446,7 @@ final class FunctionContractInjector
                     }
                 }
 
-                return $hasNull && self::nativeParamSatisfiesDocType($nativeType->type, $docType);
+                return $hasNull && self::nativeParamSatisfiesDocType($nativeType->type, $docType, $effectiveTemplates, $currentFile, $currentNamespace);
             }
 
             return false;
@@ -440,7 +454,7 @@ final class FunctionContractInjector
 
         if ($nativeType instanceof Node\UnionType) {
             foreach ($nativeType->types as $t) {
-                if (! self::nativeParamSatisfiesDocType($t, $docType)) {
+                if (! self::nativeParamSatisfiesDocType($t, $docType, $effectiveTemplates, $currentFile, $currentNamespace)) {
                     return false;
                 }
             }
@@ -449,17 +463,42 @@ final class FunctionContractInjector
         }
 
         if ($docType instanceof NullableTypeNode) {
-            return self::nativeParamSatisfiesDocType($nativeType, $docType->type);
+            return self::nativeParamSatisfiesDocType($nativeType, $docType->type, $effectiveTemplates, $currentFile, $currentNamespace);
         }
 
         if ($docType instanceof UnionTypeNode) {
             foreach ($docType->types as $member) {
-                if (self::nativeParamSatisfiesDocType($nativeType, $member)) {
+                if (self::nativeParamSatisfiesDocType($nativeType, $member, $effectiveTemplates, $currentFile, $currentNamespace)) {
                     return true;
                 }
             }
 
             return false;
+        }
+
+        if ($nativeType instanceof Node\Name && $docType instanceof IdentifierTypeNode) {
+            if (
+                isset($effectiveTemplates[$docType->name])
+                || $docType->getAttribute('typephp_recursive_alias') !== null
+            ) {
+                return false;
+            }
+
+            $lowerDoc = strtolower($docType->name);
+            if ($lowerDoc === 'object') {
+                return true;
+            }
+
+            if (
+                ! $nativeType->isFullyQualified()
+                && ! $nativeType->isRelative()
+                && strtolower($nativeType->toString()) === 'self'
+                && $lowerDoc === 'self'
+            ) {
+                return true;
+            }
+
+            return StaticTypeEvaluator::classNamesMatch($nativeType, $docType->name, $currentFile, $currentNamespace);
         }
 
         if ($nativeType instanceof Node\Identifier && $docType instanceof IdentifierTypeNode) {
