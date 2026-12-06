@@ -262,7 +262,8 @@ final class ParamChecker
         object|string|null $thisOrClass,
         TypeValidatorRegistry $registry,
         string $effectiveFunction = '',
-        ?array $contract = null
+        ?array $contract = null,
+        ?string &$pushedFrameKey = null
     ): ?ErrorMessage {
         if (! Config::isParamsEnabled()) {
             return null;
@@ -287,7 +288,7 @@ final class ParamChecker
         }
 
         if ($isMagicCall) {
-            return self::handleMagicCall($effectiveFunction, $vars, $thisObj, $registry);
+            return self::handleMagicCall($effectiveFunction, $vars, $thisObj, $registry, $pushedFrameKey);
         }
 
         if ($isMagicGet) {
@@ -325,9 +326,10 @@ final class ParamChecker
         if ($thisObj === null && $classTemplates === []) {
             if ($hasMethodTemplates) {
                 TemplateManager::pushCallFrame($effectiveFunction, null);
+                $pushedFrameKey = $effectiveFunction;
             }
         } else {
-            self::prepareGenericBindings($effectiveFunction, $methodTemplates, $thisObj, $classTemplates, $thisOrClass);
+            self::prepareGenericBindings($effectiveFunction, $methodTemplates, $thisObj, $classTemplates, $thisOrClass, $pushedFrameKey);
         }
 
         /** @var array<string, TemplateTagValueNode> $allTemplates */
@@ -555,12 +557,14 @@ final class ParamChecker
         array $methodTemplates,
         ?object $thisObj,
         array $classTemplates,
-        object|string|null $thisOrClass = null
+        object|string|null $thisOrClass = null,
+        ?string &$pushedFrameKey = null
     ): void {
         $hasTemplatesToClear = \count($methodTemplates) > 0 || ($thisObj === null && \count($classTemplates) > 0);
 
         if ($hasTemplatesToClear) {
             TemplateManager::clearCallBindings($effectiveFunction, [...$classTemplates, ...$methodTemplates], $thisObj);
+            $pushedFrameKey = $effectiveFunction;
         }
 
         if (\count($classTemplates) > 0 && str_contains($effectiveFunction, '::')) {
@@ -811,7 +815,8 @@ final class ParamChecker
         string $effectiveFunction,
         array $vars,
         ?object $thisObj,
-        TypeValidatorRegistry $registry
+        TypeValidatorRegistry $registry,
+        ?string &$pushedFrameKey = null
     ): ?ErrorMessage {
         if (! Config::isMagicMethodsEnabled()) {
             return null;
@@ -836,6 +841,11 @@ final class ParamChecker
         }
 
         $magicFunction = $className . '::' . $magicMethodName;
+
+        if ($thisObj === null && $magicContract['templates'] !== []) {
+            TemplateManager::pushCallFrame($magicFunction, null);
+            $pushedFrameKey = $magicFunction;
+        }
 
         return self::validateMagicArguments($magicContract, $magicArgs, $magicFunction, $thisObj, $registry);
     }

@@ -1474,45 +1474,61 @@ final class RuntimeTypeChecker
             }
         }
 
-        $err = ParamChecker::checkParams(
-            $function,
-            $vars,
-            $thisOrClass,
-            $registry,
-            $effectiveFunction,
-            $contract
-        );
+        $pushedFrameKey = null;
 
-        if ($err !== null) {
-            TemplateManager::popCallFrame($effectiveFunction);
+        try {
+            $err = ParamChecker::checkParams(
+                $function,
+                $vars,
+                $thisOrClass,
+                $registry,
+                $effectiveFunction,
+                $contract,
+                $pushedFrameKey
+            );
 
-            if (IgnoreManager::isCallerIgnored()) {
-                return null;
+            if ($err !== null) {
+                if (IgnoreManager::isCallerIgnored()) {
+                    if ($pushedFrameKey !== null) {
+                        TemplateManager::popCallFrame($pushedFrameKey);
+                    }
+
+                    return null;
+                }
+
+                $handled = ViolationCollector::handle($err, 'parameter', null, function: $effectiveFunction);
+                if ($handled instanceof ErrorMessage) {
+                    if ($pushedFrameKey !== null) {
+                        TemplateManager::popCallFrame($pushedFrameKey);
+                    }
+
+                    return $handled;
+                }
+            }
+        } catch (\Throwable $e) {
+            if ($pushedFrameKey !== null) {
+                TemplateManager::popCallFrame($pushedFrameKey);
             }
 
-            $handled = ViolationCollector::handle($err, 'parameter', null, function: $effectiveFunction);
-            if ($handled instanceof ErrorMessage) {
-                return $handled;
-            }
+            throw $e;
         }
 
-        $hasMethodTemplates = self::$hasMethodTemplatesCache[$effectiveFunction] ?? null;
-        if ($hasMethodTemplates === null) {
+        if (! $isMagicCall && ! isset(self::$hasMethodTemplatesCache[$effectiveFunction])) {
             $isStaticCall = ($thisObj === null);
-            $hasMethodTemplates = self::$hasMethodTemplatesCache[$effectiveFunction] = (
+            self::$hasMethodTemplatesCache[$effectiveFunction] = (
                 ($contract['templates'] !== [])
                 || $contract['returnUsesMethodTemplates']
                 || ($isStaticCall && $contract['classTemplates'] !== [])
             );
         }
 
-        if ($hasMethodTemplates) {
-            $cleaner = new ScopeCleaner($effectiveFunction);
-            if ($thisObj !== null && $contract['classTemplates'] === []) {
-                $cleaner->boundTemplates = TemplateManager::$topCallFrame[$effectiveFunction] ?? [];
+        if ($pushedFrameKey !== null) {
+            $cleaner = new ScopeCleaner($pushedFrameKey);
+            if ($isMagicCall || ($thisObj !== null && $contract['classTemplates'] === [])) {
+                $cleaner->boundTemplates = TemplateManager::$topCallFrame[$pushedFrameKey] ?? [];
             } else {
                 $allTemplates = [...$contract['classTemplates'], ...$contract['templates']];
-                $cleaner->boundTemplates = TemplateManager::getBoundTemplates($effectiveFunction, $thisObj, $allTemplates);
+                $cleaner->boundTemplates = TemplateManager::getBoundTemplates($pushedFrameKey, $thisObj, $allTemplates);
             }
 
             return $cleaner;
