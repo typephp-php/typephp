@@ -2003,8 +2003,10 @@ final class FunctionContractInjector
             ? GeneratorEvaluator::extractContract($returnTypeNode)
             : null;
 
+        $refTaintedVars = self::collectReferenceTaintedVariables($stmts, $functionNode !== null ? $functionNode->params : []);
+
         if ($genContract !== null) {
-            self::tagPrecedingAssignments($stmts);
+            self::tagPrecedingAssignments($stmts, $refTaintedVars);
         }
 
         $traverser = new NodeTraverser();
@@ -2020,7 +2022,8 @@ final class FunctionContractInjector
             $useDynamicMethodKey,
             $currentNamespace,
             $effectiveAliases,
-            $isTrait
+            $isTrait,
+            $refTaintedVars
         ) extends NodeVisitorAbstract {
             /**
              * @param array{key: ?TypeNode, value: ?TypeNode, send: ?TypeNode, return: ?TypeNode}|null $genContract
@@ -2028,6 +2031,7 @@ final class FunctionContractInjector
              * @param array<string> $byRefParams
              * @param array<string, TypeNode> $trustedParamTypes
              * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
+             * @param array<string, true> $refTaintedVars
              */
             public function __construct(
                 private Node\Expr $thisArg,
@@ -2041,7 +2045,8 @@ final class FunctionContractInjector
                 private bool $useDynamicMethodKey,
                 private ?string $currentNamespace,
                 private array $effectiveAliases,
-                private bool $isTrait
+                private bool $isTrait,
+                private array $refTaintedVars
             ) {
             }
 
@@ -2066,9 +2071,9 @@ final class FunctionContractInjector
                         || $n instanceof Node\Stmt\Case_
                         || $n instanceof Node\Stmt\Block
                     ) {
-                        FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                        FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                     } elseif ($n instanceof Node\Stmt\Declare_ && $n->stmts !== null) {
-                        FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                        FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                     }
                 }
 
@@ -2313,7 +2318,8 @@ final class FunctionContractInjector
         bool $isMagicGet = false,
         bool $isTrait = false
     ): array {
-        self::tagPrecedingAssignments($stmts);
+        $refTaintedVars = self::collectReferenceTaintedVariables($stmts, $functionNode !== null ? $functionNode->params : []);
+        self::tagPrecedingAssignments($stmts, $refTaintedVars);
 
         $traverser = new NodeTraverser();
         $traverser->addVisitor(new class (
@@ -2334,13 +2340,15 @@ final class FunctionContractInjector
             $currentNamespace,
             $effectiveAliases,
             $isMagicGet,
-            $isTrait
+            $isTrait,
+            $refTaintedVars
         ) extends NodeVisitorAbstract {
             /**
              * @param array<string> $byRefParams
              * @param array{name?: ?string, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool}|null $classContext
              * @param array<string, TypeNode> $trustedParamTypes
              * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
+             * @param array<string, true> $refTaintedVars
              */
             public function __construct(
                 private Node\Expr $thisArg,
@@ -2360,7 +2368,8 @@ final class FunctionContractInjector
                 private ?string $currentNamespace,
                 private array $effectiveAliases,
                 private bool $isMagicGet,
-                private bool $isTrait
+                private bool $isTrait,
+                private array $refTaintedVars
             ) {
             }
 
@@ -2384,9 +2393,9 @@ final class FunctionContractInjector
                     || $n instanceof Node\Stmt\Case_
                     || $n instanceof Node\Stmt\Block
                 ) {
-                    FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                    FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                 } elseif ($n instanceof Node\Stmt\Declare_ && $n->stmts !== null) {
-                    FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                    FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                 }
 
                 if ($n instanceof Node\Stmt\Return_) {
@@ -2537,9 +2546,97 @@ final class FunctionContractInjector
     }
 
     /**
+     * Collects variable names within the current function/closure scope that may be bound by reference
+     * (by-ref parameters, by-ref closure uses, AssignRef targets, by-ref foreach value vars, or globals).
+     *
      * @param array<Node\Stmt> $stmts
+     * @param array<Node\Param> $params
+     * @param array<Node\ClosureUse> $closureUses
+     *
+     * @return array<string, true>
      */
-    public static function tagPrecedingAssignments(array $stmts): void
+    public static function collectReferenceTaintedVariables(
+        array $stmts,
+        array $params = [],
+        array $closureUses = []
+    ): array {
+        /** @var array<string, true> $tainted */
+        $tainted = [];
+
+        foreach ($params as $param) {
+            if ($param->byRef && $param->var instanceof Node\Expr\Variable && \is_string($param->var->name)) {
+                $tainted[$param->var->name] = true;
+            }
+        }
+
+        foreach ($closureUses as $use) {
+            if ($use->byRef && \is_string($use->var->name)) {
+                $tainted[$use->var->name] = true;
+            }
+        }
+
+        $visitor = new class ($tainted) extends NodeVisitorAbstract {
+            /**
+             * @param array<string, true> $tainted
+             */
+            public function __construct(public array &$tainted)
+            {
+            }
+
+            public function enterNode(Node $n): ?int
+            {
+                if (
+                    $n instanceof Node\Expr\Closure
+                    || $n instanceof Node\Expr\ArrowFunction
+                    || $n instanceof Node\Stmt\Function_
+                    || $n instanceof Node\Stmt\ClassMethod
+                    || $n instanceof Node\Stmt\Class_
+                ) {
+                    return NodeTraverser::DONT_TRAVERSE_CHILDREN;
+                }
+
+                if ($n instanceof Node\Expr\AssignRef) {
+                    $this->markVar($n->var);
+                    $this->markVar($n->expr);
+                } elseif ($n instanceof Node\Stmt\Foreach_ && $n->byRef) {
+                    $this->markVar($n->valueVar);
+                } elseif ($n instanceof Node\Stmt\Global_) {
+                    foreach ($n->vars as $gv) {
+                        $this->markVar($gv);
+                    }
+                } elseif ($n instanceof Node\ArrayItem && $n->byRef) {
+                    $this->markVar($n->value);
+                }
+
+                return null;
+            }
+
+            private function markVar(Node $target): void
+            {
+                if ($target instanceof Node\Expr\Variable && \is_string($target->name)) {
+                    $this->tainted[$target->name] = true;
+                } elseif ($target instanceof Node\Expr\Array_ || $target instanceof Node\Expr\List_) {
+                    foreach ($target->items as $item) {
+                        if ($item !== null) {
+                            $this->markVar($item->value);
+                        }
+                    }
+                }
+            }
+        };
+
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $traverser->traverse($stmts);
+
+        return $tainted;
+    }
+
+    /**
+     * @param array<Node\Stmt> $stmts
+     * @param array<string, true> $refTaintedVars
+     */
+    public static function tagPrecedingAssignments(array $stmts, array $refTaintedVars = []): void
     {
         $count = \count($stmts);
         for ($i = 1; $i < $count; $i++) {
@@ -2556,6 +2653,9 @@ final class FunctionContractInjector
             }
 
             $assignedVarName = $prev->expr->var->name;
+            if (isset($refTaintedVars[$assignedVarName])) {
+                continue;
+            }
 
             if (
                 $curr instanceof Node\Stmt\Return_

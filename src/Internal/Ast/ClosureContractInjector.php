@@ -621,7 +621,8 @@ final class ClosureContractInjector
         array $effectiveAliases,
         bool &$emittedAnyCheck
     ): array {
-        FunctionContractInjector::tagPrecedingAssignments($stmts);
+        $refTaintedVars = FunctionContractInjector::collectReferenceTaintedVariables($stmts, $closureNode->params, $closureNode->uses);
+        FunctionContractInjector::tagPrecedingAssignments($stmts, $refTaintedVars);
 
         $traverser = new NodeTraverser();
         $visitor = new class (
@@ -637,13 +638,15 @@ final class ClosureContractInjector
             $returnTypeNode,
             $currentFile,
             $currentNamespace,
-            $effectiveAliases
+            $effectiveAliases,
+            $refTaintedVars
         ) extends NodeVisitorAbstract {
             public bool $emitted = false;
 
             /**
              * @param array<string> $byRefParams
              * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
+             * @param array<string, true> $refTaintedVars
              */
             public function __construct(
                 private string $closureKey,
@@ -658,7 +661,8 @@ final class ClosureContractInjector
                 private ?TypeNode $returnTypeNode,
                 private string $currentFile,
                 private ?string $currentNamespace,
-                private array $effectiveAliases
+                private array $effectiveAliases,
+                private array $refTaintedVars
             ) {
             }
 
@@ -682,9 +686,9 @@ final class ClosureContractInjector
                     || $n instanceof Node\Stmt\Case_
                     || $n instanceof Node\Stmt\Block
                 ) {
-                    FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                    FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                 } elseif ($n instanceof Node\Stmt\Declare_ && $n->stmts !== null) {
-                    FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                    FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                 }
 
                 if ($n instanceof Node\Stmt\Return_) {
@@ -851,8 +855,10 @@ final class ClosureContractInjector
             ? GeneratorEvaluator::extractContract($returnTypeNode)
             : null;
 
+        $refTaintedVars = FunctionContractInjector::collectReferenceTaintedVariables($stmts, $closureNode->params, $closureNode->uses);
+
         if ($genContract !== null) {
-            FunctionContractInjector::tagPrecedingAssignments($stmts);
+            FunctionContractInjector::tagPrecedingAssignments($stmts, $refTaintedVars);
         }
 
         $traverser = new NodeTraverser();
@@ -866,7 +872,8 @@ final class ClosureContractInjector
             $needsReturnVars,
             $byRefParams,
             $currentNamespace,
-            $effectiveAliases
+            $effectiveAliases,
+            $refTaintedVars
         ) extends NodeVisitorAbstract {
             public bool $emitted = false;
 
@@ -875,6 +882,7 @@ final class ClosureContractInjector
              * @param array{key: ?TypeNode, value: ?TypeNode, send: ?TypeNode, return: ?TypeNode}|null $explicitGenContract
              * @param array<string> $byRefParams
              * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
+             * @param array<string, true> $refTaintedVars
              */
             public function __construct(
                 private string $closureKey,
@@ -886,7 +894,8 @@ final class ClosureContractInjector
                 private bool $needsReturnVars,
                 private array $byRefParams,
                 private ?string $currentNamespace,
-                private array $effectiveAliases
+                private array $effectiveAliases,
+                private array $refTaintedVars
             ) {
             }
 
@@ -911,9 +920,9 @@ final class ClosureContractInjector
                         || $n instanceof Node\Stmt\Case_
                         || $n instanceof Node\Stmt\Block
                     ) {
-                        FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                        FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                     } elseif ($n instanceof Node\Stmt\Declare_ && $n->stmts !== null) {
-                        FunctionContractInjector::tagPrecedingAssignments($n->stmts);
+                        FunctionContractInjector::tagPrecedingAssignments($n->stmts, $this->refTaintedVars);
                     }
                 }
 
