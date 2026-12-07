@@ -15,6 +15,10 @@ namespace TypePHP\Internal\Docblock;
  */
 final class DocblockNormalizer
 {
+    public const FUNCTION_IMPORT_PREFIX = '__typephp_fn__';
+
+    public const METHOD_IMPORT_SEPARATOR = '__typephp_method__';
+
     /**
      * Built-in PHPStan shape keywords that should remain un-wrapped.
      */
@@ -71,6 +75,22 @@ final class DocblockNormalizer
 
             if (str_contains($doc, '-type') && str_contains($doc, '=')) {
                 $doc = preg_replace('/(@(?:phpstan|psalm)-type\s+[a-zA-Z0-9_\x80-\xff]+)\s*=\s*/', '$1 ', $doc) ?? $doc;
+            }
+
+            if (str_contains($doc, 'import-type')) {
+                $doc = preg_replace(
+                    '/(@(?:phpstan|psalm)-import-type\s+[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*\s+from)\s+function\s+(\\\\?[a-zA-Z_\x80-\xff][a-zA-Z0-9_\\\\\x80-\xff]*)(?:\(\))?(?=\s|$|\*\/)/i',
+                    '$1 ' . self::FUNCTION_IMPORT_PREFIX . '$2',
+                    $doc
+                ) ?? $doc;
+
+                if (str_contains($doc, '::')) {
+                    $doc = preg_replace(
+                        '/(@(?:phpstan|psalm)-import-type\s+[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*\s+from)\s+(\\\\?[a-zA-Z_\x80-\xff][a-zA-Z0-9_\\\\\x80-\xff]*)::([a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*)(?:\(\))?(?=\s|$|\*\/)/i',
+                        '$1 $2' . self::METHOD_IMPORT_SEPARATOR . '$3',
+                        $doc
+                    ) ?? $doc;
+                }
             }
 
             if (str_contains($doc, '@self-out') && ! str_contains($doc, '@phpstan-self-out') && ! str_contains($doc, '@psalm-self-out')) {

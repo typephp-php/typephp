@@ -768,16 +768,16 @@ DOC;
  */
 DOC;
             $parsed = DocblockExtractor::parseDocString($doc);
-            $phpstanTags = $parsed->getTagsByName('@phpstan-import-type');
-            $psalmTags = $parsed->getTagsByName('@psalm-import-type');
+            $phpstanTags = array_values($parsed->getTagsByName('@phpstan-import-type'));
+            $psalmTags = array_values($parsed->getTagsByName('@psalm-import-type'));
 
             expect($phpstanTags)->toHaveCount(1)
-                ->and($phpstanTags[0]->value)->toBeInstanceOf(\PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode::class)
+                ->and($phpstanTags[0]->value)->toBeInstanceOf(PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode::class)
                 ->and($phpstanTags[0]->value->importedAlias)->toBe('OrderShape')
                 ->and((string) $phpstanTags[0]->value->importedFrom)->toBe('__typephp_fn__\App\produceOrder')
                 ->and($phpstanTags[0]->value->importedAs)->toBe('LocalOrder')
                 ->and($psalmTags)->toHaveCount(1)
-                ->and($psalmTags[0]->value)->toBeInstanceOf(\PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode::class)
+                ->and($psalmTags[0]->value)->toBeInstanceOf(PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode::class)
                 ->and($psalmTags[0]->value->importedAlias)->toBe('LineItem')
                 ->and((string) $psalmTags[0]->value->importedFrom)->toBe('self__typephp_method__addItem')
                 ->and($psalmTags[0]->value->importedAs)->toBe('LocalItem')

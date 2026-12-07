@@ -44,8 +44,11 @@ function sampleParamOutDocblockFunction(mixed &$id): void
 /**
  * @phpstan-type ParserFnId positive-int
  * @phpstan-type ParserFnBox array{id: ParserFnId}
+ *
  * @template T of ParserFnBox = ParserFnBox
+ *
  * @param T $box
+ *
  * @return T
  */
 function typephpTestParserAliasSourceFunc(array $box): array
@@ -55,7 +58,9 @@ function typephpTestParserAliasSourceFunc(array $box): array
 
 /**
  * @phpstan-import-type ParserFnBox from function typephpTestParserAliasSourceFunc as ImportedFnBox
+ *
  * @param ImportedFnBox $box
+ *
  * @return ImportedFnBox
  */
 function typephpTestParserAliasConsumerFunc(array $box): array
@@ -69,7 +74,9 @@ function typephpTestParserAliasConsumerFunc(array $box): array
 function typephpTestParserAnonClassFactory(): array
 {
     $inheriting = new class () {
-        /** @param EnclosingFnAlias $id */
+        /**
+         * @param EnclosingFnAlias $id
+         */
         public function accept(int $id): int
         {
             return $id;
@@ -78,7 +85,9 @@ function typephpTestParserAnonClassFactory(): array
 
     /** @phpstan-type EnclosingFnAlias non-empty-string */
     $shadowing = new class () {
-        /** @param EnclosingFnAlias $label */
+        /**
+         * @param EnclosingFnAlias $label
+         */
         public function accept(string $label): string
         {
             return $label;
@@ -92,7 +101,9 @@ class TypePHPTestParserParentShadow
 {
     /**
      * @phpstan-type SharedStatus 'parent_method'
+     *
      * @param SharedStatus $status
+     *
      * @return SharedStatus
      */
     public function check(string $status): string
@@ -109,9 +120,12 @@ final class TypePHPTestParserMethodShadowFixture extends TypePHPTestParserParent
 {
     /**
      * @phpstan-type SharedStatus 'child_method'
+     *
      * @phpstan-import-type ParserFnId from function typephpTestParserAliasSourceFunc as SharedLabel
+     *
      * @param SharedStatus $status
      * @param SharedLabel $label
+     *
      * @return SharedStatus
      */
     public function check(string $status, int $label = 1): string

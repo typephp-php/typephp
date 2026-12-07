@@ -24,6 +24,7 @@ use PHPStan\PhpDocParser\Parser\TokenIterator;
 use PHPStan\PhpDocParser\Parser\TypeParser;
 use PHPStan\PhpDocParser\ParserConfig;
 use TypePHP\Internal\Diagnostic\DebugLog;
+use TypePHP\Internal\Resolver\HierarchyResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
 use TypePHP\Internal\Util\StubManager;
@@ -559,11 +560,29 @@ final class DocblockExtractor
      *
      * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod $ref
+     * @param array<string, true> $ignoredTemplates
      */
     public static function extractAliases(
         PhpDocNode $phpDocNode,
         array &$aliases,
-        \ReflectionClass|\ReflectionFunction|\ReflectionMethod $ref
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod $ref,
+        array $ignoredTemplates = []
+    ): void {
+        self::extractAliasesInternal($phpDocNode, $aliases, $ref, $ignoredTemplates, []);
+    }
+
+    /**
+     * @param array<string, TypeNode|GenericTypeAlias> $aliases
+     * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod $ref
+     * @param array<string, true> $ignoredTemplates
+     * @param array<string, true> $visitedImports
+     */
+    private static function extractAliasesInternal(
+        PhpDocNode $phpDocNode,
+        array &$aliases,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod $ref,
+        array $ignoredTemplates,
+        array $visitedImports
     ): void {
         /** @var array<string, TypeNode|GenericTypeAlias> $currentDocAliases */
         $currentDocAliases = [];
@@ -593,8 +612,7 @@ final class DocblockExtractor
                 $localName = $importTag->importedAs ?? $importTag->importedAlias;
 
                 if (! isset($aliases[$localName]) && ! isset($currentDocAliases[$localName])) {
-                    $fqcnSource = SpecialTypeResolver::resolveFqcn((string) $importTag->importedFrom, $ref);
-                    $resolvedType = self::resolveImportedTypeAlias($fqcnSource, $importTag->importedAlias);
+                    $resolvedType = self::resolveImportTagSource($importTag, $ref, $visitedImports);
                     if ($resolvedType !== null) {
                         $currentDocImports[$localName] = $resolvedType;
                     }
@@ -634,14 +652,14 @@ final class DocblockExtractor
                 $localTemplateNames[$tTag->name] = true;
             }
 
-            $ignoredForBody = [...$allAliasNames, ...$localTemplateNames];
+            $ignoredForBody = [...$ignoredTemplates, ...$allAliasNames, ...$localTemplateNames];
             $scopedPlain = array_diff_key($plainScopeAliases, $localTemplateNames);
 
             $resolvedTemplateTypes = [];
             /** @var array<string, true> $declaredSoFar */
             $declaredSoFar = [];
             foreach ($entry->templateTypes as $tTag) {
-                $ignoredForParam = [...$allAliasNames, ...$declaredSoFar, $tTag->name => true];
+                $ignoredForParam = [...$ignoredTemplates, ...$allAliasNames, ...$declaredSoFar, $tTag->name => true];
                 $paramPlainScope = array_diff_key($plainScopeAliases, $declaredSoFar, [$tTag->name => true]);
 
                 $bound = $tTag->bound;
@@ -691,7 +709,7 @@ final class DocblockExtractor
             }
 
             $expanded = DocblockParser::substituteAliases($entry, $docScopeAliases, [$name => true], $ref);
-            $currentDocAliases[$name] = SpecialTypeResolver::resolve($expanded, $ref);
+            $currentDocAliases[$name] = SpecialTypeResolver::resolve($expanded, $ref, null, $ignoredTemplates);
         }
 
         foreach ([...$currentDocImports, ...$currentDocAliases] as $name => $entry) {
@@ -763,14 +781,58 @@ final class DocblockExtractor
     }
 
     /**
-     * Resolves an imported type alias (@phpstan-import-type / @psalm-import-type) from a target class, interface, trait, or enum iteratively.
+     * Dispatches `@phpstan-import-type` / `@psalm-import-type` resolution across classes, functions, and methods.
+     *
+     * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod $ref
+     * @param array<string, true> $visited
      */
-    public static function resolveImportedTypeAlias(string $fqcn, string $importedAlias): TypeNode|GenericTypeAlias|null
-    {
-        $visited = [];
+    private static function resolveImportTagSource(
+        TypeAliasImportTagValueNode $importTag,
+        \ReflectionClass|\ReflectionFunction|\ReflectionMethod $ref,
+        array $visited = []
+    ): TypeNode|GenericTypeAlias|null {
+        $rawFrom = (string) $importTag->importedFrom;
 
+        if (str_starts_with($rawFrom, DocblockNormalizer::FUNCTION_IMPORT_PREFIX)) {
+            $fnTarget = substr($rawFrom, \strlen(DocblockNormalizer::FUNCTION_IMPORT_PREFIX));
+            $resolvedFn = SpecialTypeResolver::resolveFunctionName($fnTarget, $ref);
+
+            return self::resolveImportedFunctionTypeAlias($resolvedFn, $importTag->importedAlias, $visited);
+        }
+
+        if (str_contains($rawFrom, DocblockNormalizer::METHOD_IMPORT_SEPARATOR)) {
+            [$classPart, $methodName] = explode(DocblockNormalizer::METHOD_IMPORT_SEPARATOR, $rawFrom, 2);
+            $declaringClass = $ref instanceof \ReflectionMethod
+                ? $ref->getDeclaringClass()->getName()
+                : ($ref instanceof \ReflectionClass ? $ref->getName() : null);
+            $lowerClass = strtolower($classPart);
+
+            if (($lowerClass === 'self' || $lowerClass === 'static' || $lowerClass === '$this') && $declaringClass !== null) {
+                $fqcn = $declaringClass;
+            } elseif ($lowerClass === 'parent' && $declaringClass !== null) {
+                $parent = get_parent_class($declaringClass);
+                $fqcn = $parent !== false ? $parent : $classPart;
+            } else {
+                $fqcn = SpecialTypeResolver::resolveFqcn($classPart, $ref);
+            }
+
+            return self::resolveImportedMethodTypeAlias($fqcn, $methodName, $importTag->importedAlias, $visited);
+        }
+
+        $fqcnSource = SpecialTypeResolver::resolveFqcn($rawFrom, $ref);
+
+        return self::resolveImportedTypeAlias($fqcnSource, $importTag->importedAlias, $visited);
+    }
+
+    /**
+     * Resolves an imported type alias (@phpstan-import-type / @psalm-import-type) from a target class, interface, trait, or enum iteratively.
+     *
+     * @param array<string, true> $visited
+     */
+    public static function resolveImportedTypeAlias(string $fqcn, string $importedAlias, array $visited = []): TypeNode|GenericTypeAlias|null
+    {
         while (ClassNameValidator::isValid($fqcn) && (class_exists($fqcn) || interface_exists($fqcn) || trait_exists($fqcn) || enum_exists($fqcn))) {
-            $chainKey = $fqcn . '::' . $importedAlias;
+            $chainKey = 'class:' . $fqcn . '::' . $importedAlias;
             if (isset($visited[$chainKey])) {
                 return null;
             }
@@ -788,7 +850,9 @@ final class DocblockExtractor
                 $phpDocNode = self::parseDocString($doc);
 
                 $targetAliases = [];
-                self::extractAliases($phpDocNode, $targetAliases, $ref);
+                $extractedTemplates = self::extractTemplates($phpDocNode);
+                $ignored = $extractedTemplates !== [] ? array_fill_keys(array_keys($extractedTemplates), true) : [];
+                self::extractAliasesInternal($phpDocNode, $targetAliases, $ref, $ignored, $visited);
 
                 if (isset($targetAliases[$importedAlias])) {
                     return $targetAliases[$importedAlias];
@@ -799,29 +863,148 @@ final class DocblockExtractor
                     ...$phpDocNode->getTagsByName('@phpstan-import-type'),
                 ];
 
-                $nextFound = false;
                 foreach ($importTags as $tag) {
                     if ($tag->value instanceof TypeAliasImportTagValueNode) {
                         $importTag = $tag->value;
                         $localName = $importTag->importedAs ?? $importTag->importedAlias;
                         if ($localName === $importedAlias) {
-                            $fqcn = SpecialTypeResolver::resolveFqcn((string) $importTag->importedFrom, $ref);
-                            $importedAlias = $importTag->importedAlias;
-                            $nextFound = true;
-
-                            break;
+                            return self::resolveImportTagSource($importTag, $ref, $visited);
                         }
                     }
                 }
 
-                if (! $nextFound) {
-                    return null;
-                }
+                return null;
             } catch (\Throwable $e) {
                 DebugLog::swallowed($e); // @codeCoverageIgnore
 
                 return null;
             }
+        }
+
+        return null;
+    }
+
+    /**
+     * Resolves an imported type alias from a standalone function (`from function ...`).
+     *
+     * @param array<string, true> $visited
+     */
+    public static function resolveImportedFunctionTypeAlias(
+        string $functionName,
+        string $importedAlias,
+        array $visited = []
+    ): TypeNode|GenericTypeAlias|null {
+        $functionName = ltrim($functionName, '\\');
+        if ($functionName === '') {
+            return null;
+        }
+
+        $chainKey = 'fn:' . strtolower($functionName) . '::' . $importedAlias;
+        if (isset($visited[$chainKey])) {
+            return null;
+        }
+        $visited[$chainKey] = true;
+
+        if (! \function_exists($functionName) && ! StubManager::hasFunctionStub($functionName)) {
+            return null;
+        }
+
+        try {
+            $stubDoc = StubManager::getFunctionDoc($functionName);
+            $ref = new \ReflectionFunction($functionName);
+            $doc = $stubDoc ?? $ref->getDocComment();
+            if ($doc === false) {
+                return null;
+            }
+
+            $phpDocNode = self::parseDocString($doc);
+            $extractedTemplates = self::extractTemplates($phpDocNode);
+            $ignored = $extractedTemplates !== [] ? array_fill_keys(array_keys($extractedTemplates), true) : [];
+
+            $targetAliases = [];
+            self::extractAliasesInternal($phpDocNode, $targetAliases, $ref, $ignored, $visited);
+
+            return $targetAliases[$importedAlias] ?? null;
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return null;
+        }
+    }
+
+    /**
+     * Resolves an imported type alias from a class/interface/trait/enum method (`from Class::method`).
+     *
+     * @param array<string, true> $visited
+     */
+    public static function resolveImportedMethodTypeAlias(
+        string $fqcn,
+        string $methodName,
+        string $importedAlias,
+        array $visited = []
+    ): TypeNode|GenericTypeAlias|null {
+        $fqcn = ltrim($fqcn, '\\');
+        if ($fqcn === '' || $methodName === '' || ! ClassNameValidator::isValid($fqcn)) {
+            return null;
+        }
+
+        $chainKey = 'method:' . $fqcn . '::' . strtolower($methodName) . '::' . $importedAlias;
+        if (isset($visited[$chainKey])) {
+            return null;
+        }
+        $visited[$chainKey] = true;
+
+        if (! class_exists($fqcn) && ! interface_exists($fqcn) && ! trait_exists($fqcn) && ! enum_exists($fqcn)) {
+            return null;
+        }
+
+        try {
+            /** @var class-string<object> $fqcn */
+            $refClass = new \ReflectionClass($fqcn);
+            if (! $refClass->hasMethod($methodName)) {
+                return null;
+            }
+
+            $refMethod = $refClass->getMethod($methodName);
+            $hierarchy = HierarchyResolver::getMethodHierarchy($refMethod, $fqcn);
+
+            foreach ($hierarchy as $hierRef) {
+                $declaringClass = $hierRef->getDeclaringClass();
+                $declaringClassName = $declaringClass->getName();
+                $stubDoc = StubManager::getMethodDoc($declaringClassName, $hierRef->getName());
+                $doc = $stubDoc ?? $hierRef->getDocComment();
+                if ($doc === false || $doc === null) {
+                    continue;
+                }
+
+                $phpDocNode = self::parseDocString($doc);
+                $classAliases = DocblockParser::parseClassAliases($declaringClassName);
+                $classTemplates = DocblockParser::parseClassTemplates($declaringClassName);
+                $methodTemplates = self::extractTemplates($phpDocNode);
+                $ignored = [];
+                foreach (array_keys($classTemplates) as $tName) {
+                    $ignored[$tName] = true;
+                }
+                foreach (array_keys($methodTemplates) as $tName) {
+                    $ignored[$tName] = true;
+                }
+
+                $methodScopeAliases = [];
+                self::extractAliasesInternal($phpDocNode, $methodScopeAliases, $hierRef, $ignored, $visited);
+
+                if (isset($methodScopeAliases[$importedAlias])) {
+                    $found = $methodScopeAliases[$importedAlias];
+                    if ($found instanceof TypeNode && $classAliases !== []) {
+                        $mergedScope = [...$classAliases, ...$methodScopeAliases];
+                        $found = DocblockParser::substituteAliases($found, $mergedScope, [$importedAlias => true], $hierRef);
+                        $found = SpecialTypeResolver::resolve($found, $hierRef, null, $ignored);
+                    }
+
+                    return $found;
+                }
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return null;

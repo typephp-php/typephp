@@ -38,7 +38,9 @@ final class AliasOriginClass
 {
     /**
      * @phpstan-type LineItem array{sku: non-empty-string, qty: positive-int}
+     *
      * @param LineItem $item
+     *
      * @return LineItem
      */
     public function addItem(array $item): array
@@ -48,7 +50,9 @@ final class AliasOriginClass
 
     /**
      * @phpstan-import-type LineItem from self::addItem
+     *
      * @param list<LineItem> $items
+     *
      * @return list<LineItem>
      */
     public function addItems(array $items): array
@@ -61,6 +65,7 @@ class ParentMethodAliasSource
 {
     /**
      * @phpstan-type ParentPayload array{code: positive-int}
+     *
      * @param ParentPayload $payload
      */
     public function accept(array $payload): void
@@ -72,6 +77,7 @@ final class ChildMethodAliasSource extends ParentMethodAliasSource
 {
     /**
      * @phpstan-import-type ParentPayload from parent::accept as LocalParentPayload
+     *
      * @param LocalParentPayload $payload
      */
     public function acceptFromParent(array $payload): void
@@ -83,6 +89,7 @@ final class ChildMethodAliasSource extends ParentMethodAliasSource
  * @phpstan-type OrderPayload array{id: positive-int, label: non-empty-string}
  * @phpstan-type GenericWrap<T> array{wrapped: T}
  * @phpstan-type RecursiveNode array{value: positive-int, children: list<RecursiveNode>}
+ *
  * @return OrderPayload
  */
 function produceOrderPayload(): array
@@ -94,6 +101,7 @@ function produceOrderPayload(): array
  * Forward reference: imports from function declared below in the same file.
  *
  * @phpstan-import-type ForwardShape from function forwardDefinedAliasSource
+ *
  * @param ForwardShape $data
  */
 function consumeForwardAlias(array $data): void
@@ -102,6 +110,7 @@ function consumeForwardAlias(array $data): void
 
 /**
  * @phpstan-type ForwardShape array{token: non-empty-string}
+ *
  * @return ForwardShape
  */
 function forwardDefinedAliasSource(): array
@@ -113,6 +122,7 @@ function forwardDefinedAliasSource(): array
  * Chained import: Class -> Function -> Method -> Function.
  *
  * @phpstan-import-type SharedId from AliasOriginClass as HopFuncId
+ *
  * @param HopFuncId $id
  */
 function chainHopFunction(int $id): int
@@ -124,6 +134,7 @@ final class ChainHopClass
 {
     /**
      * @phpstan-import-type HopFuncId from function chainHopFunction as HopMethodId
+     *
      * @param HopMethodId $id
      */
     public function hop(int $id): int
@@ -134,6 +145,7 @@ final class ChainHopClass
 
 /**
  * @phpstan-import-type HopMethodId from ChainHopClass::hop
+ *
  * @param HopMethodId $id
  */
 function consumeChainedImport(int $id): int
@@ -144,9 +156,12 @@ function consumeChainedImport(int $id): int
 /**
  * @phpstan-import-type OrderPayload from function produceOrderPayload
  * @phpstan-import-type OrderPayload from function produceOrderPayload() as RenamedOrder
+ *
  * @psalm-import-type OrderPayload from function aliasedOrderProducer as UseFnOrder
+ *
  * @phpstan-import-type GenericWrap from function produceOrderPayload
  * @phpstan-import-type RecursiveNode from function produceOrderPayload
+ *
  * @param OrderPayload $a
  * @param RenamedOrder $b
  * @param UseFnOrder $c
@@ -160,6 +175,7 @@ function consumeFunctionImports(array $a, array $b, array $c, array $wrapped, ar
 /**
  * @phpstan-import-type LineItem from AliasOriginClass::addItem
  * @phpstan-import-type LineItem from AliasOriginClass::addItem() as RenamedLineItem
+ *
  * @param LineItem $a
  * @param RenamedLineItem $b
  */
@@ -169,6 +185,7 @@ function consumeMethodImports(array $a, array $b): void
 
 /**
  * @phpstan-import-type ParentPayload from ChildMethodAliasSource::accept
+ *
  * @param ParentPayload $payload
  */
 function consumeInheritedMethodImport(array $payload): void
@@ -177,8 +194,11 @@ function consumeInheritedMethodImport(array $payload): void
 
 /**
  * @phpstan-type PositiveBox array{val: positive-int}
+ *
  * @template T of PositiveBox = PositiveBox
+ *
  * @param T $box
+ *
  * @return T
  */
 function functionAliasWithTemplateBound(array $box): array
@@ -188,6 +208,7 @@ function functionAliasWithTemplateBound(array $box): array
 
 /**
  * @phpstan-type ScopedId positive-int
+ *
  * @param ScopedId $id
  */
 function functionWithBodyConsumers(int $id): array
@@ -197,13 +218,16 @@ function functionWithBodyConsumers(int $id): array
 
     /**
      * @param ScopedId $x
+     *
      * @return ScopedId
      */
     $arrow = static fn (int $x): int => $x;
 
     /**
      * @phpstan-type ScopedId non-empty-string
+     *
      * @param ScopedId $s
+     *
      * @return ScopedId
      */
     $shadowingClosure = static function (string $s): string {
@@ -211,7 +235,9 @@ function functionWithBodyConsumers(int $id): array
     };
 
     $anonInheriting = new class () {
-        /** @param ScopedId $n */
+        /**
+         * @param ScopedId $n
+         */
         public function check(int $n): int
         {
             return $n;
@@ -220,7 +246,9 @@ function functionWithBodyConsumers(int $id): array
 
     /** @phpstan-type ScopedId non-empty-string */
     $anonShadowing = new class () {
-        /** @param ScopedId $s */
+        /**
+         * @param ScopedId $s
+         */
         public function check(string $s): string
         {
             return $s;
@@ -240,7 +268,9 @@ final class MethodShadowingFixture
      * Method-level @phpstan-type shadows class-level Status!
      *
      * @phpstan-type Status 'method_only'
+     *
      * @param Status $status
+     *
      * @return Status
      */
     public function shadowedByLocalAlias(string $status): string
@@ -255,6 +285,7 @@ final class MethodShadowingFixture
      * Method-level @phpstan-import-type shadows class-level Label!
      *
      * @phpstan-import-type SharedId from AliasOriginClass as Label
+     *
      * @param Label $val
      */
     public function shadowedByImportAlias(int $val): int
@@ -282,9 +313,12 @@ final class MethodShadowingFixture
      * Method-level alias referencing a method @template T.
      *
      * @template T
+     *
      * @phpstan-type Wrapped array{item: T}
+     *
      * @param T $seed
      * @param Wrapped $wrapped
+     *
      * @return Wrapped
      */
     public function aliasReferencingMethodTemplate(mixed $seed, array $wrapped): array

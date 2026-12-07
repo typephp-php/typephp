@@ -1762,16 +1762,19 @@ final class FunctionContractInjector
         ?string $currentNamespace
     ): array {
         $aliases = $baseAliases;
+        $localDefined = [];
 
         foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
             if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
                 $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
+                $localDefined[$tag->value->alias] = true;
             }
         }
 
         foreach ($phpDocNode->getTagsByName('@phpstan-type') as $tag) {
             if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
                 $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
+                $localDefined[$tag->value->alias] = true;
             }
         }
 
@@ -1784,29 +1787,40 @@ final class FunctionContractInjector
             if ($tag->value instanceof TypeAliasImportTagValueNode) {
                 $importTag = $tag->value;
                 $localName = $importTag->importedAs ?? $importTag->importedAlias;
-                $sourceName = (string) $importTag->importedFrom;
-
-                if (str_starts_with($sourceName, '\\')) {
-                    $sourceFqcn = ltrim($sourceName, '\\');
-                } else {
-                    $sourceFqcn = $currentFile !== ''
-                        ? SpecialTypeResolver::resolveFqcnForFile($sourceName, $currentFile, false, $currentNamespace)
-                        : $sourceName;
-
-                    if (
-                        $sourceFqcn === $sourceName
-                        && $currentNamespace !== null
-                        && $currentNamespace !== ''
-                        && ! str_contains($sourceName, '\\')
-                        && ! class_exists($sourceName, false)
-                        && ! interface_exists($sourceName, false)
-                        && ! trait_exists($sourceName, false)
-                        && ! enum_exists($sourceName, false)
-                    ) {
-                        $sourceFqcn = $currentNamespace . '\\' . $sourceName;
-                    }
+                if (isset($localDefined[$localName])) {
+                    continue;
                 }
 
+                $sourceName = (string) $importTag->importedFrom;
+
+                if (str_starts_with($sourceName, DocblockNormalizer::FUNCTION_IMPORT_PREFIX)) {
+                    $fnTarget = substr($sourceName, \strlen(DocblockNormalizer::FUNCTION_IMPORT_PREFIX));
+                    $resolvedFn = $currentFile !== ''
+                        ? SpecialTypeResolver::resolveFunctionNameForFile($fnTarget, $currentFile, $currentNamespace)
+                        : ($currentNamespace !== null && $currentNamespace !== '' && ! str_starts_with($fnTarget, '\\')
+                            ? $currentNamespace . '\\' . $fnTarget
+                            : ltrim($fnTarget, '\\'));
+
+                    $sourceAliases = ContractVisitor::resolveFunctionAliasesNoAutoload($resolvedFn);
+                    if (isset($sourceAliases[$importTag->importedAlias])) {
+                        $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
+                    }
+
+                    continue;
+                }
+
+                if (str_contains($sourceName, DocblockNormalizer::METHOD_IMPORT_SEPARATOR)) {
+                    [$classPart, $methodName] = explode(DocblockNormalizer::METHOD_IMPORT_SEPARATOR, $sourceName, 2);
+                    $sourceFqcn = self::resolveAstImportClassName($classPart, $currentFile, $currentNamespace);
+                    $sourceAliases = ContractVisitor::resolveMethodAliasesNoAutoload($sourceFqcn, $methodName);
+                    if (isset($sourceAliases[$importTag->importedAlias])) {
+                        $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
+                    }
+
+                    continue;
+                }
+
+                $sourceFqcn = self::resolveAstImportClassName($sourceName, $currentFile, $currentNamespace);
                 $sourceAliases = ContractVisitor::resolveClassAliasesNoAutoload($sourceFqcn);
                 if (isset($sourceAliases[$importTag->importedAlias])) {
                     $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
@@ -1838,6 +1852,32 @@ final class FunctionContractInjector
         }
 
         return $aliases;
+    }
+
+    private static function resolveAstImportClassName(string $sourceName, string $currentFile, ?string $currentNamespace): string
+    {
+        if (str_starts_with($sourceName, '\\')) {
+            return ltrim($sourceName, '\\');
+        }
+
+        $sourceFqcn = $currentFile !== ''
+            ? SpecialTypeResolver::resolveFqcnForFile($sourceName, $currentFile, false, $currentNamespace)
+            : $sourceName;
+
+        if (
+            $sourceFqcn === $sourceName
+            && $currentNamespace !== null
+            && $currentNamespace !== ''
+            && ! str_contains($sourceName, '\\')
+            && ! class_exists($sourceName, false)
+            && ! interface_exists($sourceName, false)
+            && ! trait_exists($sourceName, false)
+            && ! enum_exists($sourceName, false)
+        ) {
+            return $currentNamespace . '\\' . $sourceName;
+        }
+
+        return $sourceFqcn;
     }
 
     /**

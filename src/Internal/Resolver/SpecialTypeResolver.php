@@ -195,6 +195,27 @@ final class SpecialTypeResolver
     private static array $fileNamespaceUseImports = [];
 
     /**
+     * In-memory cache of file `use function` import maps keyed by filename.
+     *
+     * @var array<string, array<string, string>>
+     */
+    private static array $fileFunctionImports = [];
+
+    /**
+     * In-memory cache of per-namespace `use function` import maps keyed by filename and namespace name.
+     *
+     * @var array<string, array<string, array<string, string>>>
+     */
+    private static array $fileNamespaceFunctionImports = [];
+
+    /**
+     * Cache of function/method line ranges per file for anonymous class enclosing-scope lookup.
+     *
+     * @var array<string, list<array{start: int, end: int, callable: string}>>
+     */
+    private static array $fileCallableRanges = [];
+
+    /**
      * In-memory cache of namespace line ranges keyed by filename.
      *
      * @var array<string, list<array{start: int, end: int, ns: string}>>
@@ -231,6 +252,7 @@ final class SpecialTypeResolver
         self::$classTraitUseDocs = [];
         self::$anonymousTraitUseDocs = [];
         self::$closureContexts = [];
+        self::$fileCallableRanges = [];
     }
 
     /**
@@ -1345,6 +1367,8 @@ final class SpecialTypeResolver
      * @param array<int, array<int, string>> $anonymousTraitUseDocs
      * @param array<string, array<string, string>> $namespaceImports
      * @param list<array{start: int, end: int, ns: string}> $namespaceRanges
+     * @param array<string, string> $functionImports
+     * @param array<string, array<string, string>> $namespaceFunctionImports
      */
     public static function seedFileMetadata(
         string $fileName,
@@ -1353,7 +1377,9 @@ final class SpecialTypeResolver
         array $classTraitUseDocs = [],
         array $anonymousTraitUseDocs = [],
         array $namespaceImports = [],
-        array $namespaceRanges = []
+        array $namespaceRanges = [],
+        array $functionImports = [],
+        array $namespaceFunctionImports = []
     ): void {
         if ($fileName !== '') {
             $fileName = str_replace('\\', '/', $fileName);
@@ -1362,6 +1388,10 @@ final class SpecialTypeResolver
             self::$fileNamespaceUseImports[$fileName] = $namespaceImports !== []
                 ? $namespaceImports
                 : [$namespace => $imports];
+            self::$fileFunctionImports[$fileName] = $functionImports;
+            self::$fileNamespaceFunctionImports[$fileName] = $namespaceFunctionImports !== []
+                ? $namespaceFunctionImports
+                : [$namespace => $functionImports];
 
             if ($namespaceRanges !== []) {
                 self::$fileNamespaceRanges[$fileName] = $namespaceRanges;
@@ -1508,6 +1538,220 @@ final class SpecialTypeResolver
         }
 
         return self::$fileUseImports[$fileName] ?? [];
+    }
+
+    /**
+     * Extracts and caches `use function` imports directly from a file path, optionally scoped to a namespace.
+     *
+     * @return array<string, string>
+     */
+    public static function getFunctionImportsFromFile(string $fileName, ?string $namespace = null): array
+    {
+        if ($fileName === '') {
+            return [];
+        }
+
+        $fileName = str_replace('\\', '/', $fileName);
+
+        if (! isset(self::$fileUseImports[$fileName])) {
+            if (! file_exists($fileName)) {
+                return [];
+            }
+
+            $source = file_get_contents($fileName);
+            if ($source === false) {
+                self::$fileUseImports[$fileName] = [];
+                self::$fileFunctionImports[$fileName] = [];
+
+                return [];
+            }
+
+            self::parseFileMetadata($fileName, $source);
+        }
+
+        if ($namespace !== null && isset(self::$fileNamespaceFunctionImports[$fileName])) {
+            return self::$fileNamespaceFunctionImports[$fileName][$namespace] ?? [];
+        }
+
+        return self::$fileFunctionImports[$fileName] ?? [];
+    }
+
+    /**
+     * Resolves a function name using Reflection context (`use function` imports, namespace, and global fallback).
+     *
+     * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod $ref
+     */
+    public static function resolveFunctionName(string $name, \ReflectionClass|\ReflectionFunction|\ReflectionMethod $ref): string
+    {
+        if (str_starts_with($name, '\\')) {
+            return ltrim($name, '\\');
+        }
+
+        $fileName = $ref->getFileName();
+        $namespace = $fileName !== false && $fileName !== ''
+            ? self::resolveNamespaceFromReflection($ref, $fileName)
+            : match (true) {
+                $ref instanceof \ReflectionClass => $ref->getNamespaceName(),
+                $ref instanceof \ReflectionMethod => $ref->getDeclaringClass()->getNamespaceName(),
+                $ref instanceof \ReflectionFunction => $ref->getNamespaceName(),
+            };
+
+        if ($fileName !== false && $fileName !== '') {
+            return self::resolveFunctionNameForFile($name, $fileName, $namespace);
+        }
+
+        return self::resolveFunctionFromImportsAndNamespace($name, [], [], $namespace);
+    }
+
+    /**
+     * Resolves a function name using file context (`use function` imports, class/namespace `use` imports, namespace, and global fallback).
+     */
+    public static function resolveFunctionNameForFile(string $name, string $file, ?string $namespace = null): string
+    {
+        if (str_starts_with($name, '\\')) {
+            return ltrim($name, '\\');
+        }
+
+        $file = str_replace('\\', '/', $file);
+        $funcImports = self::getFunctionImportsFromFile($file, $namespace);
+        $classImports = self::getUseImportsFromFile($file, $namespace);
+        $resolvedNamespace = $namespace ?? self::getNamespaceFromFile($file);
+
+        return self::resolveFunctionFromImportsAndNamespace($name, $funcImports, $classImports, $resolvedNamespace);
+    }
+
+    /**
+     * @param array<string, string> $funcImports
+     * @param array<string, string> $classImports
+     */
+    private static function resolveFunctionFromImportsAndNamespace(
+        string $name,
+        array $funcImports,
+        array $classImports,
+        string $namespace
+    ): string {
+        if (isset($funcImports[$name])) {
+            return $funcImports[$name];
+        }
+
+        if (str_contains($name, '\\')) {
+            [$firstPart, $subPart] = explode('\\', $name, 2);
+            if (isset($classImports[$firstPart])) {
+                $candidate = $classImports[$firstPart] . '\\' . $subPart;
+                if (\function_exists($candidate)) {
+                    return $candidate;
+                }
+            }
+
+            if ($namespace !== '') {
+                $namespacedFn = $namespace . '\\' . $name;
+                if (\function_exists($namespacedFn)) {
+                    return $namespacedFn;
+                }
+            }
+
+            if (\function_exists($name)) {
+                return $name;
+            }
+
+            return $namespace !== '' ? $namespace . '\\' . $name : $name;
+        }
+
+        if ($namespace !== '') {
+            $namespacedFn = $namespace . '\\' . $name;
+            if (\function_exists($namespacedFn)) {
+                return $namespacedFn;
+            }
+        }
+
+        if (\function_exists($name)) {
+            return $name;
+        }
+
+        return $namespace !== '' ? $namespace . '\\' . $name : $name;
+    }
+
+    /**
+     * Finds the innermost enclosing named function or method (`Class::method`) at the given line in a file.
+     */
+    public static function findEnclosingCallableForLine(string $fileName, int $line): ?string
+    {
+        if ($fileName === '' || $line <= 0) {
+            return null;
+        }
+
+        $normalizedFile = str_replace('\\', '/', $fileName);
+
+        if (! isset(self::$fileCallableRanges[$normalizedFile])) {
+            self::$fileCallableRanges[$normalizedFile] = [];
+            if (file_exists($fileName)) {
+                $source = @file_get_contents($fileName);
+                if ($source !== false) {
+                    try {
+                        $stmts = \TypePHP\Internal\Io\StreamWrapper::getParser()->parse($source);
+                        if ($stmts !== null) {
+                            self::collectCallableRangesFromStmts($stmts, '', self::$fileCallableRanges[$normalizedFile]);
+                        }
+                    } catch (\Throwable $e) {
+                        DebugLog::swallowed($e); // @codeCoverageIgnore
+                    }
+                }
+            }
+        }
+
+        $bestCallable = null;
+        $bestSpan = PHP_INT_MAX;
+
+        foreach (self::$fileCallableRanges[$normalizedFile] as $range) {
+            if ($line >= $range['start'] && $line <= $range['end']) {
+                $span = $range['end'] - $range['start'];
+                if ($span <= $bestSpan) {
+                    $bestSpan = $span;
+                    $bestCallable = $range['callable'];
+                }
+            }
+        }
+
+        return $bestCallable;
+    }
+
+    /**
+     * @param array<\PhpParser\Node\Stmt> $stmts
+     * @param list<array{start: int, end: int, callable: string}> $ranges
+     */
+    private static function collectCallableRangesFromStmts(array $stmts, string $namespace, array &$ranges): void
+    {
+        foreach ($stmts as $stmt) {
+            if ($stmt instanceof \PhpParser\Node\Stmt\Namespace_) {
+                $ns = $stmt->name !== null ? $stmt->name->toString() : '';
+                self::collectCallableRangesFromStmts($stmt->stmts, $ns, $ranges);
+            } elseif ($stmt instanceof \PhpParser\Node\Stmt\Function_) {
+                $fnName = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
+                $ranges[] = [
+                    'start' => $stmt->getStartLine(),
+                    'end' => $stmt->getEndLine(),
+                    'callable' => $fnName,
+                ];
+            } elseif (
+                (
+                    $stmt instanceof \PhpParser\Node\Stmt\Class_
+                    || $stmt instanceof \PhpParser\Node\Stmt\Trait_
+                    || $stmt instanceof \PhpParser\Node\Stmt\Enum_
+                )
+                && $stmt->name !== null
+            ) {
+                $className = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
+                foreach ($stmt->stmts as $member) {
+                    if ($member instanceof \PhpParser\Node\Stmt\ClassMethod) {
+                        $ranges[] = [
+                            'start' => $member->getStartLine(),
+                            'end' => $member->getEndLine(),
+                            'callable' => $className . '::' . $member->name->toString(),
+                        ];
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -1774,6 +2018,8 @@ final class SpecialTypeResolver
         self::$fileNamespaces[$normalizedFile] = '';
         self::$fileUseImports[$normalizedFile] = [];
         self::$fileNamespaceUseImports[$normalizedFile] = [];
+        self::$fileFunctionImports[$normalizedFile] = [];
+        self::$fileNamespaceFunctionImports[$normalizedFile] = [];
         self::$anonymousTraitUseDocs[$normalizedFile] = [];
         unset(self::$fileNamespaceRanges[$normalizedFile]);
 
@@ -1784,6 +2030,9 @@ final class SpecialTypeResolver
             $imports = [];
             $allImports = [];
             $namespaceImports = [];
+            $funcImports = [];
+            $allFuncImports = [];
+            $namespaceFuncImports = [];
             $namespaceRanges = [];
             $hasSeenNamespace = false;
             $currentNsStartLine = 1;
@@ -1800,6 +2049,7 @@ final class SpecialTypeResolver
                 if ($token->id === T_NAMESPACE) {
                     if ($hasSeenNamespace) {
                         $namespaceImports[$namespace] = $imports;
+                        $namespaceFuncImports[$namespace] = $funcImports;
                         $namespaceRanges[] = [
                             'start' => $currentNsStartLine,
                             'end' => max($currentNsStartLine, $token->line - 1),
@@ -1807,11 +2057,15 @@ final class SpecialTypeResolver
                         ];
                     } elseif ($imports !== []) {
                         $namespaceImports[$namespace] = $imports;
+                        $namespaceFuncImports[$namespace] = $funcImports;
+                    } elseif ($funcImports !== []) {
+                        $namespaceFuncImports[$namespace] = $funcImports;
                     }
 
                     $hasSeenNamespace = true;
                     $currentNsStartLine = $token->line;
                     $imports = [];
+                    $funcImports = [];
 
                     $nsParts = [];
                     for ($j = $i + 1; $j < $count; $j++) {
@@ -1960,17 +2214,34 @@ final class SpecialTypeResolver
                                 }
                             }
 
-                            if (preg_match('/^(?:function|const)\s+/i', $prefix) !== 1) {
+                            $isFunctionGroup = false;
+                            $cleanPrefix = $prefix;
+                            if (preg_match('/^function\s+(.+)$/i', $prefix, $pMatch) === 1) {
+                                $isFunctionGroup = true;
+                                $cleanPrefix = trim($pMatch[1]);
+                            }
+
+                            if (preg_match('/^const\s+/i', $prefix) !== 1) {
                                 foreach (explode(',', $groupContent) as $part) {
                                     $part = trim($part);
-                                    if ($part === '' || preg_match('/^(?:function|const)\s+/i', $part) === 1) {
+                                    if ($part === '' || preg_match('/^const\s+/i', $part) === 1) {
                                         continue;
                                     }
+                                    $isFuncPart = $isFunctionGroup;
+                                    if (preg_match('/^function\s+(.+)$/i', $part, $partMatch) === 1) {
+                                        $isFuncPart = true;
+                                        $part = trim($partMatch[1]);
+                                    }
                                     if (preg_match('/^([a-zA-Z0-9_\\\\]+)(?:\s+as\s+([a-zA-Z0-9_]+))?$/i', $part, $m) === 1) {
-                                        $fqcn = ltrim(rtrim($prefix, '\\') . '\\' . trim($m[1]), '\\');
+                                        $fqcn = ltrim(rtrim($cleanPrefix, '\\') . '\\' . trim($m[1]), '\\');
                                         $alias = $m[2] ?? basename(str_replace('\\', '/', $fqcn));
-                                        $imports[$alias] = $fqcn;
-                                        $allImports[$alias] = $fqcn;
+                                        if ($isFuncPart) {
+                                            $funcImports[$alias] = $fqcn;
+                                            $allFuncImports[$alias] = $fqcn;
+                                        } else {
+                                            $imports[$alias] = $fqcn;
+                                            $allImports[$alias] = $fqcn;
+                                        }
                                     }
                                 }
                             }
@@ -1987,7 +2258,22 @@ final class SpecialTypeResolver
                     }
 
                     $trimmedUse = trim($useStatement);
-                    if ($trimmedUse === '' || preg_match('/^(?:function|const)\s+/i', $trimmedUse) === 1) {
+                    if ($trimmedUse === '' || preg_match('/^const\s+/i', $trimmedUse) === 1) {
+                        continue;
+                    }
+
+                    if (preg_match('/^function\s+(.+)$/i', $trimmedUse, $fnUseMatch) === 1) {
+                        $fnUseBody = trim($fnUseMatch[1]);
+                        foreach (explode(',', $fnUseBody) as $part) {
+                            $part = trim($part);
+                            if ($part !== '' && preg_match('/^([a-zA-Z0-9_\\\\]+)(?:\s+as\s+([a-zA-Z0-9_]+))?$/i', $part, $m) === 1) {
+                                $fqfn = ltrim(trim($m[1]), '\\');
+                                $alias = $m[2] ?? basename(str_replace('\\', '/', $fqfn));
+                                $funcImports[$alias] = $fqfn;
+                                $allFuncImports[$alias] = $fqfn;
+                            }
+                        }
+
                         continue;
                     }
 
@@ -2014,6 +2300,7 @@ final class SpecialTypeResolver
             }
 
             $namespaceImports[$namespace] = $imports;
+            $namespaceFuncImports[$namespace] = $funcImports;
             if ($hasSeenNamespace) {
                 $lastTokenLine = $count > 0 ? $tokens[$count - 1]->line : $currentNsStartLine;
                 $namespaceRanges[] = [
@@ -2024,14 +2311,18 @@ final class SpecialTypeResolver
             }
 
             self::$fileNamespaceUseImports[$normalizedFile] = $namespaceImports;
+            self::$fileNamespaceFunctionImports[$normalizedFile] = $namespaceFuncImports;
             if ($namespaceRanges !== []) {
                 self::$fileNamespaceRanges[$normalizedFile] = $namespaceRanges;
             }
             self::$fileUseImports[$normalizedFile] = $allImports;
+            self::$fileFunctionImports[$normalizedFile] = $allFuncImports;
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
             self::$fileUseImports[$normalizedFile] = [];
             self::$fileNamespaceUseImports[$normalizedFile] = [];
+            self::$fileFunctionImports[$normalizedFile] = [];
+            self::$fileNamespaceFunctionImports[$normalizedFile] = [];
             unset(self::$fileNamespaceRanges[$normalizedFile]);
         }
     }

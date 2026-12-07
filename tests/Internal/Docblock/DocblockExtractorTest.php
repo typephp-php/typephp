@@ -742,7 +742,7 @@ DOC;
                 ->and((string) $aliases['ExtractorFnPayload'])->toContain('positive-int')
                 ->and((string) $aliases['ExtractorFnPayload'])->toContain('non-empty-string')
                 ->and($aliases)->toHaveKey('LocalPair')
-                ->and($aliases['LocalPair'])->toBeInstanceOf(\TypePHP\Internal\Docblock\GenericTypeAlias::class)
+                ->and($aliases['LocalPair'])->toBeInstanceOf(TypePHP\Internal\Docblock\GenericTypeAlias::class)
             ;
         });
 

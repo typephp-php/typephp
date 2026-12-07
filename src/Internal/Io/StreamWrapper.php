@@ -1151,6 +1151,8 @@ final class StreamWrapper implements StreamWrapperInterface
         $lastNamespace = '';
         $mergedImports = [];
         $namespaceImports = [];
+        $mergedFunctionImports = [];
+        $namespaceFunctionImports = [];
         $namespaceRanges = [];
         $classTraitUseDocs = [];
         $anonymousTraitUseDocs = [];
@@ -1174,7 +1176,9 @@ final class StreamWrapper implements StreamWrapperInterface
                     $ns,
                     $mergedImports,
                     $namespaceImports,
-                    $classTraitUseDocs
+                    $classTraitUseDocs,
+                    $mergedFunctionImports,
+                    $namespaceFunctionImports
                 );
             } else {
                 $topLevelOtherStmts[] = $stmt;
@@ -1187,7 +1191,9 @@ final class StreamWrapper implements StreamWrapperInterface
                 '',
                 $mergedImports,
                 $namespaceImports,
-                $classTraitUseDocs
+                $classTraitUseDocs,
+                $mergedFunctionImports,
+                $namespaceFunctionImports
             );
         }
 
@@ -1216,7 +1222,9 @@ final class StreamWrapper implements StreamWrapperInterface
             $classTraitUseDocs,
             $anonymousTraitUseDocs,
             $namespaceImports,
-            $namespaceRanges
+            $namespaceRanges,
+            $mergedFunctionImports,
+            $namespaceFunctionImports
         );
     }
 
@@ -1227,27 +1235,37 @@ final class StreamWrapper implements StreamWrapperInterface
      * @param array<string, string> $mergedImports
      * @param array<string, array<string, string>> $namespaceImports
      * @param array<string, array<int, string>> $classTraitUseDocs
+     * @param array<string, string> $mergedFunctionImports
+     * @param array<string, array<string, string>> $namespaceFunctionImports
      */
     private static function scanNamespaceStatements(
         array $statements,
         string $ns,
         array &$mergedImports,
         array &$namespaceImports,
-        array &$classTraitUseDocs
+        array &$classTraitUseDocs,
+        array &$mergedFunctionImports = [],
+        array &$namespaceFunctionImports = []
     ): void {
         $nsImports = $namespaceImports[$ns] ?? [];
+        $nsFuncImports = $namespaceFunctionImports[$ns] ?? [];
 
         foreach ($statements as $stmt) {
             if ($stmt instanceof \PhpParser\Node\Stmt\Use_) {
-                if ($stmt->type !== \PhpParser\Node\Stmt\Use_::TYPE_NORMAL) {
-                    continue;
-                }
-
-                foreach ($stmt->uses as $use) {
-                    $fqcn = $use->name->toString();
-                    $alias = $use->getAlias()->toString();
-                    $nsImports[$alias] = $fqcn;
-                    $mergedImports[$alias] = $fqcn;
+                if ($stmt->type === \PhpParser\Node\Stmt\Use_::TYPE_NORMAL) {
+                    foreach ($stmt->uses as $use) {
+                        $fqcn = $use->name->toString();
+                        $alias = $use->getAlias()->toString();
+                        $nsImports[$alias] = $fqcn;
+                        $mergedImports[$alias] = $fqcn;
+                    }
+                } elseif ($stmt->type === \PhpParser\Node\Stmt\Use_::TYPE_FUNCTION) {
+                    foreach ($stmt->uses as $use) {
+                        $fqfn = $use->name->toString();
+                        $alias = $use->getAlias()->toString();
+                        $nsFuncImports[$alias] = $fqfn;
+                        $mergedFunctionImports[$alias] = $fqfn;
+                    }
                 }
             } elseif ($stmt instanceof \PhpParser\Node\Stmt\GroupUse) {
                 $prefix = $stmt->prefix->toString();
@@ -1257,14 +1275,16 @@ final class StreamWrapper implements StreamWrapperInterface
                         ? $use->type
                         : $stmt->type;
 
-                    if ($effectiveType !== \PhpParser\Node\Stmt\Use_::TYPE_NORMAL) {
-                        continue;
-                    }
-
                     $fqcn = $prefix . '\\' . $use->name->toString();
                     $alias = $use->getAlias()->toString();
-                    $nsImports[$alias] = $fqcn;
-                    $mergedImports[$alias] = $fqcn;
+
+                    if ($effectiveType === \PhpParser\Node\Stmt\Use_::TYPE_NORMAL) {
+                        $nsImports[$alias] = $fqcn;
+                        $mergedImports[$alias] = $fqcn;
+                    } elseif ($effectiveType === \PhpParser\Node\Stmt\Use_::TYPE_FUNCTION) {
+                        $nsFuncImports[$alias] = $fqcn;
+                        $mergedFunctionImports[$alias] = $fqcn;
+                    }
                 }
             } elseif (
                 (
@@ -1287,5 +1307,6 @@ final class StreamWrapper implements StreamWrapperInterface
         }
 
         $namespaceImports[$ns] = $nsImports;
+        $namespaceFunctionImports[$ns] = $nsFuncImports;
     }
 }

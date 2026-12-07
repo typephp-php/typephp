@@ -38,7 +38,8 @@ final class ClosureContractInjector
         ?array $classContext = null,
         string $currentFile = '',
         ?string $currentNamespace = null,
-        int $closureSequence = 0
+        int $closureSequence = 0,
+        ?string $enclosingCallable = null
     ): void {
         $docText = $doc->getText();
 
@@ -152,7 +153,7 @@ final class ClosureContractInjector
             12
         ) . '}';
 
-        $descriptorAst = self::buildDescriptorAst($docText, $node, $classContext, $currentNamespace ?? '');
+        $descriptorAst = self::buildDescriptorAst($docText, $node, $classContext, $currentNamespace ?? '', $enclosingCallable);
         $thisArg = self::resolveThisArg($node, $classContext);
         $needsReturnVars = $hasParam && $paramCount > 0 && (
             ($returnTypeNode !== null && ConditionalChecker::containsConditional($returnTypeNode))
@@ -1361,7 +1362,7 @@ final class ClosureContractInjector
      */
     private static function resolveThisArg(Node\Expr\Closure|Node\Expr\ArrowFunction $node, ?array $classContext): Node\Expr
     {
-        if ($classContext === null) {
+        if ($classContext === null || (! isset($classContext['name']) && ($classContext['isAnonymous'] ?? false) === false)) {
             return new Node\Expr\ConstFetch(new Node\Name('null'));
         }
 
@@ -1386,7 +1387,8 @@ final class ClosureContractInjector
         string $docText,
         Node\Expr\Closure|Node\Expr\ArrowFunction $node,
         ?array $classContext,
-        string $namespace
+        string $namespace,
+        ?string $enclosingCallable = null
     ): Node\Expr\Array_ {
         $enclosingClassExpr = new Node\Expr\ConstFetch(new Node\Name('null'));
         if ($classContext !== null) {
@@ -1396,6 +1398,10 @@ final class ClosureContractInjector
                 $enclosingClassExpr = new Node\Scalar\String_($classContext['name']);
             }
         }
+
+        $enclosingCallableExpr = $enclosingCallable !== null && $enclosingCallable !== ''
+            ? new Node\Scalar\String_($enclosingCallable)
+            : new Node\Expr\ConstFetch(new Node\Name('null'));
 
         $paramsMetaItems = [];
         foreach ($node->params as $param) {
@@ -1424,6 +1430,7 @@ final class ClosureContractInjector
             new Node\ArrayItem(new Node\Expr\Array_($paramsMetaItems)),
             new Node\ArrayItem(self::boolAst(self::astReturnAllowsNullNatively($node->returnType))),
             new Node\ArrayItem(self::boolAst(self::isAstNonNullArrayType($node->returnType))),
+            new Node\ArrayItem($enclosingCallableExpr),
         ]);
     }
 
