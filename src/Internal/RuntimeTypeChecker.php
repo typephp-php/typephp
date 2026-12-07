@@ -221,6 +221,11 @@ final class RuntimeTypeChecker
     private static array $genericReturnPlanCache = [];
 
     /**
+     * @var array<string, array<string, string>>
+     */
+    private static array $traitGenericReturnPlanCache = [];
+
+    /**
      * @var array<string, array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>}>>
      */
     private static array $traitScopePlanCache = [];
@@ -249,12 +254,12 @@ final class RuntimeTypeChecker
     private static array $simpleClassStringTemplatePlanCache = [];
 
     /**
-     * @var array<string, true>
+     * @var array<string, list<string>>
      */
     private static array $identitySelfReturnCache = [];
 
     /**
-     * @var array<string, array<string, true>>
+     * @var array<string, array<string, list<string>>>
      */
     private static array $traitIdentitySelfReturnCache = [];
 
@@ -291,6 +296,7 @@ final class RuntimeTypeChecker
         self::$simpleCtorTemplatePlanCache = [];
         self::$simpleReturnPlanCache = [];
         self::$genericReturnPlanCache = [];
+        self::$traitGenericReturnPlanCache = [];
         self::$hasMethodTemplatesCache = [];
         self::$checkedStaticProperties = [];
         IgnoreManager::reset();
@@ -2381,8 +2387,23 @@ final class RuntimeTypeChecker
             && TemplateManager::$instanceTemplateBindings !== null
             && isset(TemplateManager::$instanceTemplateBindings[$thisOrClass])
         ) {
-            if (isset(self::$identitySelfReturnCache[$function]) || isset(self::$traitIdentitySelfReturnCache[$function][$thisOrClass::class])) {
-                return $value;
+            $reqTemplates = self::$identitySelfReturnCache[$function]
+                ?? self::$traitIdentitySelfReturnCache[$function][$thisOrClass::class]
+                ?? null;
+
+            if ($reqTemplates !== null) {
+                $instBindings = TemplateManager::$instanceTemplateBindings[$thisOrClass];
+                $allBound = true;
+                foreach ($reqTemplates as $rtName) {
+                    if (! isset($instBindings[$rtName])) {
+                        $allBound = false;
+
+                        break;
+                    }
+                }
+                if ($allBound) {
+                    return $value;
+                }
             }
         }
 
@@ -2432,6 +2453,24 @@ final class RuntimeTypeChecker
             }
         }
 
+        if (\is_object($thisOrClass) && isset(self::$traitGenericReturnPlanCache[$function][$thisOrClass::class])) {
+            $boundType = TemplateManager::getInstanceBoundTypeFast($thisOrClass, self::$traitGenericReturnPlanCache[$function][$thisOrClass::class]);
+            if ($boundType instanceof IdentifierTypeNode) {
+                $tName = $boundType->name;
+                if (
+                    ($tName === 'int' && \is_int($value))
+                    || ($tName === 'string' && \is_string($value))
+                    || ($tName === 'bool' && \is_bool($value))
+                    || ($tName === 'float' && (\is_float($value) || \is_int($value)))
+                    || ($tName === 'array' && \is_array($value))
+                    || (\is_object($value) && ($value instanceof $tName) && ! ($value instanceof Traversable))
+                    || $tName === 'mixed'
+                ) {
+                    return $value;
+                }
+            }
+        }
+
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
         $effectiveFunction = $thisOrClass === null
             ? $function
@@ -2444,7 +2483,18 @@ final class RuntimeTypeChecker
             && isset(TemplateManager::$instanceTemplateBindings[$thisObj])
             && isset(self::$identitySelfReturnCache[$effectiveFunction])
         ) {
-            return $value;
+            $instBindings = TemplateManager::$instanceTemplateBindings[$thisObj];
+            $allBound = true;
+            foreach (self::$identitySelfReturnCache[$effectiveFunction] as $rtName) {
+                if (! isset($instBindings[$rtName])) {
+                    $allBound = false;
+
+                    break;
+                }
+            }
+            if ($allBound) {
+                return $value;
+            }
         }
 
         if ($value === null && isset(self::$nullableReturnCache[$effectiveFunction])) {
@@ -2611,11 +2661,15 @@ final class RuntimeTypeChecker
             && ! ($contract['returnIsThis'] ?? false)
             && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])
         ) {
-            if ($declaringClass !== null && $function === $effectiveFunction) {
-                self::$genericReturnPlanCache[$function] = [
-                    'class' => $declaringClass,
-                    'templateName' => $returnTypeNode->name,
-                ];
+            if ($declaringClass !== null) {
+                if ($function === $effectiveFunction) {
+                    self::$genericReturnPlanCache[$function] = [
+                        'class' => $declaringClass,
+                        'templateName' => $returnTypeNode->name,
+                    ];
+                } elseif (HierarchyResolver::getTraitAliases($thisObj::class) === []) {
+                    self::$traitGenericReturnPlanCache[$function][$thisObj::class] = $returnTypeNode->name;
+                }
             }
         }
 
@@ -2623,28 +2677,41 @@ final class RuntimeTypeChecker
             ! $isDynamicDispatch
             && $thisObj !== null
             && $declaringClass !== null
-            && $returnTypeNode instanceof GenericTypeNode
+            && ($returnTypeNode instanceof GenericTypeNode || $returnTypeNode instanceof \PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode)
             && $contract['templates'] === []
             && $contract['classTemplates'] !== []
             && \count($contract['aliases']) === 0
             && ! ($contract['returnHasConditional'] ?? true)
             && ! ($contract['returnIsThis'] ?? false)
             && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])
-            && self::isIdentitySelfGenericReturn($returnTypeNode, $declaringClass, $thisObj, $contract['classTemplates'])
         ) {
-            self::$identitySelfReturnCache[$effectiveFunction] = true;
-            if ($function === $effectiveFunction) {
-                self::$identitySelfReturnCache[$function] = true;
-            } elseif (HierarchyResolver::getTraitAliases($thisObj::class) === []) {
-                self::$traitIdentitySelfReturnCache[$function][$thisObj::class] = true;
-            }
+            $identityTemplateNames = self::resolveIdentitySelfGenericReturnTemplates($returnTypeNode, $declaringClass, $thisObj, $contract['classTemplates']);
+            if ($identityTemplateNames !== null) {
+                self::$identitySelfReturnCache[$effectiveFunction] = $identityTemplateNames;
+                if ($function === $effectiveFunction) {
+                    self::$identitySelfReturnCache[$function] = $identityTemplateNames;
+                } elseif (HierarchyResolver::getTraitAliases($thisObj::class) === []) {
+                    self::$traitIdentitySelfReturnCache[$function][$thisObj::class] = $identityTemplateNames;
+                }
 
-            if (
-                $value === $thisObj
-                && TemplateManager::$instanceTemplateBindings !== null
-                && isset(TemplateManager::$instanceTemplateBindings[$thisObj])
-            ) {
-                return $value;
+                if (
+                    $value === $thisObj
+                    && TemplateManager::$instanceTemplateBindings !== null
+                    && isset(TemplateManager::$instanceTemplateBindings[$thisObj])
+                ) {
+                    $instBindings = TemplateManager::$instanceTemplateBindings[$thisObj];
+                    $allBound = true;
+                    foreach ($identityTemplateNames as $rtName) {
+                        if (! isset($instBindings[$rtName])) {
+                            $allBound = false;
+
+                            break;
+                        }
+                    }
+                    if ($allBound) {
+                        return $value;
+                    }
+                }
             }
         }
 
@@ -2673,57 +2740,86 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * Checks whether a GenericTypeNode return contract is an exact identity self-return
-     * (e.g. `@return self<T1, T2>` or `@return static<T1, T2>`) matching the class's declared template order.
+     * Checks whether a GenericTypeNode (or IntersectionTypeNode containing one) return contract
+     * is an exact identity self-return (e.g. `@return self<T>`, `@return MutableMap<K,V>`,
+     * `@return MutableTrackedMap<K,V>&TrackedResult`), returning the required bound template names or null.
      *
      * @param array<string, TemplateTagValueNode> $classTemplates
+     *
+     * @return list<string>|null
      */
-    private static function isIdentitySelfGenericReturn(
-        GenericTypeNode $returnTypeNode,
+    private static function resolveIdentitySelfGenericReturnTemplates(
+        TypeNode $returnTypeNode,
         string $declaringClass,
         object $thisObj,
         array $classTemplates
-    ): bool {
+    ): ?array {
         if ($classTemplates === []) {
-            return false;
+            return null;
         }
 
-        $baseName = (string) $returnTypeNode->type;
-        $baseLower = strtolower($baseName);
         $runtimeClass = $thisObj::class;
+        $genericNode = null;
 
-        $isSelfRef = match ($baseLower) {
-            'self', 'static', '$this' => true,
-            default => ltrim($baseName, '\\') === $declaringClass || ltrim($baseName, '\\') === $runtimeClass,
-        };
-
-        if (! $isSelfRef) {
-            return false;
+        if ($returnTypeNode instanceof GenericTypeNode) {
+            $genericNode = $returnTypeNode;
+        } elseif ($returnTypeNode instanceof \PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode) {
+            foreach ($returnTypeNode->types as $member) {
+                if ($member instanceof GenericTypeNode) {
+                    if ($genericNode !== null) {
+                        return null;
+                    }
+                    $genericNode = $member;
+                } elseif ($member instanceof IdentifierTypeNode) {
+                    $mName = ltrim($member->name, '\\');
+                    if (! ClassNameValidator::isValid($mName) || ! is_a($runtimeClass, $mName, true)) {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+            }
         }
 
-        $runtimeDeclaredNames = TemplateManager::getDeclaredClassTemplateNames($runtimeClass);
-        if ($runtimeClass !== $declaringClass && $runtimeDeclaredNames !== []) {
-            return false;
+        if ($genericNode === null) {
+            return null;
         }
 
-        $targetNames = $runtimeDeclaredNames !== [] ? $runtimeDeclaredNames : array_keys($classTemplates);
-        if (\count($returnTypeNode->genericTypes) !== \count($targetNames)) {
-            return false;
+        $baseName = ltrim((string) $genericNode->type, '\\');
+        $baseLower = strtolower($baseName);
+
+        if ($baseLower === 'self' || $baseLower === 'static' || $baseLower === '$this') {
+            $targetClass = ($baseLower === 'self') ? $declaringClass : $runtimeClass;
+        } elseif ($baseName === $declaringClass || $baseName === $runtimeClass) {
+            $targetClass = $baseName;
+        } elseif (ClassNameValidator::isValid($baseName) && is_a($runtimeClass, $baseName, true)) {
+            $targetClass = $baseName;
+        } else {
+            return null;
+        }
+
+        $targetNames = TemplateManager::getDeclaredClassTemplateNames($targetClass);
+        if ($targetNames === []) {
+            $targetNames = array_keys($classTemplates);
+        }
+
+        if (\count($genericNode->genericTypes) !== \count($targetNames)) {
+            return null;
         }
 
         foreach ($targetNames as $idx => $tName) {
-            $gt = $returnTypeNode->genericTypes[$idx] ?? null;
-            if (! ($gt instanceof IdentifierTypeNode) || $gt->name !== $tName) {
-                return false;
+            $gt = $genericNode->genericTypes[$idx] ?? null;
+            if (! ($gt instanceof IdentifierTypeNode) || $gt->name !== $tName || ! isset($classTemplates[$tName])) {
+                return null;
             }
 
-            $variance = $returnTypeNode->variances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
+            $variance = $genericNode->variances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
             if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
-                return false;
+                return null;
             }
         }
 
-        return true;
+        return $targetNames;
     }
 
     private static function executeSimpleReturnPlan(

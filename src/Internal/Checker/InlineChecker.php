@@ -161,6 +161,30 @@ final class InlineChecker
     private static array $substitutedClassContextCache = [];
 
     /**
+     * Per-property template metadata cache:
+     * [$className][$propName] => array{
+     *     allTemplates: array<string, \PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode>,
+     *     isDynamic: bool,
+     *     context: string
+     * }
+     *
+     * @var array<string, array<string, array{
+     *     allTemplates: array<string, \PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode>,
+     *     isDynamic: bool,
+     *     context: string
+     * }>>
+     */
+    private static array $propertyTemplateMetaCache = [];
+
+    /**
+     * Cross-instance substituted property generic type cache:
+     * [$className][$propName][$sig] => array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}
+     *
+     * @var array<string, array<string, array<string, array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}>>>
+     */
+    private static array $substitutedPropertyTypeCache = [];
+
+    /**
      * Resets internal type node and function caches. Useful for test isolation.
      */
     public static function reset(): void
@@ -171,6 +195,8 @@ final class InlineChecker
         self::$refClassCache = [];
         self::$resolvedBaseClassContextCache = [];
         self::$substitutedClassContextCache = [];
+        self::$propertyTemplateMetaCache = [];
+        self::$substitutedPropertyTypeCache = [];
         self::$nullPropertyCache = [];
         self::$propertyUsesTemplatesCache = [];
         self::$classHasSelfOutCache = [];
@@ -1626,12 +1652,57 @@ final class InlineChecker
             }
         }
 
-        $allTemplates = DocblockParser::parseClassTemplates($className);
+        $meta = $propName !== '' ? (self::$propertyTemplateMetaCache[$className][$propName] ?? null) : null;
+        if ($meta === null) {
+            $allTemplates = DocblockParser::parseClassTemplates($className);
+            if ($allTemplates === []) {
+                $contract = DocblockParser::parse($className . '::__construct');
+                $allTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
+            }
 
-        if ($allTemplates === []) {
-            $constructorTarget = $className . '::__construct';
-            $contract = DocblockParser::parse($constructorTarget);
-            $allTemplates = [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
+            $rawStr = (string) $typeNode;
+            $meta = [
+                'allTemplates' => $allTemplates,
+                'isDynamic' => str_contains($rawStr, 'static') || str_contains($rawStr, '$this'),
+                'context' => 'Property ' . $className . '::$' . $propName,
+            ];
+
+            if ($propName !== '') {
+                self::$propertyTemplateMetaCache[$className][$propName] = $meta;
+            }
+        }
+
+        $allTemplates = $meta['allTemplates'];
+        $isDynamic = $meta['isDynamic'];
+
+        $sig = null;
+        if ($propName !== '' && ! $isDynamic && \count($boundTemplates) <= 4) {
+            $boundCount = \count($boundTemplates);
+            if ($boundCount === 0) {
+                $sig = '';
+            } elseif ($boundCount === 1) {
+                $firstKey = (string) array_key_first($boundTemplates);
+                $first = $boundTemplates[$firstKey];
+                $sig = $firstKey . '=' . ($first instanceof IdentifierTypeNode ? $first->name : (string) $first);
+            } else {
+                $sig = '';
+                foreach ($boundTemplates as $k => $v) {
+                    $sig .= $k . '=' . ($v instanceof IdentifierTypeNode ? $v->name : (string) $v) . '|';
+                }
+            }
+
+            if (str_contains($sig, 'static') || str_contains($sig, '$this')) {
+                $sig = null;
+            } elseif ($fallbackKeys !== []) {
+                $sig .= '!fb:' . implode(',', array_keys($fallbackKeys));
+            }
+
+            if ($sig !== null && isset(self::$substitutedPropertyTypeCache[$className][$propName][$sig])) {
+                [$resolvedType, $fallbackMeta] = self::$substitutedPropertyTypeCache[$className][$propName][$sig];
+                self::storeInstancePropertyCache($object, $boundTemplates, $fallbackKeys, $propName, $resolvedType, $fallbackMeta);
+
+                return [$resolvedType, $fallbackMeta];
+            }
         }
 
         $fallbackMeta = [0, []];
@@ -1642,11 +1713,11 @@ final class InlineChecker
             $fallbackMeta = TemplateManager::collectUnboundGenericArgIndices($typeNode, $concreteBindings, $allTemplates);
             $subNode = TemplateSubstitutor::substitute($typeNode, $boundTemplates, $allTemplates);
 
-            if ($subNode !== $typeNode && (class_exists($className, false) || interface_exists($className, false) || trait_exists($className, false) || class_exists($className))) {
+            if (($isDynamic || $subNode instanceof OffsetAccessTypeNode) && (class_exists($className, false) || interface_exists($className, false) || trait_exists($className, false) || class_exists($className))) {
                 try {
                     /** @var class-string<object> $className */
-                    $refClass = new \ReflectionClass($className);
-                    $typeNode = SpecialTypeResolver::resolve($subNode, $refClass);
+                    $refClass = self::$refClassCache[$className] ??= new \ReflectionClass($className);
+                    $typeNode = SpecialTypeResolver::resolve($subNode, $refClass, $object);
                 } catch (\ReflectionException $e) {
                     DebugLog::swallowed($e); // @codeCoverageIgnore
                     $typeNode = $subNode;
@@ -1656,24 +1727,44 @@ final class InlineChecker
             }
         }
 
+        if ($sig !== null && $propName !== '') {
+            self::$substitutedPropertyTypeCache[$className][$propName][$sig] = [$typeNode, $fallbackMeta];
+        }
+
         if ($propName !== '') {
-            self::$instancePropertyTypeCache ??= new \WeakMap();
-            $entry = self::$instancePropertyTypeCache[$object] ?? null;
-            if ($entry === null || $entry['bindings'] !== $boundTemplates || $entry['fallbackKeys'] !== $fallbackKeys) {
-                self::$instancePropertyTypeCache[$object] = [
-                    'bindings' => $boundTemplates,
-                    'fallbackKeys' => $fallbackKeys,
-                    'props' => [$propName => $typeNode],
-                    'fallbacks' => [$propName => $fallbackMeta],
-                ];
-            } else {
-                $entry['props'][$propName] = $typeNode;
-                $entry['fallbacks'][$propName] = $fallbackMeta;
-                self::$instancePropertyTypeCache[$object] = $entry;
-            }
+            self::storeInstancePropertyCache($object, $boundTemplates, $fallbackKeys, $propName, $typeNode, $fallbackMeta);
         }
 
         return [$typeNode, $fallbackMeta];
+    }
+
+    /**
+     * @param array<string, TypeNode> $boundTemplates
+     * @param array<string, true> $fallbackKeys
+     * @param array{0: int, 1: array<int, true>} $fallbackMeta
+     */
+    private static function storeInstancePropertyCache(
+        object $object,
+        array $boundTemplates,
+        array $fallbackKeys,
+        string $propName,
+        TypeNode $typeNode,
+        array $fallbackMeta
+    ): void {
+        self::$instancePropertyTypeCache ??= new \WeakMap();
+        $entry = self::$instancePropertyTypeCache[$object] ?? null;
+        if ($entry === null || $entry['bindings'] !== $boundTemplates || $entry['fallbackKeys'] !== $fallbackKeys) {
+            self::$instancePropertyTypeCache[$object] = [
+                'bindings' => $boundTemplates,
+                'fallbackKeys' => $fallbackKeys,
+                'props' => [$propName => $typeNode],
+                'fallbacks' => [$propName => $fallbackMeta],
+            ];
+        } else {
+            $entry['props'][$propName] = $typeNode;
+            $entry['fallbacks'][$propName] = $fallbackMeta;
+            self::$instancePropertyTypeCache[$object] = $entry;
+        }
     }
 
     /**

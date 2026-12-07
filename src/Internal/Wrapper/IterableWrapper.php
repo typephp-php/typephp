@@ -77,10 +77,16 @@ final class IterableWrapper
      */
     private static array $resolvedIterableCache = [];
 
+    /**
+     * @var \WeakMap<TypeNode, bool>|null
+     */
+    private static ?\WeakMap $containsTraversableCache = null;
+
     public static function reset(): void
     {
         self::$iterablePlanCache = [];
         self::$resolvedIterableCache = [];
+        self::$containsTraversableCache = null;
     }
 
     /**
@@ -88,6 +94,20 @@ final class IterableWrapper
      * (including nullable and union forms such as ?iterable<int> or iterable<int>|false).
      */
     public static function containsTraversableIterable(TypeNode $typeNode): bool
+    {
+        if ($typeNode instanceof IdentifierTypeNode) {
+            return isset(self::STANDARD_ITERABLES[strtolower(ltrim($typeNode->name, '\\'))]);
+        }
+
+        self::$containsTraversableCache ??= new \WeakMap();
+        if (isset(self::$containsTraversableCache[$typeNode])) {
+            return self::$containsTraversableCache[$typeNode];
+        }
+
+        return self::$containsTraversableCache[$typeNode] = self::computeContainsTraversableIterable($typeNode);
+    }
+
+    private static function computeContainsTraversableIterable(TypeNode $typeNode): bool
     {
         while ($typeNode instanceof NullableTypeNode) {
             $typeNode = $typeNode->type;

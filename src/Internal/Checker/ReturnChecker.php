@@ -208,7 +208,7 @@ final class ReturnChecker
             return $value;
         }
 
-        $allTemplates = [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
+        $allTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
 
         return self::evaluateReturn(
             $returnTypeNode,
@@ -268,7 +268,7 @@ final class ReturnChecker
             if ($allTemplates === []) {
                 $constructorTarget = $className . '::__construct';
                 $contract = DocblockParser::parse($constructorTarget);
-                $allTemplates = [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
+                $allTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
             }
 
             $boundTemplates = TemplateManager::getBoundTemplates('none', $thisObj, $allTemplates);

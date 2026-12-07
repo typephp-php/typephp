@@ -156,9 +156,74 @@ final class ParamChecker
      * they are expressed in, and the reflection context they resolve against. All class-derived;
      * only the instance bindings are applied per call.
      *
-     * @var array<string, array{key: ?TypeNode, value: ?TypeNode, templates: array<string, TemplateTagValueNode>, context: \ReflectionClass<object>|\ReflectionMethod}|null>
+     * @var array<string, array{
+     *     key: ?TypeNode,
+     *     value: ?TypeNode,
+     *     templates: array<string, TemplateTagValueNode>,
+     *     context: \ReflectionClass<object>|\ReflectionMethod,
+     *     keyUsesTemplates: bool,
+     *     valUsesTemplates: bool,
+     *     keyIsDynamic: bool,
+     *     valIsDynamic: bool
+     * }|null>
      */
     private static array $traversablePlanCache = [];
+
+    /**
+     * Per-Generator-instance resolved [keyType, valueType] cache: avoids repeating ReflectionGenerator
+     * as a Generator flows across multiple collection/store constructor layers.
+     *
+     * @var \WeakMap<\Generator<mixed, mixed>, array{0: ?TypeNode, 1: ?TypeNode}>|null
+     */
+    private static ?\WeakMap $generatorItemTypesCache = null;
+
+    /**
+     * Per-generator-function static contract plan cache:
+     * [$planKey] => ?array{
+     *     key: ?TypeNode,
+     *     value: ?TypeNode,
+     *     templates: array<string, TemplateTagValueNode>,
+     *     keyUsesTemplates: bool,
+     *     valUsesTemplates: bool,
+     *     keyIsDynamic: bool,
+     *     valIsDynamic: bool,
+     *     keyHasConditional: bool,
+     *     valHasConditional: bool,
+     *     functionName: string,
+     *     context: \ReflectionFunctionAbstract|null
+     * }
+     *
+     * @var array<string, ?array{
+     *     key: ?TypeNode,
+     *     value: ?TypeNode,
+     *     templates: array<string, TemplateTagValueNode>,
+     *     keyUsesTemplates: bool,
+     *     valUsesTemplates: bool,
+     *     keyIsDynamic: bool,
+     *     valIsDynamic: bool,
+     *     keyHasConditional: bool,
+     *     valHasConditional: bool,
+     *     functionName: string,
+     *     context: \ReflectionFunctionAbstract|null
+     * }>
+     */
+    private static array $generatorContractPlanCache = [];
+
+    /**
+     * Cache for resolved non-dynamic template upper bounds:
+     * [$effectiveFunction][$templateName] => ?TypeNode (null = dynamic, must resolve per $thisObj)
+     *
+     * @var array<string, array<string, ?TypeNode>>
+     */
+    private static array $resolvedTemplateBoundCache = [];
+
+    /**
+     * Memoized covariant bound satisfaction results for IdentifierTypeNode candidates:
+     * [$effectiveFunction][$templateName][$inferredTypeName] => bool
+     *
+     * @var array<string, array<string, array<string, bool>>>
+     */
+    private static array $boundSatisfiedCache = [];
 
     /**
      * In-memory cache for callable parameter nodes per function.
@@ -224,6 +289,10 @@ final class ParamChecker
         self::$genericObjectContextCache = [];
         self::$genericObjectTargetCache = [];
         self::$traversablePlanCache = [];
+        self::$generatorItemTypesCache = null;
+        self::$generatorContractPlanCache = [];
+        self::$resolvedTemplateBoundCache = [];
+        self::$boundSatisfiedCache = [];
         self::$callableNodesCache = [];
         self::$paramDynamicCache = [];
         self::$templateBoundPlanCache = [];
@@ -1955,6 +2024,30 @@ final class ParamChecker
             return true;
         }
 
+        $identName = $inferredType instanceof IdentifierTypeNode ? $inferredType->name : null;
+
+        if (! isset(self::$resolvedTemplateBoundCache[$effectiveFunction]) || ! \array_key_exists($templateName, self::$resolvedTemplateBoundCache[$effectiveFunction])) {
+            $boundStr = (string) $templateTag->bound;
+            $isDynamic = str_contains($boundStr, 'static') || str_contains($boundStr, '$this');
+            self::$resolvedTemplateBoundCache[$effectiveFunction][$templateName] = $isDynamic
+                ? null
+                : SpecialTypeResolver::resolve($templateTag->bound, $effectiveFunction, null);
+        }
+
+        $cachedBound = self::$resolvedTemplateBoundCache[$effectiveFunction][$templateName];
+        if ($cachedBound !== null) {
+            if ($identName !== null && isset(self::$boundSatisfiedCache[$effectiveFunction][$templateName][$identName])) {
+                return self::$boundSatisfiedCache[$effectiveFunction][$templateName][$identName];
+            }
+
+            $ok = TemplateManager::checkVariance($inferredType, $cachedBound, GenericTypeNode::VARIANCE_COVARIANT);
+            if ($identName !== null) {
+                self::$boundSatisfiedCache[$effectiveFunction][$templateName][$identName] = $ok;
+            }
+
+            return $ok;
+        }
+
         $resolvedBound = SpecialTypeResolver::resolve($templateTag->bound, $effectiveFunction, $thisObj);
 
         return TemplateManager::checkVariance($inferredType, $resolvedBound, GenericTypeNode::VARIANCE_COVARIANT);
@@ -2369,84 +2462,7 @@ final class ParamChecker
 
         if ($value instanceof \Generator) {
             TemplateManager::markGeneratorInferred($thisObj, $effectiveFunction);
-
-            try {
-                $refGen = new \ReflectionGenerator($value);
-                $genFunc = $refGen->getFunction();
-                $genDoc = $genFunc->getDocComment();
-                if ($genDoc !== false) {
-                    $phpDocNode = DocblockExtractor::parseDocString($genDoc);
-                    $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
-                    if ($returnTag !== null) {
-                        $genContract = GeneratorEvaluator::extractContract($returnTag->type);
-                        if ($genContract !== null) {
-                            $inferredKey = $genContract['key'];
-                            $inferredVal = $genContract['value'];
-
-                            $genThis = $refGen->getThis();
-                            $boundOnGenThis = ($genThis !== null)
-                                ? TemplateManager::getBoundTemplatesForInstance($genThis)
-                                : [];
-
-                            $genMethodTemplates = DocblockExtractor::extractTemplates($phpDocNode);
-                            $genClassTemplates = [];
-                            $genAliases = [];
-                            $genContext = null;
-
-                            if ($genFunc instanceof \ReflectionMethod) {
-                                $genContext = $genFunc;
-                                $declaringClassName = $genFunc->getDeclaringClass()->getName();
-                                $genClassTemplates = DocblockParser::parseClassTemplates($declaringClassName);
-                                $genAliases = DocblockParser::parseClassAliases($declaringClassName);
-                                DocblockExtractor::extractAliases($phpDocNode, $genAliases, $genFunc);
-                                $genFunctionName = $declaringClassName . '::' . $genFunc->getName();
-                            } elseif ($genFunc instanceof \ReflectionFunction) {
-                                $genContext = $genFunc;
-                                DocblockExtractor::extractAliases($phpDocNode, $genAliases, $genFunc);
-                                $genFunctionName = $genFunc->getName();
-                            } else {
-                                $genFunctionName = $genFunc->getName();
-                            }
-
-                            $allGenDeclaredTemplates = [...$genClassTemplates, ...$genMethodTemplates];
-
-                            if ($inferredKey !== null) {
-                                if ($genAliases !== []) {
-                                    $inferredKey = DocblockParser::substituteAliases($inferredKey, $genAliases);
-                                }
-                                $inferredKey = TemplateSubstitutor::substitute($inferredKey, $boundOnGenThis, $allGenDeclaredTemplates);
-                                if ($genContext !== null) {
-                                    $inferredKey = SpecialTypeResolver::resolve($inferredKey, $genContext, $genThis);
-                                }
-                                if (ConditionalChecker::containsConditional($inferredKey)) {
-                                    $inferredKey = ConditionalChecker::resolve($inferredKey, [], $boundOnGenThis, RuntimeTypeChecker::getRegistry(), $genFunctionName);
-                                    if ($genContext !== null) {
-                                        $inferredKey = SpecialTypeResolver::resolve($inferredKey, $genContext, $genThis);
-                                    }
-                                }
-                            }
-
-                            if ($inferredVal !== null) {
-                                if ($genAliases !== []) {
-                                    $inferredVal = DocblockParser::substituteAliases($inferredVal, $genAliases);
-                                }
-                                $inferredVal = TemplateSubstitutor::substitute($inferredVal, $boundOnGenThis, $allGenDeclaredTemplates);
-                                if ($genContext !== null) {
-                                    $inferredVal = SpecialTypeResolver::resolve($inferredVal, $genContext, $genThis);
-                                }
-                                if (ConditionalChecker::containsConditional($inferredVal)) {
-                                    $inferredVal = ConditionalChecker::resolve($inferredVal, [], $boundOnGenThis, RuntimeTypeChecker::getRegistry(), $genFunctionName);
-                                    if ($genContext !== null) {
-                                        $inferredVal = SpecialTypeResolver::resolve($inferredVal, $genContext, $genThis);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (\Throwable $e) {
-                DebugLog::swallowed($e); // @codeCoverageIgnore
-            }
+            [$inferredKey, $inferredVal] = self::resolveGeneratorItemTypes($value);
         } elseif ($value instanceof \Traversable) {
             [$inferredKey, $inferredVal] = self::resolveTraversableItemTypes($value);
         }
@@ -2473,6 +2489,195 @@ final class ParamChecker
     }
 
     /**
+     * Resolves and caches [keyType, valueType] for a Generator instance via per-instance WeakMap + per-function plan cache.
+     *
+     * @param \Generator<mixed, mixed> $generator
+     *
+     * @return array{0: ?TypeNode, 1: ?TypeNode}
+     */
+    private static function resolveGeneratorItemTypes(\Generator $generator): array
+    {
+        self::$generatorItemTypesCache ??= new \WeakMap();
+        if (isset(self::$generatorItemTypesCache[$generator])) {
+            return self::$generatorItemTypesCache[$generator];
+        }
+
+        $inferredKey = null;
+        $inferredVal = null;
+
+        try {
+            $refGen = new \ReflectionGenerator($generator);
+            $genFunc = $refGen->getFunction();
+            $genDoc = $genFunc->getDocComment();
+
+            if ($genDoc !== false) {
+                if ($genFunc instanceof \ReflectionMethod) {
+                    $planKey = $genFunc->getDeclaringClass()->getName() . '::' . $genFunc->getName();
+                } elseif (! str_contains($genFunc->getName(), '{closure}')) {
+                    $planKey = $genFunc->getName();
+                } else {
+                    $genFile = $genFunc->getFileName();
+                    $genLine = $genFunc->getStartLine();
+                    $planKey = ($genFile !== false && $genLine !== false)
+                        ? $genFile . ':' . $genLine . ':' . hash('xxh128', $genDoc)
+                        : null;
+                }
+
+                if ($planKey !== null && \array_key_exists($planKey, self::$generatorContractPlanCache)) {
+                    $plan = self::$generatorContractPlanCache[$planKey];
+                } else {
+                    $plan = self::buildGeneratorContractPlan($genFunc, $genDoc);
+                    if ($planKey !== null) {
+                        self::$generatorContractPlanCache[$planKey] = $plan;
+                    }
+                }
+
+                if ($plan !== null) {
+                    $inferredKey = $plan['key'];
+                    $inferredVal = $plan['value'];
+
+                    $needsInstance = $plan['keyUsesTemplates'] || $plan['valUsesTemplates']
+                        || $plan['keyIsDynamic'] || $plan['valIsDynamic']
+                        || $plan['keyHasConditional'] || $plan['valHasConditional'];
+
+                    if ($needsInstance) {
+                        $genThis = $refGen->getThis();
+                        $boundOnGenThis = $genThis !== null
+                            ? TemplateManager::getInstanceBindingsFast($genThis)
+                            : [];
+                        $allGenTemplates = $plan['templates'];
+                        $genContext = $plan['context'];
+
+                        if ($inferredKey !== null) {
+                            if ($plan['keyUsesTemplates']) {
+                                $inferredKey = TemplateSubstitutor::substitute($inferredKey, $boundOnGenThis, $allGenTemplates);
+                            }
+                            if ($plan['keyIsDynamic'] && ($genContext instanceof \ReflectionMethod || $genContext instanceof \ReflectionFunction)) {
+                                $inferredKey = SpecialTypeResolver::resolve($inferredKey, $genContext, $genThis);
+                            }
+                            if ($plan['keyHasConditional'] || (! ($inferredKey instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($inferredKey))) {
+                                $inferredKey = ConditionalChecker::resolve($inferredKey, [], $boundOnGenThis, RuntimeTypeChecker::getRegistry(), $plan['functionName']);
+                                if ($genContext instanceof \ReflectionMethod || $genContext instanceof \ReflectionFunction) {
+                                    $inferredKey = SpecialTypeResolver::resolve($inferredKey, $genContext, $genThis);
+                                }
+                            }
+                        }
+
+                        if ($inferredVal !== null) {
+                            if ($plan['valUsesTemplates']) {
+                                $inferredVal = TemplateSubstitutor::substitute($inferredVal, $boundOnGenThis, $allGenTemplates);
+                            }
+                            if ($plan['valIsDynamic'] && ($genContext instanceof \ReflectionMethod || $genContext instanceof \ReflectionFunction)) {
+                                $inferredVal = SpecialTypeResolver::resolve($inferredVal, $genContext, $genThis);
+                            }
+                            if ($plan['valHasConditional'] || (! ($inferredVal instanceof IdentifierTypeNode) && ConditionalChecker::containsConditional($inferredVal))) {
+                                $inferredVal = ConditionalChecker::resolve($inferredVal, [], $boundOnGenThis, RuntimeTypeChecker::getRegistry(), $plan['functionName']);
+                                if ($genContext instanceof \ReflectionMethod || $genContext instanceof \ReflectionFunction) {
+                                    $inferredVal = SpecialTypeResolver::resolve($inferredVal, $genContext, $genThis);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return self::$generatorItemTypesCache[$generator] = [$inferredKey, $inferredVal];
+    }
+
+    /**
+     * @return ?array{
+     *     key: ?TypeNode,
+     *     value: ?TypeNode,
+     *     templates: array<string, TemplateTagValueNode>,
+     *     keyUsesTemplates: bool,
+     *     valUsesTemplates: bool,
+     *     keyIsDynamic: bool,
+     *     valIsDynamic: bool,
+     *     keyHasConditional: bool,
+     *     valHasConditional: bool,
+     *     functionName: string,
+     *     context: \ReflectionFunctionAbstract|null
+     * }
+     */
+    private static function buildGeneratorContractPlan(\ReflectionFunctionAbstract $genFunc, string $genDoc): ?array
+    {
+        $phpDocNode = DocblockExtractor::parseDocString($genDoc);
+        $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
+        if ($returnTag === null) {
+            return null;
+        }
+
+        $genContract = GeneratorEvaluator::extractContract($returnTag->type);
+        if ($genContract === null) {
+            return null;
+        }
+
+        $inferredKey = $genContract['key'];
+        $inferredVal = $genContract['value'];
+        $genMethodTemplates = DocblockExtractor::extractTemplates($phpDocNode);
+        $genClassTemplates = [];
+        $genAliases = [];
+        $genContext = null;
+
+        if ($genFunc instanceof \ReflectionMethod) {
+            $genContext = $genFunc;
+            $declaringClassName = $genFunc->getDeclaringClass()->getName();
+            $genClassTemplates = DocblockParser::parseClassTemplates($declaringClassName);
+            $genAliases = DocblockParser::parseClassAliases($declaringClassName);
+            DocblockExtractor::extractAliases($phpDocNode, $genAliases, $genFunc);
+            $genFunctionName = $declaringClassName . '::' . $genFunc->getName();
+        } elseif ($genFunc instanceof \ReflectionFunction) {
+            $genContext = $genFunc;
+            DocblockExtractor::extractAliases($phpDocNode, $genAliases, $genFunc);
+            $genFunctionName = $genFunc->getName();
+        } else {
+            $genFunctionName = $genFunc->getName();
+        }
+
+        $allGenTemplates = [...$genClassTemplates, ...$genMethodTemplates];
+        /** @var array<string, true> $ignoredTemplates */
+        $ignoredTemplates = $allGenTemplates !== [] ? array_fill_keys(array_keys($allGenTemplates), true) : [];
+
+        if ($inferredKey !== null) {
+            if ($genAliases !== []) {
+                $inferredKey = DocblockParser::substituteAliases($inferredKey, $genAliases);
+            }
+            if ($genContext !== null) {
+                $inferredKey = SpecialTypeResolver::resolve($inferredKey, $genContext, null, $ignoredTemplates);
+            }
+        }
+
+        if ($inferredVal !== null) {
+            if ($genAliases !== []) {
+                $inferredVal = DocblockParser::substituteAliases($inferredVal, $genAliases);
+            }
+            if ($genContext !== null) {
+                $inferredVal = SpecialTypeResolver::resolve($inferredVal, $genContext, null, $ignoredTemplates);
+            }
+        }
+
+        $keyStr = $inferredKey !== null ? (string) $inferredKey : '';
+        $valStr = $inferredVal !== null ? (string) $inferredVal : '';
+
+        return [
+            'key' => $inferredKey,
+            'value' => $inferredVal,
+            'templates' => $allGenTemplates,
+            'keyUsesTemplates' => $inferredKey !== null && $allGenTemplates !== [] && DocblockParser::typeReferencesTemplate($inferredKey, $allGenTemplates),
+            'valUsesTemplates' => $inferredVal !== null && $allGenTemplates !== [] && DocblockParser::typeReferencesTemplate($inferredVal, $allGenTemplates),
+            'keyIsDynamic' => $keyStr !== '' && (str_contains($keyStr, 'static') || str_contains($keyStr, '$this')),
+            'valIsDynamic' => $valStr !== '' && (str_contains($valStr, 'static') || str_contains($valStr, '$this')),
+            'keyHasConditional' => $inferredKey !== null && ConditionalChecker::containsConditional($inferredKey),
+            'valHasConditional' => $inferredVal !== null && ConditionalChecker::containsConditional($inferredVal),
+            'functionName' => $genFunctionName,
+            'context' => $genContext,
+        ];
+    }
+
+    /**
      * Resolves the yielded key and value TypeNodes of a Traversable object.
      *
      * @return array{0: ?TypeNode, 1: ?TypeNode} [keyType, valueType]
@@ -2480,17 +2685,29 @@ final class ParamChecker
     private static function resolveTraversableItemTypes(object $value): array
     {
         $plan = self::traversablePlan($value);
-        $boundOnInstance = TemplateManager::getBoundTemplatesForInstance($value);
+        $boundOnInstance = TemplateManager::getInstanceBindingsFast($value);
 
         if ($plan !== null) {
             $key = $plan['key'];
             $val = $plan['value'];
 
-            $key = $key !== null ? TemplateSubstitutor::substitute($key, $boundOnInstance, $plan['templates']) : null;
-            $val = $val !== null ? TemplateSubstitutor::substitute($val, $boundOnInstance, $plan['templates']) : null;
+            if ($key !== null) {
+                if ($plan['keyUsesTemplates']) {
+                    $key = TemplateSubstitutor::substitute($key, $boundOnInstance, $plan['templates']);
+                }
+                if ($plan['keyIsDynamic']) {
+                    $key = SpecialTypeResolver::resolve($key, $plan['context'], $value);
+                }
+            }
 
-            $key = $key !== null ? SpecialTypeResolver::resolve($key, $plan['context']) : null;
-            $val = $val !== null ? SpecialTypeResolver::resolve($val, $plan['context']) : null;
+            if ($val !== null) {
+                if ($plan['valUsesTemplates']) {
+                    $val = TemplateSubstitutor::substitute($val, $boundOnInstance, $plan['templates']);
+                }
+                if ($plan['valIsDynamic']) {
+                    $val = SpecialTypeResolver::resolve($val, $plan['context'], $value);
+                }
+            }
 
             return [$key, $val];
         }
@@ -2506,7 +2723,16 @@ final class ParamChecker
      * Builds and memoizes everything about a Traversable's iteration contract that does not
      * depend on the instance's bound templates.
      *
-     * @return array{key: ?TypeNode, value: ?TypeNode, templates: array<string, TemplateTagValueNode>, context: \ReflectionClass<object>|\ReflectionMethod}|null
+     * @return array{
+     *     key: ?TypeNode,
+     *     value: ?TypeNode,
+     *     templates: array<string, TemplateTagValueNode>,
+     *     context: \ReflectionClass<object>|\ReflectionMethod,
+     *     keyUsesTemplates: bool,
+     *     valUsesTemplates: bool,
+     *     keyIsDynamic: bool,
+     *     valIsDynamic: bool
+     * }|null
      */
     private static function traversablePlan(object $value): ?array
     {
@@ -2601,6 +2827,27 @@ final class ParamChecker
             } catch (\Throwable $e) {
                 DebugLog::swallowed($e); // @codeCoverageIgnore
             }
+        }
+
+        if ($plan !== null) {
+            $templates = $plan['templates'];
+            /** @var array<string, true> $ignored */
+            $ignored = $templates !== [] ? array_fill_keys(array_keys($templates), true) : [];
+            $key = $plan['key'] !== null ? SpecialTypeResolver::resolve($plan['key'], $plan['context'], null, $ignored) : null;
+            $val = $plan['value'] !== null ? SpecialTypeResolver::resolve($plan['value'], $plan['context'], null, $ignored) : null;
+            $keyStr = $key !== null ? (string) $key : '';
+            $valStr = $val !== null ? (string) $val : '';
+
+            $plan = [
+                'key' => $key,
+                'value' => $val,
+                'templates' => $templates,
+                'context' => $plan['context'],
+                'keyUsesTemplates' => $key !== null && $templates !== [] && DocblockParser::typeReferencesTemplate($key, $templates),
+                'valUsesTemplates' => $val !== null && $templates !== [] && DocblockParser::typeReferencesTemplate($val, $templates),
+                'keyIsDynamic' => $keyStr !== '' && (str_contains($keyStr, 'static') || str_contains($keyStr, '$this')),
+                'valIsDynamic' => $valStr !== '' && (str_contains($valStr, 'static') || str_contains($valStr, '$this')),
+            ];
         }
 
         return self::$traversablePlanCache[$className] = $plan;

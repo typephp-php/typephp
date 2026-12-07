@@ -731,6 +731,21 @@ final class TemplateManager
     private static array $singleGenericExtractCache = [];
 
     /**
+     * Tracks instances whose inherited template mappings have already been resolved for their current bindings.
+     * Invalidated automatically whenever $instanceTemplateBindings[$instance] changes.
+     *
+     * @var WeakMap<object, true>|null
+     */
+    private static ?WeakMap $inheritedResolvedForInstance = null;
+
+    /**
+     * Memoized static class-level bindings (inherited + template defaults) per class name.
+     *
+     * @var array<string, array<string, TypeNode>>
+     */
+    private static array $classStaticBindingsCache = [];
+
+    /**
      * Resets all static generic template bindings, call stack frames, and method template caches.
      */
     public static function reset(): void
@@ -742,6 +757,8 @@ final class TemplateManager
         self::$instanceTemplateBindings = null;
         self::$parsedBindInstanceTypeCache = [];
         self::$singleGenericExtractCache = [];
+        self::$inheritedResolvedForInstance = null;
+        self::$classStaticBindingsCache = [];
         MemberAssignChecker::$fastObjectContractCache = null;
         self::$callStackBindings = [];
         self::$activeCallOrder = [];
@@ -799,6 +816,10 @@ final class TemplateManager
     {
         if (MemberAssignChecker::$fastObjectContractCache !== null) {
             unset(MemberAssignChecker::$fastObjectContractCache[$instance]);
+        }
+
+        if (self::$inheritedResolvedForInstance !== null) {
+            unset(self::$inheritedResolvedForInstance[$instance]);
         }
     }
 
@@ -1328,6 +1349,10 @@ final class TemplateManager
      */
     public static function getClassStaticBindings(string $className): array
     {
+        if (isset(self::$classStaticBindingsCache[$className])) {
+            return self::$classStaticBindingsCache[$className];
+        }
+
         $bindings = self::getClassInheritedBindings($className);
 
         foreach (self::classTemplateDefaults($className) as $tName => $default) {
@@ -1336,7 +1361,7 @@ final class TemplateManager
             }
         }
 
-        return $bindings;
+        return self::$classStaticBindingsCache[$className] = $bindings;
     }
 
     /**
@@ -2867,6 +2892,10 @@ final class TemplateManager
      */
     public static function resolveInheritedTemplates(object $instance, string $targetClassName): void
     {
+        if (self::$inheritedResolvedForInstance !== null && isset(self::$inheritedResolvedForInstance[$instance])) {
+            return;
+        }
+
         $actualClassName = $instance::class;
         self::$instanceTemplateBindings ??= new WeakMap();
 
@@ -2902,6 +2931,9 @@ final class TemplateManager
                     self::markFallbackBound($instance, $fbName);
                 }
             }
+
+            self::$inheritedResolvedForInstance ??= new WeakMap();
+            self::$inheritedResolvedForInstance[$instance] = true;
 
             return;
         }
@@ -2945,6 +2977,9 @@ final class TemplateManager
                 self::markFallbackBound($instance, $fbName);
             }
         }
+
+        self::$inheritedResolvedForInstance ??= new WeakMap();
+        self::$inheritedResolvedForInstance[$instance] = true;
     }
 
     /**
@@ -4755,7 +4790,7 @@ final class TemplateManager
         if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$instance])) {
             if (self::$pendingCloneSource !== null && is_a($instance, self::$pendingCloneSource::class)) {
                 self::copyInstanceBindings(self::$pendingCloneSource, $instance);
-            } else {
+            } elseif (self::$inheritedResolvedForInstance === null || ! isset(self::$inheritedResolvedForInstance[$instance])) {
                 self::resolveInheritedTemplates($instance, $instance::class);
             }
         }
