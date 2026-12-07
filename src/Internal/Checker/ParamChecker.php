@@ -2255,9 +2255,27 @@ final class ParamChecker
         array $classTemplates = []
     ): void {
         foreach ($types as $paramName => $typeNode) {
-            if (isset($vars[$paramName]) && (\is_object($vars[$paramName]) || \is_array($vars[$paramName]))) {
-                self::inferGenericObjectNode($typeNode, $vars[$paramName], $effectiveFunction, $thisObj, $templates, $classTemplates);
+            if (! isset($vars[$paramName])) {
+                continue;
             }
+            $v = $vars[$paramName];
+            if (($v instanceof \Closure) || (! \is_object($v) && ! \is_array($v))) {
+                continue;
+            }
+            if (\is_array($v)) {
+                if ($typeNode instanceof GenericTypeNode) {
+                    $base = strtolower((string) $typeNode->type);
+                    if (isset(self::COLLECTION_TYPES[$base])) {
+                        $inner = $typeNode->genericTypes[1] ?? $typeNode->genericTypes[0] ?? null;
+                        if ($inner === null || $inner instanceof IdentifierTypeNode) {
+                            continue;
+                        }
+                    }
+                } elseif ($typeNode instanceof ArrayTypeNode && $typeNode->type instanceof IdentifierTypeNode) {
+                    continue;
+                }
+            }
+            self::inferGenericObjectNode($typeNode, $v, $effectiveFunction, $thisObj, $templates, $classTemplates);
         }
     }
 
@@ -2306,8 +2324,13 @@ final class ParamChecker
             $isObj = \is_object($value);
             foreach ($typeNode->types as $subType) {
                 if ($subType instanceof GenericTypeNode) {
-                    if ($isObj || isset(self::COLLECTION_TYPES[strtolower((string) $subType->type)])) {
+                    if ($isObj) {
                         self::inferGenericObjectNode($subType, $value, $effectiveFunction, $thisObj, $templates, $classTemplates);
+                    } elseif (isset(self::COLLECTION_TYPES[strtolower((string) $subType->type)])) {
+                        $inner = $subType->genericTypes[1] ?? $subType->genericTypes[0] ?? null;
+                        if ($inner !== null && ! ($inner instanceof IdentifierTypeNode)) {
+                            self::inferGenericObjectNode($subType, $value, $effectiveFunction, $thisObj, $templates, $classTemplates);
+                        }
                     }
                 } elseif ($subType instanceof ArrayTypeNode) {
                     if (! $isObj && ! ($subType->type instanceof IdentifierTypeNode)) {
@@ -2959,9 +2982,23 @@ final class ParamChecker
             return self::resolveTemplateParam($typeNode, $val, $paramName, $effectiveFunction, $thisObj, $templates, $registry, $classTemplates, $thisOrClass);
         }
 
-        $preExistingBindings = null;
+        $needsFallbackMark = false;
+        $preRawBindings = null;
+        $preFallbacks = null;
+        $preExistingBindings = [];
         if (($fallbackMeta[0] === -1 || $fallbackMeta[1] !== []) && \is_object($val) && $typeNode instanceof GenericTypeNode) {
-            $preExistingBindings = TemplateManager::getConcreteInstanceBindings($val);
+            $needsFallbackMark = true;
+            $preRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                ? (TemplateManager::$instanceTemplateBindings[$val] ?? null)
+                : null;
+            if ($preRawBindings !== null) {
+                $preFallbacks = TemplateManager::$fallbackBoundTemplates !== null
+                    ? (TemplateManager::$fallbackBoundTemplates[$val] ?? null)
+                    : null;
+                $preExistingBindings = $preFallbacks !== null
+                    ? array_diff_key($preRawBindings, $preFallbacks)
+                    : $preRawBindings;
+            }
         }
 
         $err = $registry->validate($val, $typeNode, $effectiveFunction . '(): Argument $' . $paramName, $isSensitive);
@@ -2969,8 +3006,13 @@ final class ParamChecker
             return $err;
         }
 
-        if ($preExistingBindings !== null && \is_object($val) && $typeNode instanceof GenericTypeNode) {
-            TemplateManager::markFallbackReturnBindings($val, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+        if ($needsFallbackMark && \is_object($val) && $typeNode instanceof GenericTypeNode) {
+            $postRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                ? (TemplateManager::$instanceTemplateBindings[$val] ?? null)
+                : null;
+            if ($preFallbacks !== null || $postRawBindings !== $preRawBindings) {
+                TemplateManager::markFallbackReturnBindings($val, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+            }
         }
 
         return null;

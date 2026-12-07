@@ -341,9 +341,23 @@ final class InlineChecker
                 }
             }
 
-            $preExistingBindings = null;
+            $needsFallbackMark = false;
+            $preRawBindings = null;
+            $preFallbacks = null;
+            $preExistingBindings = [];
             if ($isObjectGeneric && ($fallbackMeta[0] === -1 || $fallbackMeta[1] !== []) && \is_object($value) && $typeNode instanceof GenericTypeNode) {
-                $preExistingBindings = TemplateManager::getConcreteInstanceBindings($value);
+                $needsFallbackMark = true;
+                $preRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                    ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                    : null;
+                if ($preRawBindings !== null) {
+                    $preFallbacks = TemplateManager::$fallbackBoundTemplates !== null
+                        ? (TemplateManager::$fallbackBoundTemplates[$value] ?? null)
+                        : null;
+                    $preExistingBindings = $preFallbacks !== null
+                        ? array_diff_key($preRawBindings, $preFallbacks)
+                        : $preRawBindings;
+                }
             }
 
             if ($isObjectGeneric && Config::isInlineGenericsEnabled() && \is_object($value) && $typeNode instanceof GenericTypeNode) {
@@ -358,8 +372,13 @@ final class InlineChecker
                 return $err;
             }
 
-            if ($preExistingBindings !== null && \is_object($value) && $typeNode instanceof GenericTypeNode) {
-                TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+            if ($needsFallbackMark && \is_object($value) && $typeNode instanceof GenericTypeNode) {
+                $postRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                    ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                    : null;
+                if ($preFallbacks !== null || $postRawBindings !== $preRawBindings) {
+                    TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+                }
             }
 
             if ($wrapCallables && Config::isInlineCallablesEnabled()) {
@@ -1194,9 +1213,23 @@ final class InlineChecker
             }
         }
 
-        $preExistingBindings = null;
+        $needsFallbackMark = false;
+        $preRawBindings = null;
+        $preFallbacks = null;
+        $preExistingBindings = [];
         if (($fallbackMeta[0] === -1 || $fallbackMeta[1] !== []) && \is_object($value) && $typeNode instanceof GenericTypeNode) {
-            $preExistingBindings = TemplateManager::getConcreteInstanceBindings($value);
+            $needsFallbackMark = true;
+            $preRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                : null;
+            if ($preRawBindings !== null) {
+                $preFallbacks = TemplateManager::$fallbackBoundTemplates !== null
+                    ? (TemplateManager::$fallbackBoundTemplates[$value] ?? null)
+                    : null;
+                $preExistingBindings = $preFallbacks !== null
+                    ? array_diff_key($preRawBindings, $preFallbacks)
+                    : $preRawBindings;
+            }
         }
 
         try {
@@ -1214,8 +1247,13 @@ final class InlineChecker
                 return $err;
             }
 
-            if ($preExistingBindings !== null && \is_object($value) && $typeNode instanceof GenericTypeNode) {
-                TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+            if ($needsFallbackMark && \is_object($value) && $typeNode instanceof GenericTypeNode) {
+                $postRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                    ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                    : null;
+                if ($preFallbacks !== null || $postRawBindings !== $preRawBindings) {
+                    TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+                }
             }
 
             if ($wrapCallables && Config::isInlineCallablesEnabled()) {

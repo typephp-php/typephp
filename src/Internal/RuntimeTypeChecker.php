@@ -306,6 +306,11 @@ final class RuntimeTypeChecker
     private static array $traitGenericObjectReturnPlanCache = [];
 
     /**
+     * @var array<string, true>
+     */
+    private static array $genericReturnCheckedCache = [];
+
+    /**
      * @var array<string, array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>}>>
      */
     private static array $traitScopePlanCache = [];
@@ -392,6 +397,7 @@ final class RuntimeTypeChecker
         self::$traitGenericReturnPlanCache = [];
         self::$genericObjectReturnPlanCache = [];
         self::$traitGenericObjectReturnPlanCache = [];
+        self::$genericReturnCheckedCache = [];
         self::$hasMethodTemplatesCache = [];
         self::$checkedStaticProperties = [];
         IgnoreManager::reset();
@@ -3039,6 +3045,7 @@ final class RuntimeTypeChecker
             && $thisObj !== null
             && $declaringClass !== null
             && $returnTypeNode !== null
+            && ! isset(self::$genericReturnCheckedCache[$effectiveFunction])
             && ! ($contract['returnUsesMethodTemplates'] ?? false)
             && $contract['classTemplates'] !== []
             && \count($contract['aliases']) === 0
@@ -3046,6 +3053,7 @@ final class RuntimeTypeChecker
             && ! ($contract['returnIsThis'] ?? false)
             && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])
         ) {
+            self::$genericReturnCheckedCache[$effectiveFunction] = true;
             $compiledGenRet = self::compileGenericClassTemplateReturn($returnTypeNode, $contract['classTemplates']);
             if ($compiledGenRet !== null) {
                 if ($function === $effectiveFunction) {

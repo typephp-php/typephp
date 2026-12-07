@@ -1242,7 +1242,7 @@ final class TemplateManager
             self::$generatorInferredInstances[$instance] = true;
         }
 
-        if ($function !== '') {
+        if ($function !== '' && isset(self::$topCallFrame[$function])) {
             self::$generatorInferredCallFrames[$function] = true;
         }
     }
