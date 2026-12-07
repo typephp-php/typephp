@@ -74,6 +74,7 @@ final class MemberAssignChecker
     public const OP_CLASS = 10;
     public const OP_MASK = 11;
     public const OP_FALLBACK = 12;
+    public const OP_LIST = 13;
 
     public const BIT_INT = 1;
     public const BIT_STRING = 2;
@@ -149,10 +150,10 @@ final class MemberAssignChecker
 
     /**
      * Fast packed per-instance contract cache for direct property-dim mutation fast-path in RuntimeTypeChecker:
-     * [$obj] => array<string, array{0: bool, 1: int, 2: string|int|null, 3: int, 4: string|int|null}>
+     * [$obj] => array<string, array{0: int, 1: string|int|null, 2: int, 3: string|int|null}>
      * Invalidated by TemplateManager whenever $instanceTemplateBindings[$obj] is modified.
      *
-     * @var WeakMap<object, array<string, array{0: bool, 1: int, 2: string|int|null, 3: int, 4: string|int|null}>>|null
+     * @var WeakMap<object, array<string, array{0: int, 1: string|int|null, 2: int, 3: string|int|null}>>|null
      */
     public static ?WeakMap $fastObjectContractCache = null;
 
@@ -553,7 +554,8 @@ final class MemberAssignChecker
                 if ($contract !== null) {
                     self::$fastObjectContractCache ??= new WeakMap();
                     $fastEntry = self::$fastObjectContractCache[$objectOrClass] ?? [];
-                    $fastEntry[$propName] = [$contract['isList'], $contract['keyOp'], $contract['keyExtra'], $contract['valOp'], $contract['valExtra']];
+                    $packedKeyOp = $contract['isList'] ? self::OP_LIST : $contract['keyOp'];
+                    $fastEntry[$propName] = [$packedKeyOp, $contract['keyExtra'], $contract['valOp'], $contract['valExtra']];
                     self::$fastObjectContractCache[$objectOrClass] = $fastEntry;
                 }
 
@@ -930,7 +932,12 @@ final class MemberAssignChecker
         }
 
         $sig = '';
-        if ($boundTemplates !== []) {
+        $bCount = \count($boundTemplates);
+        if ($bCount === 1) {
+            $firstKey = (string) array_key_first($boundTemplates);
+            $firstVal = $boundTemplates[$firstKey];
+            $sig = $firstKey . '=' . ($firstVal instanceof IdentifierTypeNode ? $firstVal->name : (string) $firstVal);
+        } elseif ($bCount > 1) {
             foreach ($boundTemplates as $k => $v) {
                 $sig .= $k . '=' . ($v instanceof IdentifierTypeNode ? $v->name : (string) $v) . '|';
             }

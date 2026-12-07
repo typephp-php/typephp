@@ -504,8 +504,19 @@ final class IterableWrapper
 
         $keyMask = self::compilePrimitiveUnionMask($keyTypeNode);
         $valMask = self::compilePrimitiveUnionMask($itemTypeNode);
+        $valGenericSpec = ($itemTypeNode instanceof GenericTypeNode)
+            ? TemplateManager::getFastGenericSpec($itemTypeNode)
+            : null;
+        $valClass = (
+            $valName !== null
+            && ! \in_array($valName, ['int', 'integer', 'string', 'bool', 'boolean', 'float', 'double', 'array', 'object', 'mixed'], true)
+            && $itemTypeNode instanceof IdentifierTypeNode
+            && $itemTypeNode->getAttribute('typephp_recursive_alias') === null
+            && ! SpecialTypeResolver::isBuiltInTypeKeyword($itemTypeNode->name)
+            && \TypePHP\Internal\Util\ClassNameValidator::isValid($itemTypeNode->name)
+        ) ? $itemTypeNode->name : null;
 
-        return function (mixed $key, mixed $value) use ($registry, $keyTypeNode, $itemTypeNode, $keyName, $valName, $keyMask, $valMask, $prefix, $function): void {
+        return function (mixed $key, mixed $value) use ($registry, $keyTypeNode, $itemTypeNode, $keyName, $valName, $keyMask, $valMask, $valGenericSpec, $valClass, $prefix, $function): void {
             if ($keyTypeNode !== null && $key !== null) {
                 $keyOk = $keyMask !== 0
                     ? (
@@ -542,22 +553,36 @@ final class IterableWrapper
             }
 
             if ($itemTypeNode !== null) {
-                $valOk = $valMask !== 0
-                    ? (
-                        (\is_string($value) && ($valMask & self::BIT_STRING) !== 0)
+                if ($valGenericSpec !== null) {
+                    $valOk = \is_object($value)
+                        && ($value instanceof $valGenericSpec[0])
+                        && TemplateManager::$instanceTemplateBindings !== null
+                        && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                        && ($b0 = $b[$valGenericSpec[1]] ?? null) instanceof IdentifierTypeNode
+                        && $b0->name === $valGenericSpec[2]
+                        && (! isset($valGenericSpec[3]) || (($b1 = $b[$valGenericSpec[3]] ?? null) instanceof IdentifierTypeNode && $b1->name === $valGenericSpec[4]))
+                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value]));
+                } elseif ($valClass !== null) {
+                    $valOk = \is_object($value) && ($value instanceof $valClass);
+                } elseif ($valMask !== 0) {
+                    $valOk = (\is_string($value) && ($valMask & self::BIT_STRING) !== 0)
                         || (\is_int($value) && ($valMask & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
                         || (\is_object($value) && ($valMask & self::BIT_OBJECT) !== 0)
                         || (\is_bool($value) && ($valMask & self::BIT_BOOL) !== 0)
                         || (\is_float($value) && ($valMask & self::BIT_FLOAT) !== 0)
                         || ($value === null && ($valMask & self::BIT_NULL) !== 0)
-                        || (\is_array($value) && ($valMask & self::BIT_ARRAY) !== 0)
-                    )
-                    : match ($valName) {
+                        || (\is_array($value) && ($valMask & self::BIT_ARRAY) !== 0);
+                } else {
+                    $valOk = match ($valName) {
                         'int', 'integer' => \is_int($value),
                         'string' => \is_string($value),
                         'bool', 'boolean' => \is_bool($value),
+                        'float', 'double' => \is_float($value) || \is_int($value),
+                        'array' => \is_array($value),
+                        'object' => \is_object($value),
                         default => false,
                     };
+                }
 
                 if (! $valOk) {
                     $err = $registry->validate($value, $itemTypeNode, '');

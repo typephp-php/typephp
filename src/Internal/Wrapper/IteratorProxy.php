@@ -68,13 +68,14 @@ final class IteratorProxy implements OuterIterator, Countable
 
     public function valid(): bool
     {
-        return $this->getInner()->valid();
+        return ($this->inner ??= self::resolveIterator($this->iterable))->valid();
     }
 
     public function current(): mixed
     {
-        $key = $this->getInner()->key();
-        $val = $this->getInner()->current();
+        $inner = $this->inner ??= self::resolveIterator($this->iterable);
+        $key = $inner->key();
+        $val = $inner->current();
         ($this->typeCheckCallback)($key, $val);
 
         return $val;
@@ -82,12 +83,12 @@ final class IteratorProxy implements OuterIterator, Countable
 
     public function key(): mixed
     {
-        return $this->getInner()->key();
+        return ($this->inner ??= self::resolveIterator($this->iterable))->key();
     }
 
     public function next(): void
     {
-        $this->getInner()->next();
+        ($this->inner ??= self::resolveIterator($this->iterable))->next();
     }
 
     public function getInnerIterator(): Iterator

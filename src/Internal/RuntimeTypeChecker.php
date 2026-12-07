@@ -156,6 +156,36 @@ final class RuntimeTypeChecker
 
     private const PROP_OP_MASK = 11;
 
+    private const PROP_OP_LIST = 13;
+
+    private const YIELD_OP_NONE = 0;
+
+    private const YIELD_OP_INT = 1;
+
+    private const YIELD_OP_STRING = 2;
+
+    private const YIELD_OP_BOOL = 3;
+
+    private const YIELD_OP_FLOAT = 4;
+
+    private const YIELD_OP_POSITIVE_INT = 5;
+
+    private const YIELD_OP_NON_EMPTY_STRING = 6;
+
+    private const YIELD_OP_ARRAY_KEY = 7;
+
+    private const YIELD_OP_ARRAY = 8;
+
+    private const YIELD_OP_OBJECT = 9;
+
+    private const YIELD_OP_CLASS = 10;
+
+    private const YIELD_OP_MASK = 11;
+
+    private const YIELD_OP_GENERIC_1 = 13;
+
+    private const YIELD_OP_GENERIC_2 = 14;
+
     private const PROP_BIT_INT = 1;
 
     private const PROP_BIT_STRING = 2;
@@ -185,6 +215,13 @@ final class RuntimeTypeChecker
     public static bool $vendorBoundaryOnly = true;
 
     public static bool $arrayValidationHybrid = false;
+
+    public static bool $fastPropertyDimHybrid = false;
+
+    /**
+     * @var array<string, true>
+     */
+    private static array $identitySelfReturnCheckedCache = [];
 
     private static ?TypeValidatorRegistry $registry = null;
 
@@ -290,6 +327,7 @@ final class RuntimeTypeChecker
         self::$traitNullableReturnCache = [];
         self::$simpleClassStringTemplatePlanCache = [];
         self::$identitySelfReturnCache = [];
+        self::$identitySelfReturnCheckedCache = [];
         self::$traitIdentitySelfReturnCache = [];
         self::$simpleGenericIterablePlanCache = [];
         self::$simpleScopePlanCache = [];
@@ -524,74 +562,65 @@ final class RuntimeTypeChecker
         }
 
         if (
-            self::$arrayValidationHybrid
+            self::$fastPropertyDimHybrid
             && \is_object($objectOrClass)
             && MemberAssignChecker::$fastObjectContractCache !== null
             && isset($chain[0]) && ! isset($chain[1]) && $chain[0][0] === 'dim'
         ) {
             $entry = MemberAssignChecker::$fastObjectContractCache[$objectOrClass] ?? null;
-            if ($entry !== null && isset($entry[$propName])) {
-                $c = $entry[$propName]; // [0 => isList, 1 => keyOp, 2 => keyExtra, 3 => valOp, 4 => valExtra]
+            if (isset($entry[$propName])) {
+                $c = $entry[$propName]; // [0 => keyOp, 1 => keyExtra, 2 => valOp, 3 => valExtra]
                 $key = $chain[0][1];
+                $kExtra = $c[1];
+                $keyOk = match ($c[0]) {
+                    self::PROP_OP_ARRAY_KEY => \is_int($key) || \is_string($key) || $key === null,
+                    self::PROP_OP_NONE => true,
+                    self::PROP_OP_LIST => $key === null,
+                    self::PROP_OP_INT => \is_int($key) || $key === null,
+                    self::PROP_OP_STRING => \is_string($key) || $key === null,
+                    self::PROP_OP_NON_EMPTY_STRING => ($key === null) || (\is_string($key) && $key !== ''),
+                    self::PROP_OP_POSITIVE_INT => ($key === null) || (\is_int($key) && $key > 0),
+                    self::PROP_OP_MASK => ($key === null) || (\is_int($kExtra) && (
+                        (\is_string($key) && ($kExtra & self::PROP_BIT_STRING) !== 0)
+                        || (\is_int($key) && ($kExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
+                        || (\is_object($key) && ($kExtra & self::PROP_BIT_OBJECT) !== 0)
+                        || (\is_bool($key) && ($kExtra & self::PROP_BIT_BOOL) !== 0)
+                        || (\is_float($key) && ($kExtra & self::PROP_BIT_FLOAT) !== 0)
+                        || (\is_array($key) && ($kExtra & self::PROP_BIT_ARRAY) !== 0)
+                    )),
+                    self::PROP_OP_OBJECT => $key === null || \is_object($key),
+                    self::PROP_OP_CLASS => $key === null || (\is_object($key) && \is_string($kExtra) && ($key instanceof $kExtra)),
+                    default => false,
+                };
 
-                if (! $c[0] || $key === null) {
-                    $keyOp = $c[1];
-                    $keyOk = $c[0] || $key === null || $keyOp === self::PROP_OP_NONE;
-                    if (! $keyOk) {
-                        $kExtra = $c[2];
-                        $keyOk = match ($keyOp) {
-                            self::PROP_OP_ARRAY_KEY => \is_int($key) || \is_string($key),
-                            self::PROP_OP_INT => \is_int($key),
-                            self::PROP_OP_STRING => \is_string($key),
-                            self::PROP_OP_NON_EMPTY_STRING => \is_string($key) && $key !== '',
-                            self::PROP_OP_POSITIVE_INT => \is_int($key) && $key > 0,
-                            self::PROP_OP_MASK => \is_int($kExtra) && (
-                                (\is_string($key) && ($kExtra & self::PROP_BIT_STRING) !== 0)
-                                || (\is_int($key) && ($kExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
-                                || (\is_object($key) && ($kExtra & self::PROP_BIT_OBJECT) !== 0)
-                                || (\is_bool($key) && ($kExtra & self::PROP_BIT_BOOL) !== 0)
-                                || (\is_float($key) && ($kExtra & self::PROP_BIT_FLOAT) !== 0)
-                                || (\is_array($key) && ($kExtra & self::PROP_BIT_ARRAY) !== 0)
-                            ),
-                            self::PROP_OP_OBJECT => \is_object($key),
-                            self::PROP_OP_CLASS => \is_object($key) && \is_string($kExtra) && ($key instanceof $kExtra),
-                            default => false,
-                        };
-                    }
+                if ($keyOk) {
+                    $vExtra = $c[3];
+                    $valOk = match ($c[2]) {
+                        self::PROP_OP_STRING => \is_string($value),
+                        self::PROP_OP_INT => \is_int($value),
+                        self::PROP_OP_NONE => true,
+                        self::PROP_OP_BOOL => \is_bool($value),
+                        self::PROP_OP_FLOAT => \is_float($value) || \is_int($value),
+                        self::PROP_OP_POSITIVE_INT => \is_int($value) && $value > 0,
+                        self::PROP_OP_NON_EMPTY_STRING => \is_string($value) && $value !== '',
+                        self::PROP_OP_ARRAY_KEY => \is_int($value) || \is_string($value),
+                        self::PROP_OP_ARRAY => \is_array($value),
+                        self::PROP_OP_OBJECT => \is_object($value),
+                        self::PROP_OP_CLASS => \is_object($value) && \is_string($vExtra) && ($value instanceof $vExtra),
+                        self::PROP_OP_MASK => \is_int($vExtra) && (
+                            (\is_string($value) && ($vExtra & self::PROP_BIT_STRING) !== 0)
+                            || (\is_int($value) && ($vExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
+                            || (\is_object($value) && ($vExtra & self::PROP_BIT_OBJECT) !== 0)
+                            || (\is_bool($value) && ($vExtra & self::PROP_BIT_BOOL) !== 0)
+                            || (\is_float($value) && ($vExtra & self::PROP_BIT_FLOAT) !== 0)
+                            || ($value === null && ($vExtra & self::PROP_BIT_NULL) !== 0)
+                            || (\is_array($value) && ($vExtra & self::PROP_BIT_ARRAY) !== 0)
+                        ),
+                        default => false,
+                    };
 
-                    if ($keyOk) {
-                        $vOp = $c[3];
-                        if ($vOp === self::PROP_OP_NONE) {
-                            return $value;
-                        }
-
-                        $vExtra = $c[4];
-                        $valOk = match ($vOp) {
-                            self::PROP_OP_STRING => \is_string($value),
-                            self::PROP_OP_INT => \is_int($value),
-                            self::PROP_OP_BOOL => \is_bool($value),
-                            self::PROP_OP_FLOAT => \is_float($value) || \is_int($value),
-                            self::PROP_OP_POSITIVE_INT => \is_int($value) && $value > 0,
-                            self::PROP_OP_NON_EMPTY_STRING => \is_string($value) && $value !== '',
-                            self::PROP_OP_ARRAY_KEY => \is_int($value) || \is_string($value),
-                            self::PROP_OP_ARRAY => \is_array($value),
-                            self::PROP_OP_OBJECT => \is_object($value),
-                            self::PROP_OP_CLASS => \is_object($value) && \is_string($vExtra) && ($value instanceof $vExtra),
-                            self::PROP_OP_MASK => \is_int($vExtra) && (
-                                (\is_string($value) && ($vExtra & self::PROP_BIT_STRING) !== 0)
-                                || (\is_int($value) && ($vExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
-                                || (\is_object($value) && ($vExtra & self::PROP_BIT_OBJECT) !== 0)
-                                || (\is_bool($value) && ($vExtra & self::PROP_BIT_BOOL) !== 0)
-                                || (\is_float($value) && ($vExtra & self::PROP_BIT_FLOAT) !== 0)
-                                || ($value === null && ($vExtra & self::PROP_BIT_NULL) !== 0)
-                                || (\is_array($value) && ($vExtra & self::PROP_BIT_ARRAY) !== 0)
-                            ),
-                            default => false,
-                        };
-
-                        if ($valOk) {
-                            return $value;
-                        }
+                    if ($valOk) {
+                        return $value;
                     }
                 }
             }
@@ -782,80 +811,71 @@ final class RuntimeTypeChecker
         mixed $value,
         string $file
     ): mixed {
-        if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
-            return $value;
-        }
-
         if (
-            self::$arrayValidationHybrid
+            self::$fastPropertyDimHybrid
             && \is_object($objectOrClass)
             && MemberAssignChecker::$fastObjectContractCache !== null
         ) {
             $entry = MemberAssignChecker::$fastObjectContractCache[$objectOrClass] ?? null;
-            if ($entry !== null && isset($entry[$propName])) {
-                $c = $entry[$propName];
+            if (isset($entry[$propName])) {
+                $c = $entry[$propName]; // [0 => keyOp, 1 => keyExtra, 2 => valOp, 3 => valExtra]
+                $kExtra = $c[1];
+                $keyOk = match ($c[0]) {
+                    self::PROP_OP_ARRAY_KEY => \is_int($key) || \is_string($key) || $key === null,
+                    self::PROP_OP_NONE => true,
+                    self::PROP_OP_LIST => $key === null,
+                    self::PROP_OP_INT => \is_int($key) || $key === null,
+                    self::PROP_OP_STRING => \is_string($key) || $key === null,
+                    self::PROP_OP_NON_EMPTY_STRING => ($key === null) || (\is_string($key) && $key !== ''),
+                    self::PROP_OP_POSITIVE_INT => ($key === null) || (\is_int($key) && $key > 0),
+                    self::PROP_OP_MASK => ($key === null) || (\is_int($kExtra) && (
+                        (\is_string($key) && ($kExtra & self::PROP_BIT_STRING) !== 0)
+                        || (\is_int($key) && ($kExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
+                        || (\is_object($key) && ($kExtra & self::PROP_BIT_OBJECT) !== 0)
+                        || (\is_bool($key) && ($kExtra & self::PROP_BIT_BOOL) !== 0)
+                        || (\is_float($key) && ($kExtra & self::PROP_BIT_FLOAT) !== 0)
+                        || (\is_array($key) && ($kExtra & self::PROP_BIT_ARRAY) !== 0)
+                    )),
+                    self::PROP_OP_OBJECT => $key === null || \is_object($key),
+                    self::PROP_OP_CLASS => $key === null || (\is_object($key) && \is_string($kExtra) && ($key instanceof $kExtra)),
+                    default => false,
+                };
 
-                if (! $c[0] || $key === null) {
-                    $keyOp = $c[1];
-                    $keyOk = $c[0] || $key === null || $keyOp === self::PROP_OP_NONE;
-                    if (! $keyOk) {
-                        $kExtra = $c[2];
-                        $keyOk = match ($keyOp) {
-                            self::PROP_OP_ARRAY_KEY => \is_int($key) || \is_string($key),
-                            self::PROP_OP_INT => \is_int($key),
-                            self::PROP_OP_STRING => \is_string($key),
-                            self::PROP_OP_NON_EMPTY_STRING => \is_string($key) && $key !== '',
-                            self::PROP_OP_POSITIVE_INT => \is_int($key) && $key > 0,
-                            self::PROP_OP_MASK => \is_int($kExtra) && (
-                                (\is_string($key) && ($kExtra & self::PROP_BIT_STRING) !== 0)
-                                || (\is_int($key) && ($kExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
-                                || (\is_object($key) && ($kExtra & self::PROP_BIT_OBJECT) !== 0)
-                                || (\is_bool($key) && ($kExtra & self::PROP_BIT_BOOL) !== 0)
-                                || (\is_float($key) && ($kExtra & self::PROP_BIT_FLOAT) !== 0)
-                                || (\is_array($key) && ($kExtra & self::PROP_BIT_ARRAY) !== 0)
-                            ),
-                            self::PROP_OP_OBJECT => \is_object($key),
-                            self::PROP_OP_CLASS => \is_object($key) && \is_string($kExtra) && ($key instanceof $kExtra),
-                            default => false,
-                        };
-                    }
+                if ($keyOk) {
+                    $vExtra = $c[3];
+                    $valOk = match ($c[2]) {
+                        self::PROP_OP_STRING => \is_string($value),
+                        self::PROP_OP_INT => \is_int($value),
+                        self::PROP_OP_NONE => true,
+                        self::PROP_OP_BOOL => \is_bool($value),
+                        self::PROP_OP_FLOAT => \is_float($value) || \is_int($value),
+                        self::PROP_OP_POSITIVE_INT => \is_int($value) && $value > 0,
+                        self::PROP_OP_NON_EMPTY_STRING => \is_string($value) && $value !== '',
+                        self::PROP_OP_ARRAY_KEY => \is_int($value) || \is_string($value),
+                        self::PROP_OP_ARRAY => \is_array($value),
+                        self::PROP_OP_OBJECT => \is_object($value),
+                        self::PROP_OP_CLASS => \is_object($value) && \is_string($vExtra) && ($value instanceof $vExtra),
+                        self::PROP_OP_MASK => \is_int($vExtra) && (
+                            (\is_string($value) && ($vExtra & self::PROP_BIT_STRING) !== 0)
+                            || (\is_int($value) && ($vExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
+                            || (\is_object($value) && ($vExtra & self::PROP_BIT_OBJECT) !== 0)
+                            || (\is_bool($value) && ($vExtra & self::PROP_BIT_BOOL) !== 0)
+                            || (\is_float($value) && ($vExtra & self::PROP_BIT_FLOAT) !== 0)
+                            || ($value === null && ($vExtra & self::PROP_BIT_NULL) !== 0)
+                            || (\is_array($value) && ($vExtra & self::PROP_BIT_ARRAY) !== 0)
+                        ),
+                        default => false,
+                    };
 
-                    if ($keyOk) {
-                        $vOp = $c[3];
-                        if ($vOp === self::PROP_OP_NONE) {
-                            return $value;
-                        }
-
-                        $vExtra = $c[4];
-                        $valOk = match ($vOp) {
-                            self::PROP_OP_STRING => \is_string($value),
-                            self::PROP_OP_INT => \is_int($value),
-                            self::PROP_OP_BOOL => \is_bool($value),
-                            self::PROP_OP_FLOAT => \is_float($value) || \is_int($value),
-                            self::PROP_OP_POSITIVE_INT => \is_int($value) && $value > 0,
-                            self::PROP_OP_NON_EMPTY_STRING => \is_string($value) && $value !== '',
-                            self::PROP_OP_ARRAY_KEY => \is_int($value) || \is_string($value),
-                            self::PROP_OP_ARRAY => \is_array($value),
-                            self::PROP_OP_OBJECT => \is_object($value),
-                            self::PROP_OP_CLASS => \is_object($value) && \is_string($vExtra) && ($value instanceof $vExtra),
-                            self::PROP_OP_MASK => \is_int($vExtra) && (
-                                (\is_string($value) && ($vExtra & self::PROP_BIT_STRING) !== 0)
-                                || (\is_int($value) && ($vExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
-                                || (\is_object($value) && ($vExtra & self::PROP_BIT_OBJECT) !== 0)
-                                || (\is_bool($value) && ($vExtra & self::PROP_BIT_BOOL) !== 0)
-                                || (\is_float($value) && ($vExtra & self::PROP_BIT_FLOAT) !== 0)
-                                || ($value === null && ($vExtra & self::PROP_BIT_NULL) !== 0)
-                                || (\is_array($value) && ($vExtra & self::PROP_BIT_ARRAY) !== 0)
-                            ),
-                            default => false,
-                        };
-
-                        if ($valOk) {
-                            return $value;
-                        }
+                    if ($valOk) {
+                        return $value;
                     }
                 }
             }
+        }
+
+        if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
+            return $value;
         }
 
         $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
@@ -2677,6 +2697,7 @@ final class RuntimeTypeChecker
             ! $isDynamicDispatch
             && $thisObj !== null
             && $declaringClass !== null
+            && ! isset(self::$identitySelfReturnCheckedCache[$effectiveFunction])
             && ($returnTypeNode instanceof GenericTypeNode || $returnTypeNode instanceof \PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode)
             && $contract['templates'] === []
             && $contract['classTemplates'] !== []
@@ -2685,6 +2706,7 @@ final class RuntimeTypeChecker
             && ! ($contract['returnIsThis'] ?? false)
             && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])
         ) {
+            self::$identitySelfReturnCheckedCache[$effectiveFunction] = true;
             $identityTemplateNames = self::resolveIdentitySelfGenericReturnTemplates($returnTypeNode, $declaringClass, $thisObj, $contract['classTemplates']);
             if ($identityTemplateNames !== null) {
                 self::$identitySelfReturnCache[$effectiveFunction] = $identityTemplateNames;
@@ -3051,6 +3073,104 @@ final class RuntimeTypeChecker
     ): mixed {
         if (! self::$isEnabled) {
             return $value;
+        }
+
+        if ($scopeCleaner === null && \is_object($thisOrClass) && GeneratorChecker::$fastObjectYieldCache !== null) {
+            $entry = GeneratorChecker::$fastObjectYieldCache[$thisOrClass] ?? null;
+            if (isset($entry[$function])) {
+                $t = $entry[$function]; // [0 => keyOp, 1 => keyExtra, 2 => valOp, 3 => valExtra]
+                $keyOk = ($key === null || $t[0] === self::YIELD_OP_NONE);
+                if (! $keyOk) {
+                    $kExtra = $t[1];
+                    $keyOk = match ($t[0]) {
+                        self::YIELD_OP_STRING => \is_string($key),
+                        self::YIELD_OP_INT => \is_int($key),
+                        self::YIELD_OP_ARRAY_KEY => \is_int($key) || \is_string($key),
+                        self::YIELD_OP_POSITIVE_INT => \is_int($key) && $key > 0,
+                        self::YIELD_OP_NON_EMPTY_STRING => \is_string($key) && $key !== '',
+                        self::YIELD_OP_BOOL => \is_bool($key),
+                        self::YIELD_OP_FLOAT => \is_float($key) || \is_int($key),
+                        self::YIELD_OP_OBJECT => \is_object($key),
+                        self::YIELD_OP_CLASS => \is_object($key) && \is_string($kExtra) && ($key instanceof $kExtra),
+                        self::YIELD_OP_MASK => \is_int($kExtra) && (
+                            (\is_string($key) && ($kExtra & self::PROP_BIT_STRING) !== 0)
+                            || (\is_int($key) && ($kExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
+                            || (\is_object($key) && ($kExtra & self::PROP_BIT_OBJECT) !== 0)
+                            || (\is_bool($key) && ($kExtra & self::PROP_BIT_BOOL) !== 0)
+                            || (\is_float($key) && ($kExtra & self::PROP_BIT_FLOAT) !== 0)
+                            || (\is_array($key) && ($kExtra & self::PROP_BIT_ARRAY) !== 0)
+                        ),
+                        self::YIELD_OP_GENERIC_1 => \is_object($key)
+                            && \is_array($kExtra)
+                            && ($key instanceof $kExtra[0])
+                            && TemplateManager::$instanceTemplateBindings !== null
+                            && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                            && ($b0 = $b[$kExtra[1]] ?? null) instanceof IdentifierTypeNode
+                            && $b0->name === $kExtra[2]
+                            && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                        self::YIELD_OP_GENERIC_2 => \is_object($key)
+                            && \is_array($kExtra)
+                            && ($key instanceof $kExtra[0])
+                            && TemplateManager::$instanceTemplateBindings !== null
+                            && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                            && ($b0 = $b[$kExtra[1]] ?? null) instanceof IdentifierTypeNode
+                            && $b0->name === $kExtra[2]
+                            && ($b1 = $b[$kExtra[3]] ?? null) instanceof IdentifierTypeNode
+                            && $b1->name === $kExtra[4]
+                            && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                        default => false,
+                    };
+                }
+
+                if ($keyOk) {
+                    $vExtra = $t[3];
+                    $valOk = match ($t[2]) {
+                        self::YIELD_OP_NONE => true,
+                        self::YIELD_OP_STRING => \is_string($value),
+                        self::YIELD_OP_INT => \is_int($value),
+                        self::YIELD_OP_BOOL => \is_bool($value),
+                        self::YIELD_OP_FLOAT => \is_float($value) || \is_int($value),
+                        self::YIELD_OP_POSITIVE_INT => \is_int($value) && $value > 0,
+                        self::YIELD_OP_NON_EMPTY_STRING => \is_string($value) && $value !== '',
+                        self::YIELD_OP_ARRAY_KEY => \is_int($value) || \is_string($value),
+                        self::YIELD_OP_ARRAY => \is_array($value),
+                        self::YIELD_OP_OBJECT => \is_object($value),
+                        self::YIELD_OP_CLASS => \is_object($value) && \is_string($vExtra) && ($value instanceof $vExtra),
+                        self::YIELD_OP_MASK => \is_int($vExtra) && (
+                            (\is_string($value) && ($vExtra & self::PROP_BIT_STRING) !== 0)
+                            || (\is_int($value) && ($vExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
+                            || (\is_object($value) && ($vExtra & self::PROP_BIT_OBJECT) !== 0)
+                            || (\is_bool($value) && ($vExtra & self::PROP_BIT_BOOL) !== 0)
+                            || (\is_float($value) && ($vExtra & self::PROP_BIT_FLOAT) !== 0)
+                            || ($value === null && ($vExtra & self::PROP_BIT_NULL) !== 0)
+                            || (\is_array($value) && ($vExtra & self::PROP_BIT_ARRAY) !== 0)
+                        ),
+                        self::YIELD_OP_GENERIC_1 => \is_object($value)
+                            && \is_array($vExtra)
+                            && ($value instanceof $vExtra[0])
+                            && TemplateManager::$instanceTemplateBindings !== null
+                            && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                            && ($b0 = $b[$vExtra[1]] ?? null) instanceof IdentifierTypeNode
+                            && $b0->name === $vExtra[2]
+                            && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
+                        self::YIELD_OP_GENERIC_2 => \is_object($value)
+                            && \is_array($vExtra)
+                            && ($value instanceof $vExtra[0])
+                            && TemplateManager::$instanceTemplateBindings !== null
+                            && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                            && ($b0 = $b[$vExtra[1]] ?? null) instanceof IdentifierTypeNode
+                            && $b0->name === $vExtra[2]
+                            && ($b1 = $b[$vExtra[3]] ?? null) instanceof IdentifierTypeNode
+                            && $b1->name === $vExtra[4]
+                            && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
+                        default => false,
+                    };
+
+                    if ($valOk) {
+                        return $value;
+                    }
+                }
+            }
         }
 
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;

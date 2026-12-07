@@ -18,6 +18,7 @@ use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Docblock\GenericTypeAlias;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
+use TypePHP\Internal\Resolver\HierarchyResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
 use TypePHP\Internal\Validator\GenericValidator;
@@ -73,6 +74,10 @@ final class GeneratorChecker
 
     private const OP_FALLBACK = 12;
 
+    private const OP_GENERIC_1 = 13;
+
+    private const OP_GENERIC_2 = 14;
+
     private const BIT_INT = 1;
 
     private const BIT_STRING = 2;
@@ -114,7 +119,7 @@ final class GeneratorChecker
      * Cache for resolved yield & send types of non-generic generators:
      * [$effectiveFunction] => compiled tuple.
      *
-     * @var array<string, array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|null, 6: int, 7: string|int|null}>
+     * @var array<string, array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|array<int, string>|null, 6: int, 7: string|int|array<int, string>|null}>
      */
     private static array $staticYieldTypeCache = [];
 
@@ -122,7 +127,7 @@ final class GeneratorChecker
      * 2D Cache for resolved yield & send types of generic generators:
      * [$effectiveFunction][$templateSignature] => compiled tuple.
      *
-     * @var array<string, array<string, array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|null, 6: int, 7: string|int|null}>>
+     * @var array<string, array<string, array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|array<int, string>|null, 6: int, 7: string|int|array<int, string>|null}>>
      */
     private static array $genericYieldTypeCache = [];
 
@@ -131,10 +136,19 @@ final class GeneratorChecker
      *
      * @var WeakMap<object, array<string, array{
      *     rawBindings: ?array<string, TypeNode>,
-     *     types: array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|null, 6: int, 7: string|int|null}
+     *     types: array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|array<int, string>|null, 6: int, 7: string|int|array<int, string>|null}
      * }>>|null
      */
     private static ?WeakMap $instanceYieldCache = null;
+
+    /**
+     * Fast packed per-instance yield contract cache for direct fast-path in RuntimeTypeChecker::checkYield():
+     * [$obj][$rawFunction] => array{0: int, 1: string|int|array<int, string>|null, 2: int, 3: string|int|array<int, string>|null}
+     * Invalidated by TemplateManager whenever $instanceTemplateBindings[$obj] is modified.
+     *
+     * @var WeakMap<object, array<string, array{0: int, 1: string|int|array<int, string>|null, 2: int, 3: string|int|array<int, string>|null}>>|null
+     */
+    public static ?WeakMap $fastObjectYieldCache = null;
 
     public static function reset(): void
     {
@@ -143,6 +157,7 @@ final class GeneratorChecker
         self::$staticYieldTypeCache = [];
         self::$genericYieldTypeCache = [];
         self::$instanceYieldCache = null;
+        self::$fastObjectYieldCache = null;
     }
 
     /**
@@ -163,7 +178,7 @@ final class GeneratorChecker
         $targetFunction = $effectiveFunction !== '' ? $effectiveFunction : $function;
         $types = ($scopeCleaner !== null && $scopeCleaner->resolvedYieldTypes !== null)
             ? $scopeCleaner->resolvedYieldTypes
-            : self::resolveYieldAndSendTypes($targetFunction, $thisOrClass, $registry, $scopeCleaner);
+            : self::resolveYieldAndSendTypes($targetFunction, $thisOrClass, $registry, $scopeCleaner, $function);
         if ($types === null) {
             return $sendValue;
         }
@@ -193,7 +208,7 @@ final class GeneratorChecker
         $targetFunction = $effectiveFunction !== '' ? $effectiveFunction : $function;
         $types = ($scopeCleaner !== null && $scopeCleaner->resolvedYieldTypes !== null)
             ? $scopeCleaner->resolvedYieldTypes
-            : self::resolveYieldAndSendTypes($targetFunction, $thisOrClass, $registry, $scopeCleaner);
+            : self::resolveYieldAndSendTypes($targetFunction, $thisOrClass, $registry, $scopeCleaner, $function);
         if ($types === null) {
             return $value;
         }
@@ -233,6 +248,24 @@ final class GeneratorChecker
                     || (\is_float($key) && ($keyExtra & self::BIT_FLOAT) !== 0)
                     || (\is_array($key) && ($keyExtra & self::BIT_ARRAY) !== 0)
                 ),
+                self::OP_GENERIC_1 => \is_object($key)
+                    && \is_array($keyExtra)
+                    && ($key instanceof $keyExtra[0])
+                    && TemplateManager::$instanceTemplateBindings !== null
+                    && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                    && ($b0 = $b[$keyExtra[1]] ?? null) instanceof IdentifierTypeNode
+                    && $b0->name === $keyExtra[2]
+                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                self::OP_GENERIC_2 => \is_object($key)
+                    && \is_array($keyExtra)
+                    && ($key instanceof $keyExtra[0])
+                    && TemplateManager::$instanceTemplateBindings !== null
+                    && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                    && ($b0 = $b[$keyExtra[1]] ?? null) instanceof IdentifierTypeNode
+                    && $b0->name === $keyExtra[2]
+                    && ($b1 = $b[$keyExtra[3]] ?? null) instanceof IdentifierTypeNode
+                    && $b1->name === $keyExtra[4]
+                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
                 default => false,
             };
 
@@ -267,6 +300,24 @@ final class GeneratorChecker
                     || ($value === null && ($valExtra & self::BIT_NULL) !== 0)
                     || (\is_array($value) && ($valExtra & self::BIT_ARRAY) !== 0)
                 ),
+                self::OP_GENERIC_1 => \is_object($value)
+                    && \is_array($valExtra)
+                    && ($value instanceof $valExtra[0])
+                    && TemplateManager::$instanceTemplateBindings !== null
+                    && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                    && ($b0 = $b[$valExtra[1]] ?? null) instanceof IdentifierTypeNode
+                    && $b0->name === $valExtra[2]
+                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
+                self::OP_GENERIC_2 => \is_object($value)
+                    && \is_array($valExtra)
+                    && ($value instanceof $valExtra[0])
+                    && TemplateManager::$instanceTemplateBindings !== null
+                    && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                    && ($b0 = $b[$valExtra[1]] ?? null) instanceof IdentifierTypeNode
+                    && $b0->name === $valExtra[2]
+                    && ($b1 = $b[$valExtra[3]] ?? null) instanceof IdentifierTypeNode
+                    && $b1->name === $valExtra[4]
+                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
                 default => false,
             };
 
@@ -295,7 +346,7 @@ final class GeneratorChecker
         $targetFunction = $effectiveFunction !== '' ? $effectiveFunction : $function;
         $types = ($scopeCleaner !== null && $scopeCleaner->resolvedYieldTypes !== null)
             ? $scopeCleaner->resolvedYieldTypes
-            : self::resolveYieldAndSendTypes($targetFunction, $thisOrClass, $registry, $scopeCleaner);
+            : self::resolveYieldAndSendTypes($targetFunction, $thisOrClass, $registry, $scopeCleaner, $function);
         if ($types === null) {
             return $value;
         }
@@ -321,13 +372,14 @@ final class GeneratorChecker
     /**
      * Resolves and caches the generator's yielded key, value, sent, and return types in memory.
      *
-     * @return array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|null, 6: int, 7: string|int|null}|null
+     * @return array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|array<int, string>|null, 6: int, 7: string|int|array<int, string>|null}|null
      */
     private static function resolveYieldAndSendTypes(
         string $function,
         object|string|null $thisOrClass,
         ?TypeValidatorRegistry $registry = null,
-        ?ScopeCleaner $scopeCleaner = null
+        ?ScopeCleaner $scopeCleaner = null,
+        string $rawFunction = ''
     ): ?array {
         if (isset(self::$noContractCache[$function])) {
             return null;
@@ -398,7 +450,19 @@ final class GeneratorChecker
                 ? (TemplateManager::$instanceTemplateBindings[$thisObj] ?? null)
                 : null;
             if ($cachedEntry !== null && $cachedEntry['rawBindings'] === $rawBindings) {
-                return $cachedEntry['types'];
+                $types = $cachedEntry['types'];
+                if (
+                    $rawFunction !== ''
+                    && ! ($types[0] instanceof TemplateDeclarationTypeNode)
+                    && HierarchyResolver::getTraitAliases($thisObj::class) === []
+                ) {
+                    self::$fastObjectYieldCache ??= new WeakMap();
+                    $fastYield = self::$fastObjectYieldCache[$thisObj] ?? [];
+                    $fastYield[$rawFunction] = [$types[4], $types[5], $types[6], $types[7]];
+                    self::$fastObjectYieldCache[$thisObj] = $fastYield;
+                }
+
+                return $types;
             }
         }
 
@@ -432,10 +496,21 @@ final class GeneratorChecker
                     $rawBindings = TemplateManager::$instanceTemplateBindings !== null
                         ? (TemplateManager::$instanceTemplateBindings[$thisObj] ?? null)
                         : null;
-                    /** @var array<string, array{rawBindings: ?array<string, TypeNode>, types: array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|null, 6: int, 7: string|int|null}}> $mapEntry */
+                    /** @var array<string, array{rawBindings: ?array<string, TypeNode>, types: array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|array<int, string>|null, 6: int, 7: string|int|array<int, string>|null}}> $mapEntry */
                     $mapEntry = self::$instanceYieldCache[$thisObj] ?? [];
                     $mapEntry[$function] = ['rawBindings' => $rawBindings, 'types' => $types];
                     self::$instanceYieldCache[$thisObj] = $mapEntry;
+
+                    if (
+                        $rawFunction !== ''
+                        && ! ($types[0] instanceof TemplateDeclarationTypeNode)
+                        && HierarchyResolver::getTraitAliases($thisObj::class) === []
+                    ) {
+                        self::$fastObjectYieldCache ??= new WeakMap();
+                        $fastYield = self::$fastObjectYieldCache[$thisObj] ?? [];
+                        $fastYield[$rawFunction] = [$types[4], $types[5], $types[6], $types[7]];
+                        self::$fastObjectYieldCache[$thisObj] = $fastYield;
+                    }
                 }
 
                 return $types;
@@ -474,10 +549,21 @@ final class GeneratorChecker
             $rawBindings = TemplateManager::$instanceTemplateBindings !== null
                 ? (TemplateManager::$instanceTemplateBindings[$thisObj] ?? null)
                 : null;
-            /** @var array<string, array{rawBindings: ?array<string, TypeNode>, types: array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|null, 6: int, 7: string|int|null}}> $mapEntry */
+            /** @var array<string, array{rawBindings: ?array<string, TypeNode>, types: array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|array<int, string>|null, 6: int, 7: string|int|array<int, string>|null}}> $mapEntry */
             $mapEntry = self::$instanceYieldCache[$thisObj] ?? [];
             $mapEntry[$function] = ['rawBindings' => $rawBindings, 'types' => $types];
             self::$instanceYieldCache[$thisObj] = $mapEntry;
+
+            if (
+                $rawFunction !== ''
+                && ! ($types[0] instanceof TemplateDeclarationTypeNode)
+                && HierarchyResolver::getTraitAliases($thisObj::class) === []
+            ) {
+                self::$fastObjectYieldCache ??= new WeakMap();
+                $fastYield = self::$fastObjectYieldCache[$thisObj] ?? [];
+                $fastYield[$rawFunction] = [$types[4], $types[5], $types[6], $types[7]];
+                self::$fastObjectYieldCache[$thisObj] = $fastYield;
+            }
         }
 
         if ($scopeCleaner !== null) {
@@ -490,7 +576,7 @@ final class GeneratorChecker
     /**
      * Extracts and precompiles yielded key, item, sent (TSend), and return (TReturn) contracts.
      *
-     * @return array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|null, 6: int, 7: string|int|null}
+     * @return array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|array<int, string>|null, 6: int, 7: string|int|array<int, string>|null}
      */
     private static function compileYieldTypes(TypeNode $returnTypeNode): array
     {
@@ -535,7 +621,7 @@ final class GeneratorChecker
     }
 
     /**
-     * @return array{0: int, 1: string|int|null}
+     * @return array{0: int, 1: string|int|array<int, string>|null}
      */
     private static function compileCheckOp(?TypeNode $typeNode): array
     {
@@ -591,6 +677,13 @@ final class GeneratorChecker
             }
 
             return $mask !== 0 ? [self::OP_MASK, $mask] : [self::OP_FALLBACK, null];
+        }
+
+        if ($typeNode instanceof GenericTypeNode) {
+            $spec = TemplateManager::getFastGenericSpec($typeNode);
+            if ($spec !== null) {
+                return [\count($spec) === 3 ? self::OP_GENERIC_1 : self::OP_GENERIC_2, $spec];
+            }
         }
 
         return [self::OP_FALLBACK, null];

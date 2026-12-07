@@ -176,12 +176,16 @@ final class Config
     public static function isEnabled(): bool
     {
         if (self::isDisabledByEnvOrConst()) {
+            RuntimeTypeChecker::$fastPropertyDimHybrid = false;
+
             return RuntimeTypeChecker::$isEnabled = false;
         }
 
         if (self::$cachedConfig === null) {
             self::get();
         }
+
+        RuntimeTypeChecker::$fastPropertyDimHybrid = self::$enabled && self::$inlineProperties && (self::$arrayValidation === 'hybrid');
 
         return RuntimeTypeChecker::$isEnabled = self::$enabled;
     }
@@ -900,6 +904,7 @@ final class Config
         RuntimeTypeChecker::$inlinePropertiesEnabled = true;
         RuntimeTypeChecker::$vendorBoundaryOnly = true;
         RuntimeTypeChecker::$arrayValidationHybrid = false;
+        RuntimeTypeChecker::$fastPropertyDimHybrid = false;
 
         DocblockParser::reset();
         ContractVisitor::reset();
@@ -986,6 +991,7 @@ final class Config
         RuntimeTypeChecker::$inlinePropertiesEnabled = self::$inlineProperties;
         RuntimeTypeChecker::$vendorBoundaryOnly = self::$vendorBoundaryOnly;
         RuntimeTypeChecker::$arrayValidationHybrid = (self::$arrayValidation === 'hybrid');
+        RuntimeTypeChecker::$fastPropertyDimHybrid = RuntimeTypeChecker::$isEnabled && self::$inlineProperties && RuntimeTypeChecker::$arrayValidationHybrid;
     }
 
     private static function probeProcessEnvOverrides(): void

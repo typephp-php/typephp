@@ -42,6 +42,28 @@ use TypePHP\Internal\Validator\TypeValidatorRegistry;
  */
 final class CallableWrapper
 {
+    private const OP_FALLBACK = 0;
+
+    private const OP_INT = 1;
+
+    private const OP_STRING = 2;
+
+    private const OP_BOOL = 3;
+
+    private const OP_FLOAT = 4;
+
+    private const OP_ARRAY = 5;
+
+    private const OP_OBJECT = 6;
+
+    private const OP_ARRAY_KEY = 7;
+
+    private const OP_CLASS = 8;
+
+    private const OP_GENERIC_1 = 9;
+
+    private const OP_GENERIC_2 = 10;
+
     /**
      * Cache for monomorphized callable AST nodes by function, parameter name, and argument signature:
      * [$function][$paramName][$argTypesSignature] => CallableTypeNode.
@@ -183,6 +205,49 @@ final class CallableWrapper
         }
 
         return $callable;
+    }
+
+    /**
+     * @return array{0: int, 1: string|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null}
+     */
+    private static function compileFastCallableOp(TypeNode $typeNode): array
+    {
+        if ($typeNode instanceof IdentifierTypeNode) {
+            $name = $typeNode->name;
+            $op = match (strtolower($name)) {
+                'int', 'integer' => self::OP_INT,
+                'string' => self::OP_STRING,
+                'bool', 'boolean' => self::OP_BOOL,
+                'float', 'double' => self::OP_FLOAT,
+                'array' => self::OP_ARRAY,
+                'object' => self::OP_OBJECT,
+                'array-key' => self::OP_ARRAY_KEY,
+                default => self::OP_FALLBACK,
+            };
+
+            if ($op !== self::OP_FALLBACK) {
+                return [$op, null];
+            }
+
+            if (
+                $typeNode->getAttribute('typephp_recursive_alias') === null
+                && ! SpecialTypeResolver::isBuiltInTypeKeyword($name)
+                && \TypePHP\Internal\Util\ClassNameValidator::isValid($name)
+            ) {
+                return [self::OP_CLASS, $name];
+            }
+
+            return [self::OP_FALLBACK, null];
+        }
+
+        if ($typeNode instanceof GenericTypeNode) {
+            $spec = TemplateManager::getFastGenericSpec($typeNode);
+            if ($spec !== null) {
+                return [\count($spec) === 3 ? self::OP_GENERIC_1 : self::OP_GENERIC_2, $spec];
+            }
+        }
+
+        return [self::OP_FALLBACK, null];
     }
 
     private static function resolveCallableParamTypeNode(
@@ -360,32 +425,22 @@ final class CallableWrapper
                     }
                     $rawName = ltrim($p->parameterName ?? '', '$');
                     $label = $rawName !== '' ? "\$$rawName" : ('argument #' . ($idx + 1));
-                    $pScalar = $p->type instanceof IdentifierTypeNode ? match (strtolower($p->type->name)) {
-                        'int', 'integer' => 'int',
-                        'string' => 'string',
-                        'bool', 'boolean' => 'bool',
-                        default => null,
-                    } : null;
-                    $paramChecks[] = [$idx, $p->type, $label, $pScalar];
+                    [$pOp, $pExtra] = self::compileFastCallableOp($p->type);
+                    $paramChecks[] = [$idx, $p->type, $label, $pOp, $pExtra];
                 }
 
                 $retType = $typeNode->returnType;
                 $isVoidOrMixedReturn = $retType instanceof IdentifierTypeNode
                     && \in_array(strtolower($retType->name), ['void', 'mixed'], true);
                 $retIsCallable = $retType instanceof CallableTypeNode;
-                $retScalar = $retType instanceof IdentifierTypeNode ? match (strtolower($retType->name)) {
-                    'int', 'integer' => 'int',
-                    'string' => 'string',
-                    'bool', 'boolean' => 'bool',
-                    default => null,
-                } : null;
+                [$retOp, $retExtra] = $isVoidOrMixedReturn ? [self::OP_FALLBACK, null] : self::compileFastCallableOp($retType);
 
                 if (! $hasVariadic) {
                     if ($paramChecks === [] && $isVoidOrMixedReturn) {
                         return $callable instanceof Closure ? $callable : $callable(...);
                     }
 
-                    return function (...$args) use ($callable, $typeNode, $paramChecks, $retType, $isVoidOrMixedReturn, $retIsCallable, $retScalar, $registry, $prefix) {
+                    return function (...$args) use ($callable, $typeNode, $paramChecks, $retType, $isVoidOrMixedReturn, $retIsCallable, $retOp, $retExtra, $registry, $prefix) {
                         if ($paramChecks !== []) {
                             if ($args !== [] && ! array_is_list($args)) {
                                 self::validateCallbackArguments($typeNode, $args, $prefix, $registry, $callable);
@@ -394,12 +449,39 @@ final class CallableWrapper
                                     $idx = $pc[0];
                                     if (isset($args[$idx]) || \array_key_exists($idx, $args)) {
                                         $argVal = $args[$idx];
-                                        $pScalar = $pc[3];
-                                        if (
-                                            ($pScalar === 'int' && \is_int($argVal))
-                                            || ($pScalar === 'string' && \is_string($argVal))
-                                            || ($pScalar === 'bool' && \is_bool($argVal))
-                                        ) {
+                                        $pOp = $pc[3];
+                                        $pExtra = $pc[4];
+                                        $pOk = match ($pOp) {
+                                            self::OP_INT => \is_int($argVal),
+                                            self::OP_STRING => \is_string($argVal),
+                                            self::OP_BOOL => \is_bool($argVal),
+                                            self::OP_FLOAT => \is_float($argVal) || \is_int($argVal),
+                                            self::OP_ARRAY => \is_array($argVal),
+                                            self::OP_OBJECT => \is_object($argVal),
+                                            self::OP_ARRAY_KEY => \is_int($argVal) || \is_string($argVal),
+                                            self::OP_CLASS => \is_object($argVal) && \is_string($pExtra) && ($argVal instanceof $pExtra),
+                                            self::OP_GENERIC_1 => \is_object($argVal)
+                                                && \is_array($pExtra)
+                                                && ($argVal instanceof $pExtra[0])
+                                                && TemplateManager::$instanceTemplateBindings !== null
+                                                && ($b = TemplateManager::$instanceTemplateBindings[$argVal] ?? null) !== null
+                                                && ($b0 = $b[$pExtra[1]] ?? null) instanceof IdentifierTypeNode
+                                                && $b0->name === $pExtra[2]
+                                                && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$argVal])),
+                                            self::OP_GENERIC_2 => \is_object($argVal)
+                                                && \is_array($pExtra)
+                                                && isset($pExtra[3], $pExtra[4])
+                                                && ($argVal instanceof $pExtra[0])
+                                                && TemplateManager::$instanceTemplateBindings !== null
+                                                && ($b = TemplateManager::$instanceTemplateBindings[$argVal] ?? null) !== null
+                                                && ($b0 = $b[$pExtra[1]] ?? null) instanceof IdentifierTypeNode
+                                                && $b0->name === $pExtra[2]
+                                                && ($b1 = $b[$pExtra[3]] ?? null) instanceof IdentifierTypeNode
+                                                && $b1->name === $pExtra[4]
+                                                && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$argVal])),
+                                            default => false,
+                                        };
+                                        if ($pOk) {
                                             continue;
                                         }
 
@@ -428,21 +510,47 @@ final class CallableWrapper
                             throw ErrorFactory::prepareException($e);
                         }
 
-                        if (
-                            ! $isVoidOrMixedReturn
-                            && ! (
-                                ($retScalar === 'string' && \is_string($result))
-                                || ($retScalar === 'int' && \is_int($result))
-                                || ($retScalar === 'bool' && \is_bool($result))
-                            )
-                        ) {
-                            $err = $registry->validate($result, $retType, '');
-                            if ($err !== null) {
-                                if (! CallerBoundaryResolver::shouldBypassCallback($callable, $prefix) && ! IgnoreManager::isCallerIgnored()) {
-                                    $fullErr = ErrorFactory::createError("$prefix return value" . $err->getMessage());
-                                    $handled = ViolationCollector::handle($fullErr, 'callback', $result);
-                                    if ($handled instanceof ErrorMessage) {
-                                        throw ErrorFactory::prepareException(new TypePHPTypeError($fullErr->getMessage()));
+                        if (! $isVoidOrMixedReturn) {
+                            $retOk = match ($retOp) {
+                                self::OP_STRING => \is_string($result),
+                                self::OP_INT => \is_int($result),
+                                self::OP_BOOL => \is_bool($result),
+                                self::OP_FLOAT => \is_float($result) || \is_int($result),
+                                self::OP_ARRAY => \is_array($result),
+                                self::OP_OBJECT => \is_object($result),
+                                self::OP_ARRAY_KEY => \is_int($result) || \is_string($result),
+                                self::OP_CLASS => \is_object($result) && \is_string($retExtra) && ($result instanceof $retExtra),
+                                self::OP_GENERIC_1 => \is_object($result)
+                                    && \is_array($retExtra)
+                                    && ($result instanceof $retExtra[0])
+                                    && TemplateManager::$instanceTemplateBindings !== null
+                                    && ($b = TemplateManager::$instanceTemplateBindings[$result] ?? null) !== null
+                                    && ($b0 = $b[$retExtra[1]] ?? null) instanceof IdentifierTypeNode
+                                    && $b0->name === $retExtra[2]
+                                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$result])),
+                                self::OP_GENERIC_2 => \is_object($result)
+                                    && \is_array($retExtra)
+                                    && isset($retExtra[3], $retExtra[4])
+                                    && ($result instanceof $retExtra[0])
+                                    && TemplateManager::$instanceTemplateBindings !== null
+                                    && ($b = TemplateManager::$instanceTemplateBindings[$result] ?? null) !== null
+                                    && ($b0 = $b[$retExtra[1]] ?? null) instanceof IdentifierTypeNode
+                                    && $b0->name === $retExtra[2]
+                                    && ($b1 = $b[$retExtra[3]] ?? null) instanceof IdentifierTypeNode
+                                    && $b1->name === $retExtra[4]
+                                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$result])),
+                                default => false,
+                            };
+
+                            if (! $retOk) {
+                                $err = $registry->validate($result, $retType, '');
+                                if ($err !== null) {
+                                    if (! CallerBoundaryResolver::shouldBypassCallback($callable, $prefix) && ! IgnoreManager::isCallerIgnored()) {
+                                        $fullErr = ErrorFactory::createError("$prefix return value" . $err->getMessage());
+                                        $handled = ViolationCollector::handle($fullErr, 'callback', $result);
+                                        if ($handled instanceof ErrorMessage) {
+                                            throw ErrorFactory::prepareException(new TypePHPTypeError($fullErr->getMessage()));
+                                        }
                                     }
                                 }
                             }
