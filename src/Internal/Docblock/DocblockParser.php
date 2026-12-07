@@ -1662,19 +1662,12 @@ final class DocblockParser
             }
 
             /** @var array<string, TypeNode|GenericTypeAlias> $currentMethodAliases */
-            $currentMethodAliases = [];
-            DocblockExtractor::extractAliases($phpDocNode, $currentMethodAliases, $hierRef, $ignoredTemplateNames);
-            if ($currentMethodAliases !== []) {
-                $mergedForMethod = [...$aliases, ...$currentMethodAliases];
-                DocblockExtractor::wireGenericAliasScopes($mergedForMethod);
-                foreach ($currentMethodAliases as $aName => $aEntry) {
-                    if (! isset($methodAliases[$aName])) {
-                        if ($aEntry instanceof TypeNode && $aliases !== []) {
-                            $expandedEntry = self::substituteAliases($aEntry, $mergedForMethod, [$aName => true], $hierRef);
-                            $aEntry = SpecialTypeResolver::resolve($expandedEntry, $hierRef, null, $ignoredTemplateNames);
-                        }
-                        $methodAliases[$aName] = $aEntry;
-                    }
+            $currentMethodAliases = $aliases;
+            DocblockExtractor::extractAliases($phpDocNode, $currentMethodAliases, $hierRef, $ignoredTemplateNames, true);
+            foreach ($currentMethodAliases as $aName => $aEntry) {
+                $isFromMethod = ! isset($aliases[$aName]) || $aliases[$aName] !== $aEntry;
+                if ($isFromMethod && ! isset($methodAliases[$aName])) {
+                    $methodAliases[$aName] = $aEntry;
                 }
             }
 
@@ -2822,17 +2815,9 @@ final class DocblockParser
                 }
 
                 if ($refClass !== null) {
-                    $closureDocAliases = [];
-                    DocblockExtractor::extractAliases($phpDocNode, $closureDocAliases, $refClass, $ignoredTemplateNames);
-                    if ($closureDocAliases !== []) {
-                        $aliases = [...$aliases, ...$closureDocAliases];
-                    }
+                    DocblockExtractor::extractAliases($phpDocNode, $aliases, $refClass, $ignoredTemplateNames, true);
                 } elseif (str_contains($docText, '-type') || str_contains($docText, 'import-type')) {
-                    $closureDocAliases = [];
-                    self::extractFileScopedClosureAliases($phpDocNode, $closureDocAliases, $file, $namespace);
-                    if ($closureDocAliases !== []) {
-                        $aliases = [...$aliases, ...$closureDocAliases];
-                    }
+                    self::extractFileScopedClosureAliases($phpDocNode, $aliases, $file, $namespace, true);
                 }
 
                 foreach ($extractedTemplates as $name => $tag) {
@@ -3015,17 +3000,21 @@ final class DocblockParser
         \PHPStan\PhpDocParser\Ast\PhpDoc\PhpDocNode $phpDocNode,
         array &$aliases,
         string $file,
-        string $namespace
+        string $namespace,
+        bool $overrideExisting = false
     ): void {
+        $localDefined = [];
         foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
             if ($tag->value instanceof \PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode && ! ($tag->value->type instanceof \PHPStan\PhpDocParser\Ast\Type\InvalidTypeNode)) {
                 $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
+                $localDefined[$tag->value->alias] = true;
             }
         }
 
         foreach ($phpDocNode->getTagsByName('@phpstan-type') as $tag) {
             if ($tag->value instanceof \PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode && ! ($tag->value->type instanceof \PHPStan\PhpDocParser\Ast\Type\InvalidTypeNode)) {
                 $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
+                $localDefined[$tag->value->alias] = true;
             }
         }
 
@@ -3038,7 +3027,7 @@ final class DocblockParser
             if ($tag->value instanceof \PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode) {
                 $importTag = $tag->value;
                 $localName = $importTag->importedAs ?? $importTag->importedAlias;
-                if (! isset($aliases[$localName])) {
+                if (($overrideExisting || ! isset($aliases[$localName])) && ! isset($localDefined[$localName])) {
                     $rawFrom = (string) $importTag->importedFrom;
                     if (str_starts_with($rawFrom, DocblockNormalizer::FUNCTION_IMPORT_PREFIX)) {
                         $fnTarget = substr($rawFrom, \strlen(DocblockNormalizer::FUNCTION_IMPORT_PREFIX));

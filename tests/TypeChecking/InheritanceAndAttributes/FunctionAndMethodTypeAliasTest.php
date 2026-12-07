@@ -363,6 +363,152 @@ final class MethodShadowingFixture
     }
 }
 
+trait MethodAliasOriginTrait
+{
+    /**
+     * @phpstan-type TraitStepPayload array{step: positive-int, label: non-empty-string}
+     *
+     * @param TraitStepPayload $payload
+     */
+    public function executeStep(array $payload): void
+    {
+    }
+}
+
+final class ClassWithAliasedTraitMethod
+{
+    use MethodAliasOriginTrait {
+        executeStep as runAliasedStep;
+    }
+}
+
+/**
+ * @phpstan-import-type TraitStepPayload from ClassWithAliasedTraitMethod::runAliasedStep as ImportedTraitStep
+ *
+ * @param ImportedTraitStep $payload
+ */
+function consumeAliasedTraitMethodImport(array $payload): void
+{
+}
+
+/**
+ * @template TState of 'idle'|'running'|'done'
+ *
+ * @phpstan-type ClassPair<TFirst, TSecond = TFirst> array{0: TFirst, 1: TSecond}
+ */
+final class AdvancedMethodAliasFixture
+{
+    /**
+     * Method-level generic alias composing with class-level generic alias ClassPair!
+     *
+     * @phpstan-type IntPair ClassPair<positive-int>
+     * @phpstan-type LabeledPair<TVal> array{label: non-empty-string, pair: ClassPair<TVal>}
+     *
+     * @param IntPair $pair
+     * @param LabeledPair<positive-int> $labeled
+     *
+     * @return LabeledPair<positive-int>
+     */
+    public function composeGenericAliases(array $pair, array $labeled): array
+    {
+        return $labeled;
+    }
+
+    /**
+     * Method-level alias used in @param-out and @self-out!
+     *
+     * @phpstan-type OutBadge array{code: positive-int}
+     * @phpstan-type NextState self<'running'>
+     *
+     * @param mixed &$badge
+     *
+     * @param-out OutBadge $badge
+     *
+     * @self-out NextState
+     */
+    public function transitionWithParamOut(mixed &$badge, int $code): void
+    {
+        $badge = ['code' => $code];
+    }
+
+    /**
+     * Method-level aliases used in Generator TKey, TValue, TSend, and TReturn!
+     *
+     * @phpstan-type YKey non-empty-string
+     * @phpstan-type YVal positive-int
+     * @phpstan-type YSend 'ack'|'nack'
+     * @phpstan-type YRet array{total: positive-int}
+     *
+     * @return \Generator<YKey, YVal, YSend, YRet>
+     */
+    public function streamWithMethodAliases(int $yieldVal, int $retTotal): \Generator
+    {
+        $sent = yield 'batch_1' => $yieldVal;
+
+        return ['total' => $retTotal];
+    }
+
+    /**
+     * Same-docblock priority: @phpstan-type > @psalm-type, and local @phpstan-type > unaliased @phpstan-import-type!
+     *
+     * @psalm-type PriorityVal negative-int
+     *
+     * @phpstan-type PriorityVal positive-int
+     * @phpstan-type SharedId non-empty-string
+     *
+     * @phpstan-import-type SharedId from AliasOriginClass
+     *
+     * @param PriorityVal $num
+     * @param SharedId $str
+     */
+    public function sameDocblockPriority(int $num, string $str): void
+    {
+    }
+
+    /**
+     * Method-level shape alias enforced on unset() mutations!
+     *
+     * @phpstan-type RemovableUser array{id: positive-int, name: non-empty-string, note?: string}
+     */
+    public function unsetOnMethodAlias(bool $removeRequired): array
+    {
+        /** @var RemovableUser $user */
+        $user = ['id' => 1, 'name' => 'Alice', 'note' => 'temp'];
+
+        unset($user['note']);
+
+        if ($removeRequired) {
+            unset($user['id']);
+        }
+
+        return $user;
+    }
+}
+
+function closureOnlyAliasFactory(): callable
+{
+    /**
+     * Outer closure declares ONLY @phpstan-type (no @param or @return of its own).
+     *
+     * @phpstan-type ClosureLocalPositive positive-int
+     */
+    return static function (int $input): array {
+        /** @var ClosureLocalPositive $checkedLocal */
+        $checkedLocal = $input;
+
+        /**
+         * Nested inner arrow function consumes outer closure's ClosureLocalPositive!
+         *
+         * @param ClosureLocalPositive $n
+         *
+         * @return ClosureLocalPositive
+         */
+        $innerArrow = static fn (int $n): int => $n;
+
+        return [$checkedLocal, $innerArrow];
+    };
+}
+
 describe('Function & Method Type Aliases and Cross-Callable Imports', function () {
     test('method-level @phpstan-type shadows class-level alias in params, returns, and inline @var while sibling methods keep class alias', function () {
         $fixture = new MethodShadowingFixture();
@@ -542,6 +688,95 @@ PHP;
 
         expect($transformed)->toContain('function provenReturn(): int' . "\n" . '{' . "\n" . '    return 42;')
             ->and($transformed)->toContain('RuntimeTypeChecker::checkReturn')
+        ;
+    });
+
+    test('composes method-level plain and generic aliases with class-level generic aliases', function () {
+        $fixture = new AdvancedMethodAliasFixture();
+        $validLabeled = ['label' => 'scores', 'pair' => [10, 20]];
+
+        expect($fixture->composeGenericAliases([1, 2], $validLabeled))->toBe($validLabeled);
+
+        expect(fn () => $fixture->composeGenericAliases([1, -2], $validLabeled))
+            ->toThrow(TypeError::class, 'positive-int')
+        ;
+
+        expect(fn () => $fixture->composeGenericAliases([1, 2], ['label' => 'scores', 'pair' => [10, 0]]))
+            ->toThrow(TypeError::class, 'positive-int')
+        ;
+    });
+
+    test('enforces method-level aliases in @param-out, @self-out, and Generator yield/send/return contracts', function () {
+        /** @var AdvancedMethodAliasFixture<'idle'> $fixture */
+        $fixture = new AdvancedMethodAliasFixture();
+
+        $badge = null;
+        $fixture->transitionWithParamOut($badge, 42);
+        expect($badge)->toBe(['code' => 42])
+            ->and(\TypePHP\TypePHP::getGenericType($fixture))->toBe("'running'")
+        ;
+
+        expect(fn () => $fixture->transitionWithParamOut($badge, -1))
+            ->toThrow(TypeError::class, 'positive-int')
+        ;
+
+        $gen = $fixture->streamWithMethodAliases(10, 100);
+        expect($gen->current())->toBe(10);
+        $gen->send('ack');
+        expect($gen->getReturn())->toBe(['total' => 100]);
+
+        $badYieldGen = $fixture->streamWithMethodAliases(-5, 100);
+        expect(fn () => $badYieldGen->current())->toThrow(TypeError::class, 'positive-int');
+
+        $badSendGen = $fixture->streamWithMethodAliases(10, 100);
+        $badSendGen->current();
+        expect(fn () => $badSendGen->send('invalid_ack'))->toThrow(TypeError::class, "'ack'");
+
+        $badRetGen = $fixture->streamWithMethodAliases(10, 0);
+        $badRetGen->current();
+        expect(fn () => $badRetGen->send('ack'))->toThrow(TypeError::class, 'positive-int');
+    });
+
+    test('enforces same-docblock priority (@phpstan-type over @psalm-type and local @phpstan-type over unaliased @phpstan-import-type)', function () {
+        $fixture = new AdvancedMethodAliasFixture();
+
+        $fixture->sameDocblockPriority(10, 'hello');
+
+        expect(fn () => $fixture->sameDocblockPriority(-5, 'hello'))
+            ->toThrow(TypeError::class, 'positive-int')
+        ;
+
+        expect(fn () => $fixture->sameDocblockPriority(10, ''))
+            ->toThrow(TypeError::class, 'non-empty-string')
+        ;
+    });
+
+    test('propagates closure-only @phpstan-type into inline @var and nested inner closures', function () {
+        $outer = closureOnlyAliasFactory();
+        [$checkedLocal, $innerArrow] = $outer(25);
+
+        expect($checkedLocal)->toBe(25)
+            ->and($innerArrow(7))->toBe(7)
+        ;
+
+        expect(fn () => $outer(0))->toThrow(TypeError::class, 'positive-int');
+        expect(fn () => $innerArrow(-3))->toThrow(TypeError::class, 'positive-int');
+    });
+
+    test('imports method-level aliases from aliased trait methods via from Class::aliasedMethod', function () {
+        consumeAliasedTraitMethodImport(['step' => 1, 'label' => 'init']);
+
+        expect(fn () => consumeAliasedTraitMethodImport(['step' => 0, 'label' => 'init']))
+            ->toThrow(TypeError::class, 'positive-int')
+        ;
+    });
+
+    test('enforces unset() pre-validation on method-scoped array shape aliases', function () {
+        $fixture = new AdvancedMethodAliasFixture();
+
+        expect($fixture->unsetOnMethodAlias(false))->toBe(['id' => 1, 'name' => 'Alice']);
+        expect(fn () => $fixture->unsetOnMethodAlias(true))
+            ->toThrow(TypeError::class, "missing required key 'id'")
         ;
     });
 });

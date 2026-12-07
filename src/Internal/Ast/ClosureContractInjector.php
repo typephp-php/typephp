@@ -31,6 +31,7 @@ final class ClosureContractInjector
 {
     /**
      * @param array{name?: ?string, isAnonymous?: bool, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool, isTrait?: bool, aliases?: array<string, TypeNode|GenericTypeAlias>, templates?: array<string, TemplateTagValueNode>}|null $classContext
+     * @param array<string, TypeNode|GenericTypeAlias> $enclosingClosureAliases
      */
     public static function inject(
         Node\Expr\Closure|Node\Expr\ArrowFunction $node,
@@ -39,7 +40,8 @@ final class ClosureContractInjector
         string $currentFile = '',
         ?string $currentNamespace = null,
         int $closureSequence = 0,
-        ?string $enclosingCallable = null
+        ?string $enclosingCallable = null,
+        array $enclosingClosureAliases = []
     ): void {
         $docText = $doc->getText();
 
@@ -153,7 +155,8 @@ final class ClosureContractInjector
             12
         ) . '}';
 
-        $descriptorAst = self::buildDescriptorAst($docText, $node, $classContext, $currentNamespace ?? '', $enclosingCallable);
+        $descriptorDocText = self::embedEnclosingClosureAliases($docText, $enclosingClosureAliases);
+        $descriptorAst = self::buildDescriptorAst($descriptorDocText, $node, $classContext, $currentNamespace ?? '', $enclosingCallable);
         $thisArg = self::resolveThisArg($node, $classContext);
         $needsReturnVars = $hasParam && $paramCount > 0 && (
             ($returnTypeNode !== null && ConditionalChecker::containsConditional($returnTypeNode))
@@ -1355,6 +1358,32 @@ final class ClosureContractInjector
         }
 
         return new Node\Expr\Array_($items);
+    }
+
+    /**
+     * Prepends outer closure `@phpstan-type` definitions into the descriptor docblock so nested closures
+     * can resolve outer closure aliases at runtime even when the outer closure has no reflection entry.
+     *
+     * @param array<string, TypeNode|GenericTypeAlias> $enclosingClosureAliases
+     */
+    private static function embedEnclosingClosureAliases(string $docText, array $enclosingClosureAliases): string
+    {
+        if ($enclosingClosureAliases === []) {
+            return $docText;
+        }
+
+        $syntheticLines = [];
+        foreach ($enclosingClosureAliases as $aName => $aEntry) {
+            if ($aEntry instanceof TypeNode) {
+                $syntheticLines[] = ' * @phpstan-type ' . $aName . ' ' . (string) $aEntry;
+            }
+        }
+
+        if ($syntheticLines === [] || ! str_starts_with($docText, '/**')) {
+            return $docText;
+        }
+
+        return "/**\n" . implode("\n", $syntheticLines) . "\n" . substr($docText, 3);
     }
 
     /**

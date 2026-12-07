@@ -561,14 +561,16 @@ final class DocblockExtractor
      * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod $ref
      * @param array<string, true> $ignoredTemplates
+     * @param bool $overrideExisting
      */
     public static function extractAliases(
         PhpDocNode $phpDocNode,
         array &$aliases,
         \ReflectionClass|\ReflectionFunction|\ReflectionMethod $ref,
-        array $ignoredTemplates = []
+        array $ignoredTemplates = [],
+        bool $overrideExisting = false
     ): void {
-        self::extractAliasesInternal($phpDocNode, $aliases, $ref, $ignoredTemplates, []);
+        self::extractAliasesInternal($phpDocNode, $aliases, $ref, $ignoredTemplates, [], $overrideExisting);
     }
 
     /**
@@ -576,13 +578,15 @@ final class DocblockExtractor
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod $ref
      * @param array<string, true> $ignoredTemplates
      * @param array<string, true> $visitedImports
+     * @param bool $overrideExisting
      */
     private static function extractAliasesInternal(
         PhpDocNode $phpDocNode,
         array &$aliases,
         \ReflectionClass|\ReflectionFunction|\ReflectionMethod $ref,
         array $ignoredTemplates,
-        array $visitedImports
+        array $visitedImports,
+        bool $overrideExisting = false
     ): void {
         /** @var array<string, TypeNode|GenericTypeAlias> $currentDocAliases */
         $currentDocAliases = [];
@@ -611,7 +615,7 @@ final class DocblockExtractor
                 $importTag = $tag->value;
                 $localName = $importTag->importedAs ?? $importTag->importedAlias;
 
-                if (! isset($aliases[$localName]) && ! isset($currentDocAliases[$localName])) {
+                if (($overrideExisting || ! isset($aliases[$localName])) && ! isset($currentDocAliases[$localName])) {
                     $resolvedType = self::resolveImportTagSource($importTag, $ref, $visitedImports);
                     if ($resolvedType !== null) {
                         $currentDocImports[$localName] = $resolvedType;
@@ -713,7 +717,7 @@ final class DocblockExtractor
         }
 
         foreach ([...$currentDocImports, ...$currentDocAliases] as $name => $entry) {
-            if (! isset($aliases[$name])) {
+            if ($overrideExisting || ! isset($aliases[$name])) {
                 $aliases[$name] = $entry;
             }
         }
@@ -989,18 +993,11 @@ final class DocblockExtractor
                     $ignored[$tName] = true;
                 }
 
-                $methodScopeAliases = [];
-                self::extractAliasesInternal($phpDocNode, $methodScopeAliases, $hierRef, $ignored, $visited);
+                $methodScopeAliases = $classAliases;
+                self::extractAliasesInternal($phpDocNode, $methodScopeAliases, $hierRef, $ignored, $visited, true);
 
-                if (isset($methodScopeAliases[$importedAlias])) {
-                    $found = $methodScopeAliases[$importedAlias];
-                    if ($found instanceof TypeNode && $classAliases !== []) {
-                        $mergedScope = [...$classAliases, ...$methodScopeAliases];
-                        $found = DocblockParser::substituteAliases($found, $mergedScope, [$importedAlias => true], $hierRef);
-                        $found = SpecialTypeResolver::resolve($found, $hierRef, null, $ignored);
-                    }
-
-                    return $found;
+                if (isset($methodScopeAliases[$importedAlias]) && ! (isset($classAliases[$importedAlias]) && $methodScopeAliases[$importedAlias] === $classAliases[$importedAlias])) {
+                    return $methodScopeAliases[$importedAlias];
                 }
             }
         } catch (\Throwable $e) {

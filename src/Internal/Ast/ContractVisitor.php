@@ -16,6 +16,7 @@ use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
+use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\CallableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
@@ -153,6 +154,13 @@ final class ContractVisitor extends NodeVisitorAbstract
      * @var list<array<string, TypeNode|GenericTypeAlias>>
      */
     private array $callableAliasStack = [];
+
+    /**
+     * Stack of aliases defined specifically on enclosing closures (not present on the enclosing named function/method).
+     *
+     * @var list<array<string, TypeNode|GenericTypeAlias>>
+     */
+    private array $closureOnlyAliasStack = [];
 
     private ScopeManager $scopeManager;
 
@@ -518,6 +526,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 } elseif ($activeAliases !== []) {
                     $classContext = ['aliases' => $activeAliases];
                 }
+                $closureOnlyAliases = $this->closureOnlyAliasStack !== [] ? end($this->closureOnlyAliasStack) : [];
                 ClosureContractInjector::inject(
                     $node,
                     $closureDoc,
@@ -525,7 +534,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                     $this->currentFile,
                     $this->currentNamespace,
                     ++$this->closureCounter,
-                    $this->getCurrentEnclosingCallableName()
+                    $this->getCurrentEnclosingCallableName(),
+                    $closureOnlyAliases
                 );
             }
         }
@@ -1311,8 +1321,24 @@ final class ContractVisitor extends NodeVisitorAbstract
             $this->pushCallableAliasScope($node->getDocComment());
         } elseif ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             $this->thisAvailableStack[] = ! $node->static;
-            $closureDoc = $node->getDocComment() ?? ($node->getAttribute('typephp_closure_doc') instanceof \PhpParser\Comment\Doc ? $node->getAttribute('typephp_closure_doc') : null);
+            $closureDoc = $node->getDocComment();
+            if ($closureDoc === null) {
+                $attrDoc = $node->getAttribute('typephp_closure_doc');
+                if ($attrDoc instanceof \PhpParser\Comment\Doc) {
+                    $closureDoc = $attrDoc;
+                }
+            }
+            $beforeAliases = $this->getActiveAliases();
             $this->pushCallableAliasScope($closureDoc);
+            $afterAliases = $this->getActiveAliases();
+            $parentClosureOnly = $this->closureOnlyAliasStack !== [] ? end($this->closureOnlyAliasStack) : [];
+            $addedByClosure = $parentClosureOnly;
+            foreach ($afterAliases as $aName => $aEntry) {
+                if (! isset($beforeAliases[$aName]) || $beforeAliases[$aName] !== $aEntry) {
+                    $addedByClosure[$aName] = $aEntry;
+                }
+            }
+            $this->closureOnlyAliasStack[] = $addedByClosure;
         }
     }
 
@@ -1338,6 +1364,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         } elseif ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             array_pop($this->thisAvailableStack);
             array_pop($this->callableAliasStack);
+            array_pop($this->closureOnlyAliasStack);
         }
     }
 
@@ -3681,6 +3708,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         int $line
     ): Node\Expr\Ternary {
         $chainAst = $this->buildChainAst($chain);
+        $typeString = $this->expandClosureOnlyAliasesInTypeString($typeString);
 
         $checkCall = NodeBuilder::createMemberAssignCheckCall(
             $rootExpr,
@@ -3697,6 +3725,8 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private function wrapVariableCheck(Node\Expr $expr, string $typeString, string $varName, int $line): Node\Expr\Ternary
     {
+        $typeString = $this->expandClosureOnlyAliasesInTypeString($typeString);
+
         $checkCall = NodeBuilder::createVariableCheckCall(
             $expr,
             $typeString,
@@ -3706,6 +3736,70 @@ final class ContractVisitor extends NodeVisitorAbstract
         );
 
         return NodeBuilder::createTernaryThrowExpr($checkCall, $line);
+    }
+
+    private function expandClosureOnlyAliasesInTypeString(string $typeString): string
+    {
+        if ($this->closureOnlyAliasStack === []) {
+            return $typeString;
+        }
+
+        $closureAliases = end($this->closureOnlyAliasStack);
+        if ($closureAliases === []) {
+            return $typeString;
+        }
+
+        try {
+            [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
+            $tokens = new TokenIterator($lexer->tokenize(DocblockNormalizer::normalize($typeString)));
+            $parsed = $typeParser->parse($tokens);
+            $substituted = DocblockParser::substituteAliases($parsed, $closureAliases);
+            if ($substituted !== $parsed && ! self::containsRecursivePlaceholder($substituted)) {
+                return (string) $substituted;
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return $typeString;
+    }
+
+    private static function containsRecursivePlaceholder(TypeNode $node): bool
+    {
+        if ($node instanceof IdentifierTypeNode) {
+            return $node->getAttribute('typephp_recursive_alias') !== null
+                || $node->getAttribute('typephp_recursive_alias_name') !== null;
+        }
+
+        if ($node instanceof ArrayTypeNode || $node instanceof NullableTypeNode) {
+            return self::containsRecursivePlaceholder($node->type);
+        }
+
+        if ($node instanceof GenericTypeNode) {
+            foreach ($node->genericTypes as $gt) {
+                if (self::containsRecursivePlaceholder($gt)) {
+                    return true;
+                }
+            }
+        }
+
+        if ($node instanceof UnionTypeNode || $node instanceof IntersectionTypeNode) {
+            foreach ($node->types as $t) {
+                if (self::containsRecursivePlaceholder($t)) {
+                    return true;
+                }
+            }
+        }
+
+        if ($node instanceof ArrayShapeNode) {
+            foreach ($node->items as $item) {
+                if (self::containsRecursivePlaceholder($item->valueType)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private function wrapPropertyCheck(Node\Expr $valueExpr, Node\Expr $targetExpr, string $propName, int $line): Node\Expr\Ternary
@@ -3954,7 +4048,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             $checkCall = NodeBuilder::createMemberUnsetCheckCall(
                 $group['rootExpr'],
                 $this->buildChainsAst($group['chains']),
-                $group['typeString'],
+                $this->expandClosureOnlyAliasesInTypeString($group['typeString']),
                 $group['varName'],
                 $line,
                 $this->getCurrentCallerExpr(),
@@ -4065,7 +4159,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         return preg_match(
-            '/@(?:phpstan-|psalm-)?(?:param-out|param|return|template(?:-covariant|-contravariant)?)\b/',
+            '/@(?:phpstan-|psalm-)?(?:param-out|param|return|template(?:-covariant|-contravariant)?|type|import-type)\b/',
             $docText
         ) === 1;
     }
