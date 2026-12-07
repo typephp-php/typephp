@@ -17,6 +17,59 @@ use TypePHP\Tests\Fixtures\Types\NestedAliasChainedB;
 use TypePHP\Tests\Fixtures\Types\NestedAliasService;
 use TypePHP\Tests\Fixtures\Types\UserApi;
 
+/**
+ * @phpstan-type ExtractorFnPayload array{id: positive-int, name: non-empty-string}
+ * @phpstan-type ExtractorGenericPair<T, U = T> array{0: T, 1: U}
+ */
+function typephpTestExtractorAliasSourceFunc(): void
+{
+}
+
+/**
+ * @phpstan-import-type CyclicB from function typephpTestExtractorCyclicFuncB as CyclicA
+ */
+function typephpTestExtractorCyclicFuncA(): void
+{
+}
+
+/**
+ * @phpstan-import-type CyclicA from function typephpTestExtractorCyclicFuncA as CyclicB
+ */
+function typephpTestExtractorCyclicFuncB(): void
+{
+}
+
+class TypePHPTestExtractorMethodAliasParent
+{
+    /**
+     * @phpstan-type ParentMethodShape array{code: positive-int}
+     */
+    public function inheritedSource(): void
+    {
+    }
+}
+
+/**
+ * @phpstan-type ClassScopedBaseId positive-int
+ */
+class TypePHPTestExtractorMethodAliasSource extends TypePHPTestExtractorMethodAliasParent
+{
+    /**
+     * @phpstan-type MethodItem array{id: ClassScopedBaseId, sku: non-empty-string}
+     */
+    public function sourceMethod(): void
+    {
+    }
+
+    /**
+     * @phpstan-import-type MethodItem from self::sourceMethod as SelfImportedItem
+     * @phpstan-import-type ParentMethodShape from parent::inheritedSource as ParentImportedShape
+     */
+    public function consumerMethod(): void
+    {
+    }
+}
+
 describe('DocblockExtractor Unit Tests', function () {
     afterEach(function () {
         DocblockExtractor::reset();
@@ -670,5 +723,92 @@ DOC;
             ->and($return3)->not()->toBeNull()
             ->and((string) $return3->type)->toBe('int')
         ;
+    });
+
+    describe('Function & Method Type Alias Imports and Template Preservation', function () {
+        test('extracts @phpstan-import-type and @psalm-import-type from standalone functions', function () {
+            $doc = <<<'DOC'
+/**
+ * @phpstan-import-type ExtractorFnPayload from function typephpTestExtractorAliasSourceFunc
+ * @psalm-import-type ExtractorGenericPair from function typephpTestExtractorAliasSourceFunc() as LocalPair
+ */
+DOC;
+            $node = DocblockExtractor::parseDocString($doc);
+            $aliases = [];
+
+            DocblockExtractor::extractAliases($node, $aliases, new ReflectionClass(UserService::class));
+
+            expect($aliases)->toHaveKey('ExtractorFnPayload')
+                ->and((string) $aliases['ExtractorFnPayload'])->toContain('positive-int')
+                ->and((string) $aliases['ExtractorFnPayload'])->toContain('non-empty-string')
+                ->and($aliases)->toHaveKey('LocalPair')
+                ->and($aliases['LocalPair'])->toBeInstanceOf(\TypePHP\Internal\Docblock\GenericTypeAlias::class)
+            ;
+        });
+
+        test('extracts @phpstan-import-type from Class::method, self::method, parent::method, and inherited methods', function () {
+            $externalDoc = <<<'DOC'
+/**
+ * @phpstan-import-type MethodItem from \TypePHPTestExtractorMethodAliasSource::sourceMethod as ExternalMethodItem
+ * @phpstan-import-type ParentMethodShape from \TypePHPTestExtractorMethodAliasSource::inheritedSource() as InheritedMethodShape
+ */
+DOC;
+            $externalAliases = [];
+            DocblockExtractor::extractAliases(
+                DocblockExtractor::parseDocString($externalDoc),
+                $externalAliases,
+                new ReflectionClass(UserService::class)
+            );
+
+            expect($externalAliases)->toHaveKey('ExternalMethodItem')
+                ->and((string) $externalAliases['ExternalMethodItem'])->toContain('positive-int')
+                ->and((string) $externalAliases['ExternalMethodItem'])->toContain('non-empty-string')
+                ->and($externalAliases)->toHaveKey('InheritedMethodShape')
+                ->and((string) $externalAliases['InheritedMethodShape'])->toContain('positive-int')
+            ;
+
+            $consumerRef = new ReflectionMethod(TypePHPTestExtractorMethodAliasSource::class, 'consumerMethod');
+            $consumerAliases = [];
+            DocblockExtractor::extractAliases(
+                DocblockExtractor::parseDocString((string) $consumerRef->getDocComment()),
+                $consumerAliases,
+                $consumerRef
+            );
+
+            expect($consumerAliases)->toHaveKey('SelfImportedItem')
+                ->and((string) $consumerAliases['SelfImportedItem'])->toContain('non-empty-string')
+                ->and($consumerAliases)->toHaveKey('ParentImportedShape')
+                ->and((string) $consumerAliases['ParentImportedShape'])->toContain('positive-int')
+            ;
+        });
+
+        test('handles cyclic cross-function alias imports without infinite recursion', function () {
+            $doc = '/** @phpstan-import-type CyclicA from function typephpTestExtractorCyclicFuncA */';
+            $aliases = [];
+
+            DocblockExtractor::extractAliases(
+                DocblockExtractor::parseDocString($doc),
+                $aliases,
+                new ReflectionClass(UserService::class)
+            );
+
+            expect($aliases)->not()->toHaveKey('CyclicA');
+        });
+
+        test('preserves ignored @template names inside extracted alias bodies', function () {
+            $doc = '/** @phpstan-type BoxedUserService array{item: UserService} */';
+            $aliases = [];
+
+            DocblockExtractor::extractAliases(
+                DocblockExtractor::parseDocString($doc),
+                $aliases,
+                new ReflectionClass(UserApi::class),
+                ['UserService' => true]
+            );
+
+            expect($aliases)->toHaveKey('BoxedUserService')
+                ->and((string) $aliases['BoxedUserService'])->toBe('array{item: UserService}')
+            ;
+        });
     });
 });
