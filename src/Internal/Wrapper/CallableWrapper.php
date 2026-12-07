@@ -440,6 +440,136 @@ final class CallableWrapper
                         return $callable instanceof Closure ? $callable : $callable(...);
                     }
 
+                    // Fast specialized closure for 2-param (Generic2, int) callbacks with void/mixed return (e.g. MapEntrySet::map)
+                    if (
+                        \count($paramChecks) === 2
+                        && $paramChecks[0][0] === 0
+                        && $paramChecks[1][0] === 1
+                        && $paramChecks[0][3] === self::OP_GENERIC_2
+                        && $paramChecks[1][3] === self::OP_INT
+                        && \is_array($paramChecks[0][4])
+                        && isset($paramChecks[0][4][3], $paramChecks[0][4][4])
+                        && $isVoidOrMixedReturn
+                        && ! $retIsCallable
+                    ) {
+                        $gClass = $paramChecks[0][4][0];
+                        $k0 = $paramChecks[0][4][1];
+                        $e0 = $paramChecks[0][4][2];
+                        $k1 = $paramChecks[0][4][3];
+                        $e1 = $paramChecks[0][4][4];
+
+                        return function (...$args) use ($callable, $typeNode, $registry, $prefix, $gClass, $k0, $e0, $k1, $e1) {
+                            if (\count($args) === 2 && isset($args[0], $args[1])) {
+                                $a0 = $args[0];
+                                $a1 = $args[1];
+                                if (
+                                    \is_int($a1)
+                                    && \is_object($a0)
+                                    && ($a0 instanceof $gClass)
+                                    && TemplateManager::$instanceTemplateBindings !== null
+                                    && ($b = TemplateManager::$instanceTemplateBindings[$a0] ?? null) !== null
+                                    && ($b0 = $b[$k0] ?? null) instanceof IdentifierTypeNode
+                                    && $b0->name === $e0
+                                    && ($b1 = $b[$k1] ?? null) instanceof IdentifierTypeNode
+                                    && $b1->name === $e1
+                                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$a0]))
+                                ) {
+                                    try {
+                                        return $callable($a0, $a1);
+                                    } catch (TypeError $e) {
+                                        throw ErrorFactory::prepareException($e);
+                                    }
+                                }
+                            }
+
+                            self::validateCallbackArguments($typeNode, $args, $prefix, $registry, $callable);
+
+                            try {
+                                return $callable(...$args);
+                            } catch (TypeError $e) {
+                                throw ErrorFactory::prepareException($e);
+                            }
+                        };
+                    }
+
+                    // Fast specialized closure for 2-param scalar/class callbacks with void/mixed/bool return (e.g. filter/map/forEach)
+                    if (
+                        \count($paramChecks) === 2
+                        && $paramChecks[0][0] === 0
+                        && $paramChecks[1][0] === 1
+                        && $paramChecks[0][3] >= self::OP_INT
+                        && $paramChecks[0][3] <= self::OP_CLASS
+                        && ($paramChecks[1][3] === self::OP_INT || $paramChecks[1][3] === self::OP_STRING)
+                        && ($isVoidOrMixedReturn || $retOp === self::OP_BOOL)
+                        && ! $retIsCallable
+                    ) {
+                        $p0Op = $paramChecks[0][3];
+                        $p0Extra = \is_string($paramChecks[0][4]) ? $paramChecks[0][4] : null;
+                        $p1IsInt = $paramChecks[1][3] === self::OP_INT;
+
+                        return function (...$args) use ($callable, $typeNode, $retType, $isVoidOrMixedReturn, $p0Op, $p0Extra, $p1IsInt, $registry, $prefix) {
+                            if (\count($args) === 2 && isset($args[0], $args[1])) {
+                                $a0 = $args[0];
+                                $a1 = $args[1];
+                                $p0Ok = match ($p0Op) {
+                                    self::OP_INT => \is_int($a0),
+                                    self::OP_STRING => \is_string($a0),
+                                    self::OP_BOOL => \is_bool($a0),
+                                    self::OP_FLOAT => \is_float($a0) || \is_int($a0),
+                                    self::OP_ARRAY => \is_array($a0),
+                                    self::OP_OBJECT => \is_object($a0),
+                                    self::OP_ARRAY_KEY => \is_int($a0) || \is_string($a0),
+                                    default => \is_object($a0) && $p0Extra !== null && ($a0 instanceof $p0Extra), // self::OP_CLASS
+                                };
+                                $p1Ok = $p1IsInt ? \is_int($a1) : \is_string($a1);
+
+                                if ($p0Ok && $p1Ok) {
+                                    try {
+                                        $result = $callable($a0, $a1);
+                                    } catch (TypeError $e) {
+                                        throw ErrorFactory::prepareException($e);
+                                    }
+
+                                    if ($isVoidOrMixedReturn || \is_bool($result)) {
+                                        return $result;
+                                    }
+
+                                    $err = $registry->validate($result, $retType, '');
+                                    if ($err !== null && ! CallerBoundaryResolver::shouldBypassCallback($callable, $prefix) && ! IgnoreManager::isCallerIgnored()) {
+                                        $fullErr = ErrorFactory::createError("$prefix return value" . $err->getMessage());
+                                        $handled = ViolationCollector::handle($fullErr, 'callback', $result);
+                                        if ($handled instanceof ErrorMessage) {
+                                            throw ErrorFactory::prepareException(new TypePHPTypeError($fullErr->getMessage()));
+                                        }
+                                    }
+
+                                    return $result;
+                                }
+                            }
+
+                            self::validateCallbackArguments($typeNode, $args, $prefix, $registry, $callable);
+
+                            try {
+                                $result = $callable(...$args);
+                            } catch (TypeError $e) {
+                                throw ErrorFactory::prepareException($e);
+                            }
+
+                            if (! $isVoidOrMixedReturn && ! \is_bool($result)) {
+                                $err = $registry->validate($result, $retType, '');
+                                if ($err !== null && ! CallerBoundaryResolver::shouldBypassCallback($callable, $prefix) && ! IgnoreManager::isCallerIgnored()) {
+                                    $fullErr = ErrorFactory::createError("$prefix return value" . $err->getMessage());
+                                    $handled = ViolationCollector::handle($fullErr, 'callback', $result);
+                                    if ($handled instanceof ErrorMessage) {
+                                        throw ErrorFactory::prepareException(new TypePHPTypeError($fullErr->getMessage()));
+                                    }
+                                }
+                            }
+
+                            return $result;
+                        };
+                    }
+
                     return function (...$args) use ($callable, $typeNode, $paramChecks, $retType, $isVoidOrMixedReturn, $retIsCallable, $retOp, $retExtra, $registry, $prefix) {
                         if ($paramChecks !== []) {
                             if ($args !== [] && ! array_is_list($args)) {

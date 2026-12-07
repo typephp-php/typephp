@@ -1447,6 +1447,10 @@ final class TemplateManager
 
     public static function hasInstanceBindings(object $instance): bool
     {
+        if (self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$instance])) {
+            return true;
+        }
+
         self::ensureInstanceInherited($instance);
 
         return self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$instance]);
@@ -1459,15 +1463,21 @@ final class TemplateManager
      */
     public static function getBoundTemplatesForInstance(object $instance): array
     {
-        self::ensureInstanceInherited($instance);
+        if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$instance])) {
+            self::ensureInstanceInherited($instance);
+        }
 
         $bindings = (self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$instance]))
             ? self::$instanceTemplateBindings[$instance]
             : [];
 
-        foreach (self::classTemplateDefaults($instance::class) as $tName => $default) {
-            if (! isset($bindings[$tName])) {
-                $bindings[$tName] = $default;
+        $className = $instance::class;
+        $defaults = self::$classTemplateDefaultsCache[$className] ?? self::classTemplateDefaults($className);
+        if ($defaults !== []) {
+            foreach ($defaults as $tName => $default) {
+                if (! isset($bindings[$tName])) {
+                    $bindings[$tName] = $default;
+                }
             }
         }
 
@@ -1602,13 +1612,19 @@ final class TemplateManager
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
 
         if ($thisObj !== null) {
-            self::ensureInstanceInherited($thisObj);
-
             if (self::isMethodTemplate($function, $templateName)) {
                 return false;
             }
 
-            $isCtor = str_ends_with(strtolower($function), '::__construct');
+            if (self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$thisObj][$templateName])) {
+                return true;
+            }
+
+            if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$thisObj])) {
+                self::ensureInstanceInherited($thisObj);
+            }
+
+            $isCtor = \strlen($function) > 13 && substr_compare($function, '::__construct', -13, 13, true) === 0;
             $instanceBindings = $isCtor
                 ? (self::$instanceTemplateBindings[$thisObj] ?? [])
                 : self::getBoundTemplatesForInstance($thisObj);
@@ -1645,13 +1661,19 @@ final class TemplateManager
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
 
         if ($thisObj !== null) {
-            self::ensureInstanceInherited($thisObj);
-
             if (self::isMethodTemplate($function, $templateName)) {
                 return null;
             }
 
-            $isCtor = str_ends_with(strtolower($function), '::__construct');
+            if (self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$thisObj][$templateName])) {
+                return self::$instanceTemplateBindings[$thisObj][$templateName];
+            }
+
+            if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$thisObj])) {
+                self::ensureInstanceInherited($thisObj);
+            }
+
+            $isCtor = \strlen($function) > 13 && substr_compare($function, '::__construct', -13, 13, true) === 0;
             $instanceBindings = $isCtor
                 ? (self::$instanceTemplateBindings[$thisObj] ?? [])
                 : self::getBoundTemplatesForInstance($thisObj);

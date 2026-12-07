@@ -231,7 +231,7 @@ final class RuntimeTypeChecker
     private static array $simpleScopePlanCache = [];
 
     /**
-     * @var array<string, array{class: string, items: list<array{0: string, 1: string, 2: int}>}>
+     * @var array<string, array{class: string, items: list<array{0: string, 1: string, 2: int}>}|false>
      */
     private static array $simpleCtorTemplatePlanCache = [];
 
@@ -286,7 +286,7 @@ final class RuntimeTypeChecker
      * Compiled fast-path for methods with a single class-string<T> method template (bound null or object)
      * and optional simple scalar/bool parameters (e.g. HasAttributes::getAttribute/getAttributes).
      *
-     * @var array<string, array<string, array{effective: string, paramName: string, templateName: string, otherParams: list<array{0: string, 1: int, 2: TypeNode, 3: bool}>}>>
+     * @var array<string, array<string, array{effective: string, paramName: string, templateName: string, otherParams: list<array{0: string, 1: int, 2: TypeNode, 3: bool}>}|false>>
      */
     private static array $simpleClassStringTemplatePlanCache = [];
 
@@ -310,9 +310,16 @@ final class RuntimeTypeChecker
      *     needsKey: bool,
      *     needsVal: bool,
      *     otherParams: list<array{0: string, 1: int, 2: ?string}>
-     * }>
+     * }|false>
      */
     private static array $simpleGenericIterablePlanCache = [];
+
+    /**
+     * COW-shared bindings pool for 1- and 2-template constructors to avoid per-instance array allocations.
+     *
+     * @var array<string, array<string, array<string, TypeNode>>>
+     */
+    private static array $ctorBindingsPool = [];
 
     private static ?IdentifierTypeNode $arrayKeyNode = null;
 
@@ -332,6 +339,7 @@ final class RuntimeTypeChecker
         self::$simpleGenericIterablePlanCache = [];
         self::$simpleScopePlanCache = [];
         self::$simpleCtorTemplatePlanCache = [];
+        self::$ctorBindingsPool = [];
         self::$simpleReturnPlanCache = [];
         self::$genericReturnPlanCache = [];
         self::$traitGenericReturnPlanCache = [];
@@ -1099,18 +1107,81 @@ final class RuntimeTypeChecker
             return null;
         }
 
+        $ctorPlan = self::$simpleCtorTemplatePlanCache[$function] ?? null;
         if (
-            isset(self::$simpleCtorTemplatePlanCache[$function])
+            $ctorPlan !== null
+            && $ctorPlan !== false
             && \is_object($thisOrClass)
+            && $thisOrClass::class === $ctorPlan['class']
             && ! TemplateManager::$hasPendingInstantiations
             && (TemplateManager::$instanceTemplateBindings === null || ! isset(TemplateManager::$instanceTemplateBindings[$thisOrClass]))
         ) {
-            $ctorPlan = self::$simpleCtorTemplatePlanCache[$function];
-            if ($thisOrClass::class === $ctorPlan['class']) {
+            $items = $ctorPlan['items'];
+            $itemCount = \count($items);
+
+            if ($itemCount === 2) {
+                $i0 = $items[0];
+                $i1 = $items[1];
+                $p0 = $i0[0];
+                $p1 = $i1[0];
+                if ((isset($vars[$p0]) || \array_key_exists($p0, $vars)) && (isset($vars[$p1]) || \array_key_exists($p1, $vars))) {
+                    $v0 = $vars[$p0];
+                    $v1 = $vars[$p1];
+                    $m0 = $i0[2];
+                    $m1 = $i1[2];
+                    $ok0 = $m0 === 0
+                        || (\is_string($v0) && ($m0 & 2) !== 0)
+                        || (\is_int($v0) && ($m0 & 9) !== 0)
+                        || (\is_object($v0) && ($m0 & 16) !== 0)
+                        || (\is_bool($v0) && ($m0 & 4) !== 0)
+                        || (\is_float($v0) && ($m0 & 8) !== 0)
+                        || ($v0 === null && ($m0 & 32) !== 0)
+                        || (\is_array($v0) && ($m0 & 64) !== 0);
+                    $ok1 = $ok0 && (
+                        $m1 === 0
+                        || (\is_string($v1) && ($m1 & 2) !== 0)
+                        || (\is_int($v1) && ($m1 & 9) !== 0)
+                        || (\is_object($v1) && ($m1 & 16) !== 0)
+                        || (\is_bool($v1) && ($m1 & 4) !== 0)
+                        || (\is_float($v1) && ($m1 & 8) !== 0)
+                        || ($v1 === null && ($m1 & 32) !== 0)
+                        || (\is_array($v1) && ($m1 & 64) !== 0)
+                    );
+
+                    if ($ok1) {
+                        $k0Type = \is_int($v0) ? 'int' : (\is_string($v0) ? 'string' : null);
+                        $k1Type = \is_string($v1) ? 'string' : (\is_int($v1) ? 'int' : null);
+
+                        if ($k0Type !== null && $k1Type !== null) {
+                            $pairKey = $k0Type . '|' . $k1Type;
+                            $bindings = self::$ctorBindingsPool[$function][$pairKey] ??= [
+                                $i0[1] => $k0Type === 'int'
+                                    ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int'))
+                                    : (TemplateManager::$stringNode ??= new IdentifierTypeNode('string')),
+                                $i1[1] => $k1Type === 'string'
+                                    ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
+                                    : (TemplateManager::$intNode ??= new IdentifierTypeNode('int')),
+                            ];
+                        } else {
+                            $bindings = [
+                                $i0[1] => \is_string($v0) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
+                                    : (\is_int($v0) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v0)),
+                                $i1[1] => \is_string($v1) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
+                                    : (\is_int($v1) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v1)),
+                            ];
+                        }
+
+                        TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
+                        TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
+
+                        return null;
+                    }
+                }
+            } else {
                 $bindings = [];
                 $fastValid = true;
 
-                foreach ($ctorPlan['items'] as $item) {
+                foreach ($items as $item) {
                     $paramName = $item[0];
                     if (isset($vars[$paramName])) {
                         $val = $vars[$paramName];
@@ -1153,9 +1224,6 @@ final class RuntimeTypeChecker
                 if ($fastValid) {
                     TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
                     TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
-                    if (MemberAssignChecker::$fastObjectContractCache !== null) {
-                        unset(MemberAssignChecker::$fastObjectContractCache[$thisOrClass]);
-                    }
 
                     return null;
                 }
@@ -1163,8 +1231,8 @@ final class RuntimeTypeChecker
         }
 
         $classKey = \is_object($thisOrClass) ? $thisOrClass::class : (\is_string($thisOrClass) ? $thisOrClass : '');
-        if (isset(self::$simpleClassStringTemplatePlanCache[$function][$classKey])) {
-            $csPlan = self::$simpleClassStringTemplatePlanCache[$function][$classKey];
+        $csPlan = self::$simpleClassStringTemplatePlanCache[$function][$classKey] ?? null;
+        if ($csPlan !== null && $csPlan !== false) {
             $pName = $csPlan['paramName'];
             if (isset($vars[$pName])) {
                 $valStr = $vars[$pName];
@@ -1223,8 +1291,8 @@ final class RuntimeTypeChecker
             }
         }
 
-        if ($thisOrClass === null && isset(self::$simpleGenericIterablePlanCache[$function])) {
-            $gaPlan = self::$simpleGenericIterablePlanCache[$function];
+        $gaPlan = $thisOrClass === null ? (self::$simpleGenericIterablePlanCache[$function] ?? null) : null;
+        if ($gaPlan !== null && $gaPlan !== false) {
             $pName = $gaPlan['primaryParam'];
 
             if (isset($vars[$pName]) && \is_array($vars[$pName])) {
@@ -1408,7 +1476,8 @@ final class RuntimeTypeChecker
         $registry = self::$registry ??= new TypeValidatorRegistry();
 
         if (
-            $functionKind === ParamChecker::KIND_CONSTRUCT
+            ! isset(self::$simpleCtorTemplatePlanCache[$effectiveFunction])
+            && $functionKind === ParamChecker::KIND_CONSTRUCT
             && $thisObj !== null
             && $effectiveFunction === $function
             && ! TemplateManager::$hasPendingInstantiations
@@ -1426,12 +1495,9 @@ final class RuntimeTypeChecker
                 $contract['classTemplates'],
                 $effectiveFunction
             );
-            if ($ctorPlanItems !== null) {
-                self::$simpleCtorTemplatePlanCache[$effectiveFunction] = [
-                    'class' => $thisObj::class,
-                    'items' => $ctorPlanItems,
-                ];
-            }
+            self::$simpleCtorTemplatePlanCache[$effectiveFunction] = $ctorPlanItems !== null
+                ? ['class' => $thisObj::class, 'items' => $ctorPlanItems]
+                : false;
         }
 
         $paramsAreSimple = $contract['paramsAreSimple'] ?? $contract['isSimple'];
@@ -1493,7 +1559,8 @@ final class RuntimeTypeChecker
         }
 
         if (
-            ! $isMagicCall
+            ! isset(self::$simpleClassStringTemplatePlanCache[$function][$classKey])
+            && ! $isMagicCall
             && $functionKind !== ParamChecker::KIND_CONSTRUCT
             && \count($contract['templates']) === 1
             && $contract['classTemplates'] === []
@@ -1510,8 +1577,8 @@ final class RuntimeTypeChecker
                 $contract['templates'],
                 $contract['sensitiveParams']
             );
+            self::$simpleClassStringTemplatePlanCache[$function][$classKey] = $csPlan ?? false;
             if ($csPlan !== null) {
-                self::$simpleClassStringTemplatePlanCache[$function][$classKey] = $csPlan;
                 self::$hasMethodTemplatesCache[$effectiveFunction] = true;
             }
         }
@@ -1531,9 +1598,7 @@ final class RuntimeTypeChecker
             && ! isset(self::$simpleGenericIterablePlanCache[$effectiveFunction])
         ) {
             $gaCompiled = self::compileSimpleGenericIterablePlan($contract);
-            if ($gaCompiled !== null) {
-                self::$simpleGenericIterablePlanCache[$effectiveFunction] = $gaCompiled;
-            }
+            self::$simpleGenericIterablePlanCache[$effectiveFunction] = $gaCompiled ?? false;
         }
 
         $pushedFrameKey = null;

@@ -3091,9 +3091,14 @@ final class ParamChecker
      */
     private static function isClassStringTemplate(GenericTypeNode $typeNode, array $templates): bool
     {
+        $baseNode = $typeNode->type;
+        $baseName = $baseNode instanceof IdentifierTypeNode ? $baseNode->name : (string) $baseNode;
+        if ($baseName !== 'class-string' && strtolower($baseName) !== 'class-string') {
+            return false;
+        }
+
         return isset($typeNode->genericTypes[0])
             && $typeNode->genericTypes[0] instanceof IdentifierTypeNode
-            && strtolower((string) $typeNode->type) === 'class-string'
             && isset($templates[$typeNode->genericTypes[0]->name]);
     }
 
@@ -3277,7 +3282,8 @@ final class ParamChecker
             return null;
         }
 
-        if (! TemplateManager::isBound($function, $targetObjOrClass, $templateName)) {
+        $expectedTypeNode = TemplateManager::getBoundType($function, $targetObjOrClass, $templateName);
+        if ($expectedTypeNode === null) {
             return self::bindInitialTemplate(
                 $val,
                 $paramName,
@@ -3303,7 +3309,8 @@ final class ParamChecker
             $templateNode,
             $isVariadic,
             $isClassLevelTemplate,
-            $registry
+            $registry,
+            $expectedTypeNode
         );
     }
 
@@ -3486,20 +3493,42 @@ final class ParamChecker
         TemplateTagValueNode $templateNode,
         bool $isVariadic,
         bool $isClassLevelTemplate,
-        TypeValidatorRegistry $registry
+        TypeValidatorRegistry $registry,
+        ?TypeNode $expectedTypeNode = null
     ): ?ErrorMessage {
-        $expectedTypeNode = TemplateManager::getBoundType($function, $targetObj, $templateName);
+        $expectedTypeNode ??= TemplateManager::getBoundType($function, $targetObj, $templateName);
         if ($expectedTypeNode === null) {
             return null;
         }
 
         $targetObjOnly = \is_object($targetObj) ? $targetObj : null;
 
-        if ($expectedTypeNode instanceof IdentifierTypeNode && $expectedTypeNode->name === $templateName) {
-            $inferredType = TemplateManager::inferTypeFromValue($val);
-            TemplateManager::bindTemplate($function, $targetObjOnly, $templateName, $inferredType);
+        if ($expectedTypeNode instanceof IdentifierTypeNode) {
+            $eName = $expectedTypeNode->name;
+            if ($eName === $templateName) {
+                $inferredType = TemplateManager::inferTypeFromValue($val);
+                TemplateManager::bindTemplate($function, $targetObjOnly, $templateName, $inferredType);
 
-            return null;
+                return null;
+            }
+
+            if (! $isVariadic) {
+                $fastOk = match ($eName) {
+                    'int', 'integer' => \is_int($val),
+                    'string' => \is_string($val),
+                    'bool', 'boolean' => \is_bool($val),
+                    'float', 'double' => \is_float($val) || \is_int($val),
+                    'array' => \is_array($val),
+                    'object' => \is_object($val),
+                    'mixed' => true,
+                    'null' => $val === null,
+                    'array-key' => \is_int($val) || \is_string($val),
+                    default => \is_object($val) && ($val instanceof $eName) && $expectedTypeNode->getAttribute('typephp_recursive_alias') === null,
+                };
+                if ($fastOk) {
+                    return null;
+                }
+            }
         }
 
         if ($isVariadic && \is_array($val)) {
