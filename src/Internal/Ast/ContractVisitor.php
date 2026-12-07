@@ -16,6 +16,7 @@ use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
+use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\CallableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
@@ -106,9 +107,25 @@ final class ContractVisitor extends NodeVisitorAbstract
      */
     private static array $astClassAliasesCache = [];
 
+    /**
+     * In-memory cache of function-level aliases resolved from AST without autoloading.
+     *
+     * @var array<string, array<string, TypeNode|GenericTypeAlias>>
+     */
+    private static array $astFunctionAliasesCache = [];
+
+    /**
+     * In-memory cache of method-level aliases resolved from AST without autoloading.
+     *
+     * @var array<string, array<string, TypeNode|GenericTypeAlias>>
+     */
+    private static array $astMethodAliasesCache = [];
+
     public static function reset(): void
     {
         self::$astClassAliasesCache = [];
+        self::$astFunctionAliasesCache = [];
+        self::$astMethodAliasesCache = [];
     }
 
     /**
@@ -120,6 +137,30 @@ final class ContractVisitor extends NodeVisitorAbstract
      * @var array<string, array<string, TypeNode|GenericTypeAlias>>
      */
     private array $localClassAliases = [];
+
+    /**
+     * @var array<string, array{doc: string, ns: string}>
+     */
+    private array $localFunctionDocs = [];
+
+    /**
+     * @var array<string, array<string, array{doc: string, ns: string}>>
+     */
+    private array $localMethodDocs = [];
+
+    /**
+     * Stack of active alias maps for functions, methods, closures, and arrow functions.
+     *
+     * @var list<array<string, TypeNode|GenericTypeAlias>>
+     */
+    private array $callableAliasStack = [];
+
+    /**
+     * Stack of aliases defined specifically on enclosing closures (not present on the enclosing named function/method).
+     *
+     * @var list<array<string, TypeNode|GenericTypeAlias>>
+     */
+    private array $closureOnlyAliasStack = [];
 
     private ScopeManager $scopeManager;
 
@@ -178,6 +219,76 @@ final class ContractVisitor extends NodeVisitorAbstract
     public function __construct(private string $currentFile = '')
     {
         $this->scopeManager = new ScopeManager();
+    }
+
+    /**
+     * Pre-scans top-level declarations in the current file to index same-file function and method docblocks
+     * so forward-referenced `from function` and `from Class::method` imports resolve without autoloading.
+     *
+     * @param array<Node> $nodes
+     *
+     * @return array<Node>|null
+     */
+    public function beforeTraverse(array $nodes): ?array
+    {
+        $this->scanFileDeclarationsForAliases($nodes, '');
+
+        return null;
+    }
+
+    /**
+     * @param array<Node> $nodes
+     */
+    private function scanFileDeclarationsForAliases(array $nodes, string $namespace): void
+    {
+        foreach ($nodes as $stmt) {
+            if ($stmt instanceof Node\Stmt\Namespace_) {
+                $ns = $stmt->name !== null ? $stmt->name->toString() : '';
+                $this->scanFileDeclarationsForAliases($stmt->stmts, $ns);
+            } elseif ($stmt instanceof Node\Stmt\Function_) {
+                $doc = $stmt->getDocComment();
+                if ($doc !== null && (str_contains($doc->getText(), '-type') || str_contains($doc->getText(), 'import-type'))) {
+                    $fqfn = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
+                    $this->localFunctionDocs[$fqfn] = ['doc' => $doc->getText(), 'ns' => $namespace];
+                    self::$astFunctionAliasesCache[$fqfn] = $this->extractDocAliasesInCurrentFile($doc->getText(), $namespace);
+                }
+            } elseif (
+                (
+                    $stmt instanceof Node\Stmt\Class_
+                    || $stmt instanceof Node\Stmt\Interface_
+                    || $stmt instanceof Node\Stmt\Trait_
+                    || $stmt instanceof Node\Stmt\Enum_
+                )
+                && $stmt->name !== null
+            ) {
+                $fqcn = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
+                foreach ($stmt->stmts as $member) {
+                    if ($member instanceof Node\Stmt\ClassMethod) {
+                        $mDoc = $member->getDocComment();
+                        if ($mDoc !== null && (str_contains($mDoc->getText(), '-type') || str_contains($mDoc->getText(), 'import-type'))) {
+                            $mName = $member->name->toString();
+                            $this->localMethodDocs[$fqcn][$mName] = ['doc' => $mDoc->getText(), 'ns' => $namespace];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    private function extractDocAliasesInCurrentFile(string $docText, string $namespace): array
+    {
+        try {
+            $phpDocNode = DocblockExtractor::parseDocString($docText);
+
+            return FunctionContractInjector::mergeDocblockAliases($phpDocNode, [], $this->currentFile, $namespace);
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return [];
+        }
     }
 
     /**
@@ -389,6 +500,12 @@ final class ContractVisitor extends NodeVisitorAbstract
     {
         if ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod) {
             $classContext = $this->classStack !== [] ? end($this->classStack) : null;
+            $activeAliases = $this->getActiveAliases();
+            if ($classContext !== null) {
+                $classContext['aliases'] = $activeAliases;
+            } elseif ($activeAliases !== []) {
+                $classContext = ['aliases' => $activeAliases];
+            }
             FunctionContractInjector::inject($node, $classContext, $this->currentFile, $this->currentNamespace);
         }
 
@@ -403,13 +520,22 @@ final class ContractVisitor extends NodeVisitorAbstract
 
             if ($closureDoc !== null && self::hasClosureContractTag($closureDoc->getText())) {
                 $classContext = $this->classStack !== [] ? end($this->classStack) : null;
+                $activeAliases = $this->getActiveAliases();
+                if ($classContext !== null) {
+                    $classContext['aliases'] = $activeAliases;
+                } elseif ($activeAliases !== []) {
+                    $classContext = ['aliases' => $activeAliases];
+                }
+                $closureOnlyAliases = $this->closureOnlyAliasStack !== [] ? end($this->closureOnlyAliasStack) : [];
                 ClosureContractInjector::inject(
                     $node,
                     $closureDoc,
                     $classContext,
                     $this->currentFile,
                     $this->currentNamespace,
-                    ++$this->closureCounter
+                    ++$this->closureCounter,
+                    $this->getCurrentEnclosingCallableName(),
+                    $closureOnlyAliases
                 );
             }
         }
@@ -1188,11 +1314,31 @@ final class ContractVisitor extends NodeVisitorAbstract
         } elseif ($node instanceof Node\Stmt\ClassMethod) {
             $this->methodStack[] = ['name' => $node->name->toString(), 'isStatic' => $node->isStatic()];
             $this->thisAvailableStack[] = ! $node->isStatic();
+            $this->pushCallableAliasScope($node->getDocComment());
         } elseif ($node instanceof Node\Stmt\Function_) {
             $this->functionStack[] = $this->resolveQualifiedName($node->name) ?? '';
             $this->thisAvailableStack[] = false;
+            $this->pushCallableAliasScope($node->getDocComment());
         } elseif ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             $this->thisAvailableStack[] = ! $node->static;
+            $closureDoc = $node->getDocComment();
+            if ($closureDoc === null) {
+                $attrDoc = $node->getAttribute('typephp_closure_doc');
+                if ($attrDoc instanceof \PhpParser\Comment\Doc) {
+                    $closureDoc = $attrDoc;
+                }
+            }
+            $beforeAliases = $this->getActiveAliases();
+            $this->pushCallableAliasScope($closureDoc);
+            $afterAliases = $this->getActiveAliases();
+            $parentClosureOnly = $this->closureOnlyAliasStack !== [] ? end($this->closureOnlyAliasStack) : [];
+            $addedByClosure = $parentClosureOnly;
+            foreach ($afterAliases as $aName => $aEntry) {
+                if (! isset($beforeAliases[$aName]) || $beforeAliases[$aName] !== $aEntry) {
+                    $addedByClosure[$aName] = $aEntry;
+                }
+            }
+            $this->closureOnlyAliasStack[] = $addedByClosure;
         }
     }
 
@@ -1210,11 +1356,54 @@ final class ContractVisitor extends NodeVisitorAbstract
         } elseif ($node instanceof Node\Stmt\ClassMethod) {
             array_pop($this->methodStack);
             array_pop($this->thisAvailableStack);
+            array_pop($this->callableAliasStack);
         } elseif ($node instanceof Node\Stmt\Function_) {
             array_pop($this->functionStack);
             array_pop($this->thisAvailableStack);
+            array_pop($this->callableAliasStack);
         } elseif ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             array_pop($this->thisAvailableStack);
+            array_pop($this->callableAliasStack);
+            array_pop($this->closureOnlyAliasStack);
+        }
+    }
+
+    /**
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    private function getActiveAliases(): array
+    {
+        if ($this->callableAliasStack !== []) {
+            return end($this->callableAliasStack);
+        }
+
+        if ($this->classStack !== []) {
+            return end($this->classStack)['aliases'] ?? [];
+        }
+
+        return [];
+    }
+
+    private function pushCallableAliasScope(?\PhpParser\Comment\Doc $doc): void
+    {
+        $baseAliases = $this->getActiveAliases();
+        if ($doc === null || (! str_contains($doc->getText(), '-type') && ! str_contains($doc->getText(), 'import-type'))) {
+            $this->callableAliasStack[] = $baseAliases;
+
+            return;
+        }
+
+        try {
+            $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
+            $this->callableAliasStack[] = FunctionContractInjector::mergeDocblockAliases(
+                $phpDocNode,
+                $baseAliases,
+                $this->currentFile,
+                $this->currentNamespace
+            );
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+            $this->callableAliasStack[] = $baseAliases;
         }
     }
 
@@ -1398,7 +1587,9 @@ final class ContractVisitor extends NodeVisitorAbstract
         ?string $typeName
     ): array {
         /** @var array<string, TypeNode|GenericTypeAlias> $aliases */
-        $aliases = [];
+        $aliases = ($node instanceof Node\Stmt\Class_ && $node->name === null)
+            ? $this->getActiveAliases()
+            : [];
         $visited = $typeName !== null ? [$typeName => true] : [];
 
         if ($doc !== null && (str_contains($doc->getText(), '-type') || str_contains($doc->getText(), 'import-type'))) {
@@ -1487,23 +1678,163 @@ final class ContractVisitor extends NodeVisitorAbstract
             ...$phpDocNode->getTagsByName('@phpstan-import-type'),
         ];
 
+        $localDefined = [];
+        foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
+            if ($tag->value instanceof TypeAliasTagValueNode) {
+                $localDefined[$tag->value->alias] = true;
+            }
+        }
+        foreach ($phpDocNode->getTagsByName('@phpstan-type') as $tag) {
+            if ($tag->value instanceof TypeAliasTagValueNode) {
+                $localDefined[$tag->value->alias] = true;
+            }
+        }
+
         foreach ($importTags as $tag) {
             if ($tag->value instanceof TypeAliasImportTagValueNode) {
                 $importTag = $tag->value;
                 $localName = $importTag->importedAs ?? $importTag->importedAlias;
-                if (isset($aliases[$localName])) {
+                if (isset($localDefined[$localName])) {
                     continue;
                 }
 
-                $sourceFqcn = $this->resolveClassNameFromNode(new Node\Name((string) $importTag->importedFrom))
-                    ?? (string) $importTag->importedFrom;
-
-                $sourceAliases = self::resolveClassAliasesNoAutoload($sourceFqcn, $this->localClassAliases, $visited);
+                $sourceAliases = $this->resolveAstImportTargetAliases((string) $importTag->importedFrom, $visited);
                 if (isset($sourceAliases[$importTag->importedAlias])) {
                     $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
                 }
             }
         }
+    }
+
+    /**
+     * @param array<string, true> $visited
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    private function resolveAstImportTargetAliases(string $rawFrom, array $visited = []): array
+    {
+        if (str_starts_with($rawFrom, DocblockNormalizer::FUNCTION_IMPORT_PREFIX)) {
+            $fnTarget = substr($rawFrom, \strlen(DocblockNormalizer::FUNCTION_IMPORT_PREFIX));
+            $resolvedFn = $this->currentFile !== ''
+                ? SpecialTypeResolver::resolveFunctionNameForFile($fnTarget, $this->currentFile, $this->currentNamespace)
+                : ($this->currentNamespace !== '' && ! str_starts_with($fnTarget, '\\') ? $this->currentNamespace . '\\' . $fnTarget : ltrim($fnTarget, '\\'));
+
+            return self::resolveFunctionAliasesNoAutoload($resolvedFn, $this->localFunctionDocs, $visited);
+        }
+
+        if (str_contains($rawFrom, DocblockNormalizer::METHOD_IMPORT_SEPARATOR)) {
+            [$classPart, $methodName] = explode(DocblockNormalizer::METHOD_IMPORT_SEPARATOR, $rawFrom, 2);
+            $sourceFqcn = $this->resolveClassNameFromNode(new Node\Name($classPart)) ?? $classPart;
+
+            return self::resolveMethodAliasesNoAutoload($sourceFqcn, $methodName, $this->localClassAliases, $this->localMethodDocs, $visited);
+        }
+
+        $sourceFqcn = $this->resolveClassNameFromNode(new Node\Name($rawFrom)) ?? $rawFrom;
+
+        return self::resolveClassAliasesNoAutoload($sourceFqcn, $this->localClassAliases, $visited);
+    }
+
+    /**
+     * Resolves function-level aliases without triggering PHP autoloading.
+     *
+     * @param array<string, array{doc: string, ns: string}> $localFunctionDocs
+     * @param array<string, true> $visited
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    public static function resolveFunctionAliasesNoAutoload(
+        string $fqfn,
+        array $localFunctionDocs = [],
+        array $visited = []
+    ): array {
+        $fqfn = ltrim($fqfn, '\\');
+        if ($fqfn === '' || isset($visited['fn:' . strtolower($fqfn)])) {
+            return [];
+        }
+
+        if (isset(self::$astFunctionAliasesCache[$fqfn])) {
+            return self::$astFunctionAliasesCache[$fqfn];
+        }
+
+        $visited['fn:' . strtolower($fqfn)] = true;
+
+        if (isset($localFunctionDocs[$fqfn])) {
+            try {
+                $phpDocNode = DocblockExtractor::parseDocString($localFunctionDocs[$fqfn]['doc']);
+
+                return self::$astFunctionAliasesCache[$fqfn] = FunctionContractInjector::mergeDocblockAliases(
+                    $phpDocNode,
+                    [],
+                    '',
+                    $localFunctionDocs[$fqfn]['ns']
+                );
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+        }
+
+        if (\function_exists($fqfn) || StubManager::hasFunctionStub($fqfn)) {
+            return self::$astFunctionAliasesCache[$fqfn] = DocblockParser::parse($fqfn)['aliases'];
+        }
+
+        return [];
+    }
+
+    /**
+     * Resolves method-level aliases without triggering PHP autoloading.
+     *
+     * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
+     * @param array<string, array<string, array{doc: string, ns: string}>> $localMethodDocs
+     * @param array<string, true> $visited
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    public static function resolveMethodAliasesNoAutoload(
+        string $fqcn,
+        string $methodName,
+        array $localClassAliases = [],
+        array $localMethodDocs = [],
+        array $visited = []
+    ): array {
+        $fqcn = ltrim($fqcn, '\\');
+        $key = $fqcn . '::' . $methodName;
+        if ($fqcn === '' || $methodName === '' || isset($visited['method:' . strtolower($key)])) {
+            return [];
+        }
+
+        if (isset(self::$astMethodAliasesCache[$key])) {
+            return self::$astMethodAliasesCache[$key];
+        }
+
+        $visited['method:' . strtolower($key)] = true;
+
+        $baseClassAliases = self::resolveClassAliasesNoAutoload($fqcn, $localClassAliases, $visited);
+
+        if (isset($localMethodDocs[$fqcn][$methodName])) {
+            try {
+                $phpDocNode = DocblockExtractor::parseDocString($localMethodDocs[$fqcn][$methodName]['doc']);
+
+                return self::$astMethodAliasesCache[$key] = FunctionContractInjector::mergeDocblockAliases(
+                    $phpDocNode,
+                    $baseClassAliases,
+                    '',
+                    $localMethodDocs[$fqcn][$methodName]['ns']
+                );
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+        }
+
+        if (
+            class_exists($fqcn, false)
+            || interface_exists($fqcn, false)
+            || trait_exists($fqcn, false)
+            || enum_exists($fqcn, false)
+        ) {
+            return self::$astMethodAliasesCache[$key] = DocblockParser::parse($key)['aliases'];
+        }
+
+        return $baseClassAliases;
     }
 
     /**
@@ -2175,11 +2506,9 @@ final class ContractVisitor extends NodeVisitorAbstract
                     [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
                     $tokens = new TokenIterator($lexer->tokenize(DocblockNormalizer::normalize($typeString)));
                     $parsedType = $typeParser->parse($tokens);
-                    if ($this->classStack !== []) {
-                        $classAliases = end($this->classStack)['aliases'] ?? [];
-                        if ($classAliases !== []) {
-                            $parsedType = DocblockParser::substituteAliases($parsedType, $classAliases);
-                        }
+                    $activeAliases = $this->getActiveAliases();
+                    if ($activeAliases !== []) {
+                        $parsedType = DocblockParser::substituteAliases($parsedType, $activeAliases);
                     }
                 } catch (\Throwable $e) {
                     DebugLog::swallowed($e); // @codeCoverageIgnore
@@ -3379,6 +3708,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         int $line
     ): Node\Expr\Ternary {
         $chainAst = $this->buildChainAst($chain);
+        $typeString = $this->expandClosureOnlyAliasesInTypeString($typeString);
 
         $checkCall = NodeBuilder::createMemberAssignCheckCall(
             $rootExpr,
@@ -3395,6 +3725,8 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private function wrapVariableCheck(Node\Expr $expr, string $typeString, string $varName, int $line): Node\Expr\Ternary
     {
+        $typeString = $this->expandClosureOnlyAliasesInTypeString($typeString);
+
         $checkCall = NodeBuilder::createVariableCheckCall(
             $expr,
             $typeString,
@@ -3404,6 +3736,70 @@ final class ContractVisitor extends NodeVisitorAbstract
         );
 
         return NodeBuilder::createTernaryThrowExpr($checkCall, $line);
+    }
+
+    private function expandClosureOnlyAliasesInTypeString(string $typeString): string
+    {
+        if ($this->closureOnlyAliasStack === []) {
+            return $typeString;
+        }
+
+        $closureAliases = end($this->closureOnlyAliasStack);
+        if ($closureAliases === []) {
+            return $typeString;
+        }
+
+        try {
+            [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
+            $tokens = new TokenIterator($lexer->tokenize(DocblockNormalizer::normalize($typeString)));
+            $parsed = $typeParser->parse($tokens);
+            $substituted = DocblockParser::substituteAliases($parsed, $closureAliases);
+            if ($substituted !== $parsed && ! self::containsRecursivePlaceholder($substituted)) {
+                return (string) $substituted;
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return $typeString;
+    }
+
+    private static function containsRecursivePlaceholder(TypeNode $node): bool
+    {
+        if ($node instanceof IdentifierTypeNode) {
+            return $node->getAttribute('typephp_recursive_alias') !== null
+                || $node->getAttribute('typephp_recursive_alias_name') !== null;
+        }
+
+        if ($node instanceof ArrayTypeNode || $node instanceof NullableTypeNode) {
+            return self::containsRecursivePlaceholder($node->type);
+        }
+
+        if ($node instanceof GenericTypeNode) {
+            foreach ($node->genericTypes as $gt) {
+                if (self::containsRecursivePlaceholder($gt)) {
+                    return true;
+                }
+            }
+        }
+
+        if ($node instanceof UnionTypeNode || $node instanceof IntersectionTypeNode) {
+            foreach ($node->types as $t) {
+                if (self::containsRecursivePlaceholder($t)) {
+                    return true;
+                }
+            }
+        }
+
+        if ($node instanceof ArrayShapeNode) {
+            foreach ($node->items as $item) {
+                if (self::containsRecursivePlaceholder($item->valueType)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private function wrapPropertyCheck(Node\Expr $valueExpr, Node\Expr $targetExpr, string $propName, int $line): Node\Expr\Ternary
@@ -3497,6 +3893,25 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         return new Node\Scalar\String_('');
+    }
+
+    private function getCurrentEnclosingCallableName(): ?string
+    {
+        if ($this->methodStack !== [] && $this->classStack !== []) {
+            $classInfo = end($this->classStack);
+            $methodInfo = end($this->methodStack);
+            if (! $classInfo['isAnonymous'] && $classInfo['name'] !== null) {
+                return $classInfo['name'] . '::' . $methodInfo['name'];
+            }
+        }
+
+        if ($this->functionStack !== []) {
+            $fn = end($this->functionStack);
+
+            return $fn !== '' ? $fn : null;
+        }
+
+        return null;
     }
 
     private function getCurrentThisExpr(): Node\Expr
@@ -3633,7 +4048,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             $checkCall = NodeBuilder::createMemberUnsetCheckCall(
                 $group['rootExpr'],
                 $this->buildChainsAst($group['chains']),
-                $group['typeString'],
+                $this->expandClosureOnlyAliasesInTypeString($group['typeString']),
                 $group['varName'],
                 $line,
                 $this->getCurrentCallerExpr(),
@@ -3702,11 +4117,9 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         if (Config::isEliminateStaticallyProvenChecksEnabled()) {
             $typeNode = $this->parseUnsetTypeCached($typeString);
-            if ($typeNode !== null && $this->classStack !== []) {
-                $classAliases = end($this->classStack)['aliases'] ?? [];
-                if ($classAliases !== []) {
-                    $typeNode = DocblockParser::substituteAliases($typeNode, $classAliases);
-                }
+            $activeAliases = $this->getActiveAliases();
+            if ($typeNode !== null && $activeAliases !== []) {
+                $typeNode = DocblockParser::substituteAliases($typeNode, $activeAliases);
             }
             if ($typeNode !== null && StaticTypeEvaluator::isUnsetSafe($typeNode, $chain)) {
                 return false;
@@ -3746,7 +4159,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         return preg_match(
-            '/@(?:phpstan-|psalm-)?(?:param-out|param|return|template(?:-covariant|-contravariant)?)\b/',
+            '/@(?:phpstan-|psalm-)?(?:param-out|param|return|template(?:-covariant|-contravariant)?|type|import-type)\b/',
             $docText
         ) === 1;
     }

@@ -41,6 +41,106 @@ function sampleParamOutDocblockFunction(mixed &$id): void
 {
 }
 
+/**
+ * @phpstan-type ParserFnId positive-int
+ * @phpstan-type ParserFnBox array{id: ParserFnId}
+ *
+ * @template T of ParserFnBox = ParserFnBox
+ *
+ * @param T $box
+ *
+ * @return T
+ */
+function typephpTestParserAliasSourceFunc(array $box): array
+{
+    return $box;
+}
+
+/**
+ * @phpstan-import-type ParserFnBox from function typephpTestParserAliasSourceFunc as ImportedFnBox
+ *
+ * @param ImportedFnBox $box
+ *
+ * @return ImportedFnBox
+ */
+function typephpTestParserAliasConsumerFunc(array $box): array
+{
+    return $box;
+}
+
+/**
+ * @phpstan-type EnclosingFnAlias positive-int
+ */
+function typephpTestParserAnonClassFactory(): array
+{
+    $inheriting = new class () {
+        /**
+         * @param EnclosingFnAlias $id
+         */
+        public function accept(int $id): int
+        {
+            return $id;
+        }
+    };
+
+    /** @phpstan-type EnclosingFnAlias non-empty-string */
+    $shadowing = new class () {
+        /**
+         * @param EnclosingFnAlias $label
+         */
+        public function accept(string $label): string
+        {
+            return $label;
+        }
+    };
+
+    return [$inheriting, $shadowing];
+}
+
+class TypePHPTestParserParentShadow
+{
+    /**
+     * @phpstan-type SharedStatus 'parent_method'
+     *
+     * @param SharedStatus $status
+     *
+     * @return SharedStatus
+     */
+    public function check(string $status): string
+    {
+        return $status;
+    }
+}
+
+/**
+ * @phpstan-type SharedStatus 'class_level'
+ * @phpstan-type SharedLabel non-empty-string
+ */
+final class TypePHPTestParserMethodShadowFixture extends TypePHPTestParserParentShadow
+{
+    /**
+     * @phpstan-type SharedStatus 'child_method'
+     *
+     * @phpstan-import-type ParserFnId from function typephpTestParserAliasSourceFunc as SharedLabel
+     *
+     * @param SharedStatus $status
+     * @param SharedLabel $label
+     *
+     * @return SharedStatus
+     */
+    public function check(string $status, int $label = 1): string
+    {
+        return $status;
+    }
+
+    /**
+     * @param SharedStatus $status
+     */
+    public function sibling(string $status): void
+    {
+    }
+}
+
 describe('DocblockParser Unit Tests', function () {
     beforeEach(function () {
         Config::reset();
@@ -398,6 +498,45 @@ describe('DocblockParser Unit Tests', function () {
             $expanded = DocblockParser::substituteAliases($node, $aliases);
 
             expect($expanded)->toBeInstanceOf(ArrayShapeNode::class);
+        });
+    });
+
+    describe('Function & Method Scoped Type Aliases and Shadowing', function () {
+        test('method-level @phpstan-type and @phpstan-import-type shadow class-level and parent-method aliases', function () {
+            $methodContract = DocblockParser::parse(TypePHPTestParserMethodShadowFixture::class . '::check');
+            $siblingContract = DocblockParser::parse(TypePHPTestParserMethodShadowFixture::class . '::sibling');
+
+            expect((string) $methodContract['types']['status'])->toBe("'child_method'")
+                ->and((string) $methodContract['return'])->toBe("'child_method'")
+                ->and((string) $methodContract['types']['label'])->toBe('positive-int')
+                ->and((string) $methodContract['aliases']['SharedStatus'])->toBe("'child_method'")
+                ->and((string) $methodContract['aliases']['SharedLabel'])->toBe('positive-int')
+                ->and((string) $siblingContract['types']['status'])->toBe("'class_level'")
+                ->and((string) $siblingContract['aliases']['SharedStatus'])->toBe("'class_level'")
+            ;
+        });
+
+        test('resolves function-level aliases inside @template bounds/defaults and from function imports', function () {
+            $sourceContract = DocblockParser::parse('typephpTestParserAliasSourceFunc');
+            $consumerContract = DocblockParser::parse('typephpTestParserAliasConsumerFunc');
+
+            expect($sourceContract['templates'])->toHaveKey('T')
+                ->and((string) $sourceContract['templates']['T']->bound)->toBe('array{id: positive-int}')
+                ->and((string) $sourceContract['templates']['T']->default)->toBe('array{id: positive-int}')
+                ->and((string) $consumerContract['types']['box'])->toBe('array{id: positive-int}')
+                ->and((string) $consumerContract['return'])->toBe('array{id: positive-int}')
+            ;
+        });
+
+        test('anonymous classes inside a function inherit enclosing function aliases and can shadow them', function () {
+            [$inheriting, $shadowing] = typephpTestParserAnonClassFactory();
+
+            $inheritingContract = DocblockParser::parse($inheriting::class . '::accept');
+            $shadowingContract = DocblockParser::parse($shadowing::class . '::accept');
+
+            expect((string) $inheritingContract['types']['id'])->toBe('positive-int')
+                ->and((string) $shadowingContract['types']['label'])->toBe('non-empty-string')
+            ;
         });
     });
 });

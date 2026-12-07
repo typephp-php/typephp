@@ -31,6 +31,7 @@ final class ClosureContractInjector
 {
     /**
      * @param array{name?: ?string, isAnonymous?: bool, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool, isTrait?: bool, aliases?: array<string, TypeNode|GenericTypeAlias>, templates?: array<string, TemplateTagValueNode>}|null $classContext
+     * @param array<string, TypeNode|GenericTypeAlias> $enclosingClosureAliases
      */
     public static function inject(
         Node\Expr\Closure|Node\Expr\ArrowFunction $node,
@@ -38,7 +39,9 @@ final class ClosureContractInjector
         ?array $classContext = null,
         string $currentFile = '',
         ?string $currentNamespace = null,
-        int $closureSequence = 0
+        int $closureSequence = 0,
+        ?string $enclosingCallable = null,
+        array $enclosingClosureAliases = []
     ): void {
         $docText = $doc->getText();
 
@@ -152,7 +155,8 @@ final class ClosureContractInjector
             12
         ) . '}';
 
-        $descriptorAst = self::buildDescriptorAst($docText, $node, $classContext, $currentNamespace ?? '');
+        $descriptorDocText = self::embedEnclosingClosureAliases($docText, $enclosingClosureAliases);
+        $descriptorAst = self::buildDescriptorAst($descriptorDocText, $node, $classContext, $currentNamespace ?? '', $enclosingCallable);
         $thisArg = self::resolveThisArg($node, $classContext);
         $needsReturnVars = $hasParam && $paramCount > 0 && (
             ($returnTypeNode !== null && ConditionalChecker::containsConditional($returnTypeNode))
@@ -1357,11 +1361,37 @@ final class ClosureContractInjector
     }
 
     /**
+     * Prepends outer closure `@phpstan-type` definitions into the descriptor docblock so nested closures
+     * can resolve outer closure aliases at runtime even when the outer closure has no reflection entry.
+     *
+     * @param array<string, TypeNode|GenericTypeAlias> $enclosingClosureAliases
+     */
+    private static function embedEnclosingClosureAliases(string $docText, array $enclosingClosureAliases): string
+    {
+        if ($enclosingClosureAliases === []) {
+            return $docText;
+        }
+
+        $syntheticLines = [];
+        foreach ($enclosingClosureAliases as $aName => $aEntry) {
+            if ($aEntry instanceof TypeNode) {
+                $syntheticLines[] = ' * @phpstan-type ' . $aName . ' ' . (string) $aEntry;
+            }
+        }
+
+        if ($syntheticLines === [] || ! str_starts_with($docText, '/**')) {
+            return $docText;
+        }
+
+        return "/**\n" . implode("\n", $syntheticLines) . "\n" . substr($docText, 3);
+    }
+
+    /**
      * @param array{name?: ?string, isAnonymous?: bool}|null $classContext
      */
     private static function resolveThisArg(Node\Expr\Closure|Node\Expr\ArrowFunction $node, ?array $classContext): Node\Expr
     {
-        if ($classContext === null) {
+        if ($classContext === null || (! isset($classContext['name']) && ($classContext['isAnonymous'] ?? false) === false)) {
             return new Node\Expr\ConstFetch(new Node\Name('null'));
         }
 
@@ -1386,7 +1416,8 @@ final class ClosureContractInjector
         string $docText,
         Node\Expr\Closure|Node\Expr\ArrowFunction $node,
         ?array $classContext,
-        string $namespace
+        string $namespace,
+        ?string $enclosingCallable = null
     ): Node\Expr\Array_ {
         $enclosingClassExpr = new Node\Expr\ConstFetch(new Node\Name('null'));
         if ($classContext !== null) {
@@ -1396,6 +1427,10 @@ final class ClosureContractInjector
                 $enclosingClassExpr = new Node\Scalar\String_($classContext['name']);
             }
         }
+
+        $enclosingCallableExpr = $enclosingCallable !== null && $enclosingCallable !== ''
+            ? new Node\Scalar\String_($enclosingCallable)
+            : new Node\Expr\ConstFetch(new Node\Name('null'));
 
         $paramsMetaItems = [];
         foreach ($node->params as $param) {
@@ -1424,6 +1459,7 @@ final class ClosureContractInjector
             new Node\ArrayItem(new Node\Expr\Array_($paramsMetaItems)),
             new Node\ArrayItem(self::boolAst(self::astReturnAllowsNullNatively($node->returnType))),
             new Node\ArrayItem(self::boolAst(self::isAstNonNullArrayType($node->returnType))),
+            new Node\ArrayItem($enclosingCallableExpr),
         ]);
     }
 

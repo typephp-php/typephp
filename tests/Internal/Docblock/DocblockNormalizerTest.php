@@ -713,4 +713,75 @@ DOC;
             ;
         });
     });
+
+    describe('Function and Method Type Alias Import Normalization', function () {
+        test('normalizes @phpstan-import-type and @psalm-import-type from function syntax with optional () and as alias', function () {
+            $doc1 = '/** @phpstan-import-type OrderShape from function produceOrder */';
+            expect(DocblockNormalizer::normalize($doc1))
+                ->toBe('/** @phpstan-import-type OrderShape from __typephp_fn__produceOrder */')
+            ;
+
+            $doc2 = '/** @phpstan-import-type OrderShape from function \App\Helpers\produceOrder() as LocalOrder */';
+            expect(DocblockNormalizer::normalize($doc2))
+                ->toBe('/** @phpstan-import-type OrderShape from __typephp_fn__\App\Helpers\produceOrder as LocalOrder */')
+            ;
+
+            $doc3 = '/** @psalm-import-type OrderShape from function Helpers\produceOrder as RenamedOrder */';
+            expect(DocblockNormalizer::normalize($doc3))
+                ->toBe('/** @psalm-import-type OrderShape from __typephp_fn__Helpers\produceOrder as RenamedOrder */')
+            ;
+        });
+
+        test('normalizes @phpstan-import-type and @psalm-import-type from Class::method syntax with optional () and as alias', function () {
+            $doc1 = '/** @phpstan-import-type LineItem from OrderService::addItem */';
+            expect(DocblockNormalizer::normalize($doc1))
+                ->toBe('/** @phpstan-import-type LineItem from OrderService__typephp_method__addItem */')
+            ;
+
+            $doc2 = '/** @phpstan-import-type LineItem from \App\OrderService::addItem() as LocalLineItem */';
+            expect(DocblockNormalizer::normalize($doc2))
+                ->toBe('/** @phpstan-import-type LineItem from \App\OrderService__typephp_method__addItem as LocalLineItem */')
+            ;
+
+            $doc3 = '/** @psalm-import-type ParentPayload from self::accept() as OwnPayload */';
+            expect(DocblockNormalizer::normalize($doc3))
+                ->toBe('/** @psalm-import-type ParentPayload from self__typephp_method__accept as OwnPayload */')
+            ;
+        });
+
+        test('leaves standard class @phpstan-import-type untouched and is idempotent on normalized output', function () {
+            $classImport = '/** @phpstan-import-type SharedShape from GlobalTypes as LocalShape */';
+            expect(DocblockNormalizer::normalize($classImport))->toBe($classImport);
+
+            $fnImport = DocblockNormalizer::normalize('/** @phpstan-import-type Foo from function doFoo() as Bar */');
+            expect(DocblockNormalizer::normalize($fnImport))->toBe($fnImport);
+
+            $methodImport = DocblockNormalizer::normalize('/** @phpstan-import-type Foo from SomeClass::doFoo() as Bar */');
+            expect(DocblockNormalizer::normalize($methodImport))->toBe($methodImport);
+        });
+
+        test('produces valid TypeAliasImportTagValueNode AST nodes via phpstan/phpdoc-parser after normalization', function () {
+            $doc = <<<'DOC'
+/**
+ * @phpstan-import-type OrderShape from function \App\produceOrder() as LocalOrder
+ * @psalm-import-type LineItem from self::addItem as LocalItem
+ */
+DOC;
+            $parsed = DocblockExtractor::parseDocString($doc);
+            $phpstanTags = array_values($parsed->getTagsByName('@phpstan-import-type'));
+            $psalmTags = array_values($parsed->getTagsByName('@psalm-import-type'));
+
+            expect($phpstanTags)->toHaveCount(1)
+                ->and($phpstanTags[0]->value)->toBeInstanceOf(PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode::class)
+                ->and($phpstanTags[0]->value->importedAlias)->toBe('OrderShape')
+                ->and((string) $phpstanTags[0]->value->importedFrom)->toBe('__typephp_fn__\App\produceOrder')
+                ->and($phpstanTags[0]->value->importedAs)->toBe('LocalOrder')
+                ->and($psalmTags)->toHaveCount(1)
+                ->and($psalmTags[0]->value)->toBeInstanceOf(PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode::class)
+                ->and($psalmTags[0]->value->importedAlias)->toBe('LineItem')
+                ->and((string) $psalmTags[0]->value->importedFrom)->toBe('self__typephp_method__addItem')
+                ->and($psalmTags[0]->value->importedAs)->toBe('LocalItem')
+            ;
+        });
+    });
 });

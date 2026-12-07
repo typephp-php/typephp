@@ -1435,7 +1435,9 @@ final class InlineChecker
         try {
             /** @var class-string<object> $className */
             $refClass = new \ReflectionClass($className);
-            $classAliases = DocblockParser::parseClassAliases($className);
+            $classAliases = ($contract['aliases'] ?? []) !== []
+                ? $contract['aliases']
+                : DocblockParser::parseClassAliases($className);
             $allTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
             $declaredTemplates = $allTemplates;
 
