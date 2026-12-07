@@ -560,9 +560,16 @@ final class TemplateManager
      * Per-class propagation plan: non-static properties whose declared type is generic.
      * Holds reusable ReflectionProperty descriptors so propagation allocates nothing per instance.
      *
-     * @var array<string, list<array{prop: \ReflectionProperty, type: GenericTypeNode}>>
+     * @var array<string, list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool}>>
      */
     private static array $propagationPlanCache = [];
+
+    /**
+     * Fast O(1) cache of class names with empty propagation plans.
+     *
+     * @var array<string, true>
+     */
+    private static array $noPropagationClasses = [];
 
     /**
      * Compiled binding plan cache per non-relative GenericTypeNode.
@@ -577,6 +584,7 @@ final class TemplateManager
      *     normalizedTypeArgs: array<TypeNode>,
      *     hasPropagation: bool,
      *     allStaticValid: bool,
+     *     staticBindings: ?array<string, TypeNode>,
      *     fastKind: int,
      *     k0: string,
      *     e0: string,
@@ -610,6 +618,7 @@ final class TemplateManager
      *     normalizedTypeArgs: array<TypeNode>,
      *     hasPropagation: bool,
      *     allStaticValid: bool,
+     *     staticBindings: ?array<string, TypeNode>,
      *     fastKind: int,
      *     k0: string,
      *     e0: string,
@@ -666,6 +675,7 @@ final class TemplateManager
      *     normalizedTypeArgs: array<TypeNode>,
      *     hasPropagation: bool,
      *     allStaticValid: bool,
+     *     staticBindings: ?array<string, TypeNode>,
      *     fastKind: int,
      *     k0: string,
      *     e0: string,
@@ -802,6 +812,7 @@ final class TemplateManager
         self::$callStackThis = [];
         self::$propagationStack = [];
         self::$propagationPlanCache = [];
+        self::$noPropagationClasses = [];
         self::$compiledNodeBindPlanCache = null;
         self::$compiledRelativeNodeBindPlanCache = null;
         self::$compiledUnionMembersCache = null;
@@ -841,6 +852,10 @@ final class TemplateManager
 
         if (GeneratorChecker::$fastObjectYieldCache !== null) {
             unset(GeneratorChecker::$fastObjectYieldCache[$instance]);
+        }
+
+        if (self::$propagatedBindingsCache !== null) {
+            unset(self::$propagatedBindingsCache[$instance]);
         }
     }
 
@@ -1794,6 +1809,8 @@ final class TemplateManager
                         && ($context === '' || self::$generatorInferredCallFrames === [])
                         && (self::$fallbackBoundTemplates === null || ! isset(self::$fallbackBoundTemplates[$instance]))
                     ) {
+                        self::ensurePropagatedFast($instance, $fastBindings);
+
                         return null;
                     }
                 }
@@ -1868,6 +1885,21 @@ final class TemplateManager
             : null;
 
         if (
+            $existingBindings === null
+            && $plan['staticBindings'] !== null
+            && ! $refineOnly
+            && isset(self::$noInheritedBindingsClasses[$actualClass])
+            && self::$generatorInferredCallFrames === []
+        ) {
+            self::$instanceTemplateBindings ??= new WeakMap();
+            self::$instanceTemplateBindings[$instance] = $plan['staticBindings'];
+            self::invalidateInstanceCaches($instance);
+            self::ensurePropagatedFast($instance, $plan['staticBindings']);
+
+            return null;
+        }
+
+        if (
             $existingBindings !== null
             && $plan['allStaticValid']
             && ! $forceBind
@@ -1933,9 +1965,7 @@ final class TemplateManager
                     }
                 }
 
-                if ($plan['hasPropagation']) {
-                    self::propagateBindingsIfNeeded($instance, $existingBindings);
-                }
+                self::ensurePropagatedFast($instance, $existingBindings);
 
                 return null;
             }
@@ -1989,10 +2019,8 @@ final class TemplateManager
             // Silently ignore reflection or parsing errors
         }
 
-        if ($plan['hasPropagation']) {
-            $currentBindings = self::$instanceTemplateBindings[$instance] ?? [];
-            self::propagateBindingsIfNeeded($instance, $currentBindings);
-        }
+        $currentBindings = self::$instanceTemplateBindings[$instance] ?? [];
+        self::ensurePropagatedFast($instance, $currentBindings);
 
         return null;
     }
@@ -2011,6 +2039,7 @@ final class TemplateManager
      *     normalizedTypeArgs: array<TypeNode>,
      *     hasPropagation: bool,
      *     allStaticValid: bool,
+     *     staticBindings: ?array<string, TypeNode>,
      *     fastKind: int,
      *     k0: string,
      *     e0: string,
@@ -2047,6 +2076,7 @@ final class TemplateManager
                 'normalizedTypeArgs' => [],
                 'hasPropagation' => false,
                 'allStaticValid' => false,
+                'staticBindings' => null,
                 'fastKind' => 0,
                 'k0' => '',
                 'e0' => '',
@@ -2131,19 +2161,35 @@ final class TemplateManager
                 ];
             }
 
+            $staticBindings = null;
+            if ($allStaticValid && $items !== []) {
+                $allConcrete = true;
+                $sb = [];
+                foreach ($items as $item) {
+                    if ($item['isWildcardOrMixed'] || $item['usageVariance'] === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
+                        $allConcrete = false;
+
+                        break;
+                    }
+                    $sb[$item['name']] = $item['expected'];
+                }
+                if ($allConcrete) {
+                    $staticBindings = $sb;
+                }
+            }
+
             $fastKind = 0;
             $k0 = '';
             $e0 = '';
             $k1 = '';
             $e1 = '';
             $itemCount = \count($items);
-            if ($allStaticValid && ! $hasPropagation && $itemCount === 1 && ! $items[0]['isWildcardOrMixed'] && $items[0]['identName'] !== null) {
+            if ($allStaticValid && $itemCount === 1 && ! $items[0]['isWildcardOrMixed'] && $items[0]['identName'] !== null) {
                 $fastKind = 1;
                 $k0 = $items[0]['name'];
                 $e0 = $items[0]['identName'];
             } elseif (
                 $allStaticValid
-                && ! $hasPropagation
                 && $itemCount === 2
                 && ! $items[0]['isWildcardOrMixed'] && $items[0]['identName'] !== null
                 && ! $items[1]['isWildcardOrMixed'] && $items[1]['identName'] !== null
@@ -2165,6 +2211,7 @@ final class TemplateManager
                 'normalizedTypeArgs' => $normalizedTypeArgs,
                 'hasPropagation' => $hasPropagation,
                 'allStaticValid' => $allStaticValid,
+                'staticBindings' => $staticBindings,
                 'fastKind' => $fastKind,
                 'k0' => $k0,
                 'e0' => $e0,
@@ -2185,6 +2232,7 @@ final class TemplateManager
                 'normalizedTypeArgs' => [],
                 'hasPropagation' => false,
                 'allStaticValid' => false,
+                'staticBindings' => null,
                 'fastKind' => 0,
                 'k0' => '',
                 'e0' => '',
@@ -2251,7 +2299,7 @@ final class TemplateManager
      * Builds the per-class propagation plan: non-static properties whose declared type is generic.
      * ReflectionProperty descriptors are reusable across instances, so propagation allocates nothing per instance.
      *
-     * @return list<array{prop: \ReflectionProperty, type: GenericTypeNode}>
+     * @return list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool}>
      */
     private static function propagationPlan(string $className): array
     {
@@ -2265,15 +2313,22 @@ final class TemplateManager
         if ($classTemplates !== []) {
             try {
                 /** @var class-string<object> $className */
-                $ref = new \ReflectionClass($className);
+                $ref = self::$refClassCache[$className] ??= new \ReflectionClass($className);
                 foreach ($ref->getProperties() as $prop) {
                     if ($prop->isStatic()) {
+                        continue;
+                    }
+                    if (\PHP_VERSION_ID >= 80400 && $prop->isVirtual()) {
                         continue;
                     }
 
                     $propType = DocblockParser::parseProperty($className, $prop->getName());
                     if ($propType instanceof GenericTypeNode && DocblockParser::typeReferencesTemplate($propType, $classTemplates)) {
-                        $plan[] = ['prop' => $prop, 'type' => $propType];
+                        $plan[] = [
+                            'prop' => $prop,
+                            'type' => $propType,
+                            'hasHooks' => \PHP_VERSION_ID >= 80400 && $prop->hasHooks(),
+                        ];
                     }
                 }
             } catch (\Throwable $e) {
@@ -2281,7 +2336,33 @@ final class TemplateManager
             }
         }
 
+        if ($plan === []) {
+            self::$noPropagationClasses[$className] = true;
+        }
+
         return self::$propagationPlanCache[$className] = $plan;
+    }
+
+    /**
+     * O(1) guard ensuring an instance has propagated its current bindings to generic properties.
+     *
+     * @param array<string, TypeNode> $bindings
+     */
+    public static function ensurePropagatedFast(object $instance, array $bindings): void
+    {
+        if ($bindings === [] || isset(self::$noPropagationClasses[$instance::class])) {
+            return;
+        }
+
+        if (
+            \TypePHP\Internal\RuntimeTypeChecker::$inlinePropertiesEnabled
+            && self::$propagatedBindingsCache !== null
+            && (self::$propagatedBindingsCache[$instance]['bindings'] ?? null) === $bindings
+        ) {
+            return;
+        }
+
+        self::propagateBindingsIfNeeded($instance, $bindings);
     }
 
     /**
@@ -2289,7 +2370,17 @@ final class TemplateManager
      */
     private static function propagateBindingsIfNeeded(object $instance, array $instanceBindings): void
     {
-        if ($instanceBindings === []) {
+        if ($instanceBindings === [] || isset(self::$noPropagationClasses[$instance::class])) {
+            return;
+        }
+
+        self::$propagatedBindingsCache ??= new WeakMap();
+        $cached = self::$propagatedBindingsCache[$instance] ?? null;
+        if (
+            $cached !== null
+            && $cached['bindings'] === $instanceBindings
+            && \TypePHP\Internal\RuntimeTypeChecker::$inlinePropertiesEnabled
+        ) {
             return;
         }
 
@@ -2297,9 +2388,6 @@ final class TemplateManager
         if ($plan === []) {
             return;
         }
-
-        self::$propagatedBindingsCache ??= new WeakMap();
-        $cached = self::$propagatedBindingsCache[$instance] ?? null;
 
         if ($cached === null && \PHP_VERSION_ID >= 80400) {
             $className = $instance::class;
@@ -2316,7 +2404,7 @@ final class TemplateManager
                 if ((\PHP_VERSION_ID >= 80400 && $prop->isLazy($instance)) || ! $prop->isInitialized($instance)) {
                     $propId = -1;
                 } else {
-                    $val = $prop->getValue($instance);
+                    $val = $entry['hasHooks'] ? $prop->getRawValue($instance) : $prop->getValue($instance);
                     $propId = \is_object($val) ? spl_object_id($val) : 0;
                 }
 
@@ -2337,7 +2425,7 @@ final class TemplateManager
 
     /**
      * @param array<string, TypeNode>|null $instanceBindings
-     * @param list<array{prop: \ReflectionProperty, type: GenericTypeNode}>|null $plan
+     * @param list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool}>|null $plan
      */
     private static function propagateBindingsToInstanceProperties(
         object $instance,
@@ -2395,7 +2483,7 @@ final class TemplateManager
                     continue;
                 }
 
-                $propVal = $prop->getValue($instance);
+                $propVal = $entry['hasHooks'] ? $prop->getRawValue($instance) : $prop->getValue($instance);
                 if (! \is_object($propVal)) {
                     $propIds[] = 0;
 
@@ -2905,11 +2993,11 @@ final class TemplateManager
             $className = $instance::class;
             $ref = self::$refClassCache[$className] ??= new \ReflectionClass($className);
             foreach ($ref->getProperties() as $prop) {
-                if ($prop->isStatic() || ! $prop->isInitialized($instance)) {
+                if ($prop->isStatic() || (\PHP_VERSION_ID >= 80400 && $prop->isVirtual()) || ! $prop->isInitialized($instance)) {
                     continue;
                 }
 
-                $propVal = $prop->getValue($instance);
+                $propVal = (\PHP_VERSION_ID >= 80400 && $prop->hasHooks()) ? $prop->getRawValue($instance) : $prop->getValue($instance);
                 if (! \is_object($propVal) || ! self::isGeneratorInferred($propVal)) {
                     continue;
                 }
@@ -4936,7 +5024,10 @@ final class TemplateManager
         if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$instance])) {
             if (self::$pendingCloneSource !== null && is_a($instance, self::$pendingCloneSource::class)) {
                 self::copyInstanceBindings(self::$pendingCloneSource, $instance);
-            } elseif (self::$inheritedResolvedForInstance === null || ! isset(self::$inheritedResolvedForInstance[$instance])) {
+            } elseif (
+                ! isset(self::$noInheritedBindingsClasses[$instance::class])
+                && (self::$inheritedResolvedForInstance === null || ! isset(self::$inheritedResolvedForInstance[$instance]))
+            ) {
                 self::resolveInheritedTemplates($instance, $instance::class);
             }
         }

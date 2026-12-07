@@ -4,15 +4,18 @@ declare(strict_types=1);
 
 namespace TypePHP\Internal;
 
+use PHPStan\PhpDocParser\Ast\ConstExpr\ConstExprTrueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\CallableTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\ConditionalTypeForParameterNode;
 use PHPStan\PhpDocParser\Ast\Type\ConstTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use PHPStan\PhpDocParser\Parser\TokenIterator;
@@ -186,6 +189,8 @@ final class RuntimeTypeChecker
 
     private const YIELD_OP_GENERIC_2 = 14;
 
+    private const YIELD_OP_NON_NEGATIVE_INT = 15;
+
     private const PROP_BIT_INT = 1;
 
     private const PROP_BIT_STRING = 2;
@@ -217,6 +222,8 @@ final class RuntimeTypeChecker
     public static bool $arrayValidationHybrid = false;
 
     public static bool $fastPropertyDimHybrid = false;
+
+    public static bool $eliminateStaticallyProvenChecks = true;
 
     /**
      * @var array<string, true>
@@ -253,14 +260,50 @@ final class RuntimeTypeChecker
     private static array $checkedStaticProperties = [];
 
     /**
-     * @var array<string, array{class: string, templateName: string}>
+     * Compiled fast-path for non-constructor methods with bare class-template params (e.g. get(K), put(K,V), add(E)).
+     *
+     * @var array<string, array{class: string, items: list<array{0: string, 1: int, 2: ?string, 3: bool, 4: ?string}>}|false>
+     */
+    private static array $classTemplateScopePlanCache = [];
+
+    /**
+     * @var array<string, array<string, array{items: list<array{0: string, 1: int, 2: ?string, 3: bool, 4: ?string}>}|false>>
+     */
+    private static array $traitClassTemplateScopePlanCache = [];
+
+    /**
+     * @var array<string, true>
+     */
+    private static array $staticReturnCache = [];
+
+    /**
+     * @var array<string, array<string, true>>
+     */
+    private static array $traitStaticReturnCache = [];
+
+    /**
+     * Updated shape for generic return plan caches (bare E, E|null, and ($flag is true ? E : E|null)).
+     *
+     * @var array<string, array{class: string, templateName: string, nullable: bool, condParam: ?string}>
      */
     private static array $genericReturnPlanCache = [];
 
     /**
-     * @var array<string, array<string, string>>
+     * @var array<string, array<string, array{templateName: string, nullable: bool, condParam: ?string}>>
      */
     private static array $traitGenericReturnPlanCache = [];
+
+    /**
+     * Compiled fast-path for returning a bound generic object (e.g. ImmutableMap<K,V>, ImmutableList<E>).
+     *
+     * @var array<string, array{class: string, targetClass: string, mappings: list<array{0: string, 1: string, 2: bool}>}>
+     */
+    private static array $genericObjectReturnPlanCache = [];
+
+    /**
+     * @var array<string, array<string, array{targetClass: string, mappings: list<array{0: string, 1: string, 2: bool}>}>>
+     */
+    private static array $traitGenericObjectReturnPlanCache = [];
 
     /**
      * @var array<string, array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>}>>
@@ -338,11 +381,17 @@ final class RuntimeTypeChecker
         self::$traitIdentitySelfReturnCache = [];
         self::$simpleGenericIterablePlanCache = [];
         self::$simpleScopePlanCache = [];
+        self::$classTemplateScopePlanCache = [];
+        self::$traitClassTemplateScopePlanCache = [];
         self::$simpleCtorTemplatePlanCache = [];
         self::$ctorBindingsPool = [];
         self::$simpleReturnPlanCache = [];
+        self::$staticReturnCache = [];
+        self::$traitStaticReturnCache = [];
         self::$genericReturnPlanCache = [];
         self::$traitGenericReturnPlanCache = [];
+        self::$genericObjectReturnPlanCache = [];
+        self::$traitGenericObjectReturnPlanCache = [];
         self::$hasMethodTemplatesCache = [];
         self::$checkedStaticProperties = [];
         IgnoreManager::reset();
@@ -1430,6 +1479,89 @@ final class RuntimeTypeChecker
             return self::executeSimpleScopePlan(self::$traitScopePlanCache[$function][$thisOrClass::class], $vars);
         }
 
+        if (\is_object($thisOrClass) && $vars !== []) {
+            $ctPlan = self::$classTemplateScopePlanCache[$function] ?? null;
+            $ctItems = ($ctPlan !== null && $ctPlan !== false && $thisOrClass::class === $ctPlan['class'])
+                ? $ctPlan['items']
+                : null;
+            if ($ctItems === null) {
+                $tCtPlan = self::$traitClassTemplateScopePlanCache[$function][$thisOrClass::class] ?? null;
+                if ($tCtPlan !== null && $tCtPlan !== false) {
+                    $ctItems = $tCtPlan['items'];
+                }
+            }
+            if ($ctItems !== null && TemplateManager::$instanceTemplateBindings !== null) {
+                $instBindings = TemplateManager::$instanceTemplateBindings[$thisOrClass] ?? null;
+                if ($instBindings !== null) {
+                    $allOk = true;
+                    foreach ($ctItems as $item) {
+                        $pName = $item[0];
+                        if (isset($vars[$pName])) {
+                            $val = $vars[$pName];
+                        } elseif (\array_key_exists($pName, $vars)) {
+                            if ($item[3]) {
+                                continue;
+                            }
+                            $val = null;
+                        } else {
+                            continue;
+                        }
+                        $tName = $item[2];
+                        if ($tName !== null) {
+                            $bound = $instBindings[$tName] ?? null;
+                            if (! ($bound instanceof IdentifierTypeNode) || $bound->name === $tName) {
+                                $allOk = false;
+
+                                break;
+                            }
+                            $bName = $bound->name;
+                            $ok = match ($bName) {
+                                'int', 'integer' => \is_int($val),
+                                'string' => \is_string($val),
+                                'bool', 'boolean' => \is_bool($val),
+                                'float', 'double' => \is_float($val) || \is_int($val),
+                                'array' => \is_array($val),
+                                'object' => \is_object($val),
+                                'mixed' => true,
+                                'null' => $val === null,
+                                'array-key' => \is_int($val) || \is_string($val),
+                                default => \is_object($val) && ($val instanceof $bName) && $bound->getAttribute('typephp_recursive_alias') === null,
+                            };
+                            if (! $ok) {
+                                $allOk = false;
+
+                                break;
+                            }
+                        } else {
+                            $ok = match ($item[1]) {
+                                self::PARAM_CHECK_INT => \is_int($val),
+                                self::PARAM_CHECK_STRING => \is_string($val),
+                                self::PARAM_CHECK_BOOL => \is_bool($val),
+                                self::PARAM_CHECK_FLOAT => \is_float($val) || \is_int($val),
+                                self::PARAM_CHECK_POSITIVE_INT => \is_int($val) && $val > 0,
+                                self::PARAM_CHECK_NON_EMPTY_STRING => \is_string($val) && $val !== '',
+                                self::PARAM_CHECK_NON_NEGATIVE_INT => \is_int($val) && $val >= 0,
+                                self::PARAM_CHECK_ARRAY_KEY => \is_int($val) || \is_string($val),
+                                self::PARAM_CHECK_ARRAY => \is_array($val),
+                                self::PARAM_CHECK_OBJECT => \is_object($val),
+                                self::PARAM_CHECK_CLASS => \is_object($val) && $item[4] !== null && ($val instanceof $item[4]),
+                                self::PARAM_CHECK_MIXED => true,
+                                default => false,
+                            };
+                            if (! $ok) {
+                                $allOk = false;
+
+                                break;
+                            }
+                        }
+                    }
+                    if ($allOk) {
+                        return null;
+                    }
+                }
+            }
+        }
+
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
         $effectiveFunction = $thisOrClass === null
             ? $function
@@ -1599,6 +1731,36 @@ final class RuntimeTypeChecker
         ) {
             $gaCompiled = self::compileSimpleGenericIterablePlan($contract);
             self::$simpleGenericIterablePlanCache[$effectiveFunction] = $gaCompiled ?? false;
+        }
+
+        if (
+            $thisObj !== null
+            && ! $isMagicCall
+            && $functionKind !== ParamChecker::KIND_CONSTRUCT
+            && $contract['templates'] === []
+            && $contract['classTemplates'] !== []
+            && $contract['aliases'] === []
+            && ! $contract['paramsAreDynamic']
+            && ($contract['paramConditionals'] ?? []) === []
+            && ! ($contract['hasCrossReferencedBounds'] ?? false)
+            && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])
+            && ($function === $effectiveFunction
+                ? ! isset(self::$classTemplateScopePlanCache[$function])
+                : (! isset(self::$traitClassTemplateScopePlanCache[$function][$thisObj::class]) && HierarchyResolver::getTraitAliases($thisObj::class) === []))
+        ) {
+            $ctCompiled = self::compileClassTemplateScopePlanItems(
+                $contract['constrainedTypes'] ?? $contract['types'],
+                $contract['classTemplates']
+            );
+            if ($function === $effectiveFunction) {
+                self::$classTemplateScopePlanCache[$function] = $ctCompiled !== null
+                    ? ['class' => $thisObj::class, 'items' => $ctCompiled]
+                    : false;
+            } else {
+                self::$traitClassTemplateScopePlanCache[$function][$thisObj::class] = $ctCompiled !== null
+                    ? ['items' => $ctCompiled]
+                    : false;
+            }
         }
 
         $pushedFrameKey = null;
@@ -2353,6 +2515,81 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * @param array<string, TypeNode> $types
+     * @param array<string, TemplateTagValueNode> $classTemplates
+     *
+     * @return list<array{0: string, 1: int, 2: ?string, 3: bool, 4: ?string}>|null
+     */
+    private static function compileClassTemplateScopePlanItems(array $types, array $classTemplates): ?array
+    {
+        if ($types === []) {
+            return null;
+        }
+
+        $items = [];
+        foreach ($types as $paramName => $typeNode) {
+            $allowsNull = false;
+            $inner = $typeNode;
+            while ($inner instanceof NullableTypeNode) {
+                $allowsNull = true;
+                $inner = $inner->type;
+            }
+            if ($inner instanceof UnionTypeNode && \count($inner->types) === 2) {
+                $t0 = $inner->types[0];
+                $t1 = $inner->types[1];
+                if (self::isNullTypeNode($t0)) {
+                    $allowsNull = true;
+                    $inner = $t1;
+                } elseif (self::isNullTypeNode($t1)) {
+                    $allowsNull = true;
+                    $inner = $t0;
+                }
+            }
+            if (! ($inner instanceof IdentifierTypeNode)) {
+                return null;
+            }
+            if (isset($classTemplates[$inner->name])) {
+                $items[] = [$paramName, self::PARAM_CHECK_FALLBACK, $inner->name, $allowsNull, null];
+
+                continue;
+            }
+            $name = $inner->name;
+            $checkKind = match (strtolower($name)) {
+                'int', 'integer' => self::PARAM_CHECK_INT,
+                'string' => self::PARAM_CHECK_STRING,
+                'bool', 'boolean' => self::PARAM_CHECK_BOOL,
+                'float', 'double' => self::PARAM_CHECK_FLOAT,
+                'positive-int' => self::PARAM_CHECK_POSITIVE_INT,
+                'non-empty-string' => self::PARAM_CHECK_NON_EMPTY_STRING,
+                'non-negative-int', 'unsigned-int' => self::PARAM_CHECK_NON_NEGATIVE_INT,
+                'array-key' => self::PARAM_CHECK_ARRAY_KEY,
+                'array' => self::PARAM_CHECK_ARRAY,
+                'object' => self::PARAM_CHECK_OBJECT,
+                'mixed' => self::PARAM_CHECK_MIXED,
+                default => self::PARAM_CHECK_FALLBACK,
+            };
+            $extra = null;
+            if ($checkKind === self::PARAM_CHECK_FALLBACK) {
+                if (
+                    $inner->getAttribute('typephp_recursive_alias') === null
+                    && ! SpecialTypeResolver::isBuiltInTypeKeyword($name)
+                    && ClassNameValidator::isValid($name)
+                ) {
+                    $checkKind = self::PARAM_CHECK_CLASS;
+                    $extra = $name;
+                } else {
+                    return null;
+                }
+            } elseif ($checkKind === self::PARAM_CHECK_MIXED) {
+                $allowsNull = true;
+            }
+            $items[] = [$paramName, $checkKind, null, $allowsNull, $extra];
+        }
+
+        return $items;
+    }
+
+    /**
      * Validates all incoming parameters against the function or method's declared contract.
      *
      * @param array<string, mixed> $vars
@@ -2492,6 +2729,12 @@ final class RuntimeTypeChecker
             }
         }
 
+        if (\is_object($thisOrClass) && ($value instanceof $thisOrClass)) {
+            if (isset(self::$staticReturnCache[$function]) || isset(self::$traitStaticReturnCache[$function][$thisOrClass::class])) {
+                return $value;
+            }
+        }
+
         if ($value === null) {
             if (isset(self::$nullableReturnCache[$function])) {
                 return null;
@@ -2517,41 +2760,81 @@ final class RuntimeTypeChecker
             return self::executeSimpleReturnPlan($function, $retPlan['type'], $value, $retPlan['op'], $retPlan['extra']);
         }
 
-        if (isset(self::$genericReturnPlanCache[$function]) && \is_object($thisOrClass)) {
-            $genPlan = self::$genericReturnPlanCache[$function];
-            if ($thisOrClass::class === $genPlan['class']) {
-                $boundType = TemplateManager::getInstanceBoundTypeFast($thisOrClass, $genPlan['templateName']);
-                if ($boundType instanceof IdentifierTypeNode) {
-                    $tName = $boundType->name;
-                    if (
-                        ($tName === 'int' && \is_int($value))
-                        || ($tName === 'string' && \is_string($value))
-                        || ($tName === 'bool' && \is_bool($value))
-                        || ($tName === 'float' && (\is_float($value) || \is_int($value)))
-                        || ($tName === 'array' && \is_array($value))
-                        || (\is_object($value) && ($value instanceof $tName) && ! ($value instanceof Traversable))
-                        || $tName === 'mixed'
-                    ) {
-                        return $value;
+        if (\is_object($thisOrClass)) {
+            $genPlan = self::$genericReturnPlanCache[$function] ?? null;
+            $gEntry = ($genPlan !== null && $thisOrClass::class === $genPlan['class'])
+                ? $genPlan
+                : (self::$traitGenericReturnPlanCache[$function][$thisOrClass::class] ?? null);
+            if ($gEntry !== null) {
+                if ($value === null) {
+                    if ($gEntry['nullable']) {
+                        return null;
+                    }
+                    if ($gEntry['condParam'] !== null && isset($vars[$gEntry['condParam']]) && $vars[$gEntry['condParam']] === false) {
+                        return null;
+                    }
+                } else {
+                    $boundType = TemplateManager::getInstanceBoundTypeFast($thisOrClass, $gEntry['templateName']);
+                    if ($boundType instanceof IdentifierTypeNode) {
+                        $tName = $boundType->name;
+                        if (
+                            ($tName === 'int' && \is_int($value))
+                            || ($tName === 'string' && \is_string($value))
+                            || ($tName === 'bool' && \is_bool($value))
+                            || ($tName === 'float' && (\is_float($value) || \is_int($value)))
+                            || ($tName === 'array' && \is_array($value))
+                            || (\is_object($value) && ($value instanceof $tName) && ! ($value instanceof Traversable))
+                            || $tName === 'mixed'
+                        ) {
+                            return $value;
+                        }
                     }
                 }
             }
-        }
 
-        if (\is_object($thisOrClass) && isset(self::$traitGenericReturnPlanCache[$function][$thisOrClass::class])) {
-            $boundType = TemplateManager::getInstanceBoundTypeFast($thisOrClass, self::$traitGenericReturnPlanCache[$function][$thisOrClass::class]);
-            if ($boundType instanceof IdentifierTypeNode) {
-                $tName = $boundType->name;
+            if (\is_object($value) && TemplateManager::$instanceTemplateBindings !== null) {
+                $goPlan = self::$genericObjectReturnPlanCache[$function] ?? null;
+                $goEntry = ($goPlan !== null && $thisOrClass::class === $goPlan['class'])
+                    ? $goPlan
+                    : (self::$traitGenericObjectReturnPlanCache[$function][$thisOrClass::class] ?? null);
                 if (
-                    ($tName === 'int' && \is_int($value))
-                    || ($tName === 'string' && \is_string($value))
-                    || ($tName === 'bool' && \is_bool($value))
-                    || ($tName === 'float' && (\is_float($value) || \is_int($value)))
-                    || ($tName === 'array' && \is_array($value))
-                    || (\is_object($value) && ($value instanceof $tName) && ! ($value instanceof Traversable))
-                    || $tName === 'mixed'
+                    $goEntry !== null
+                    && ($value instanceof $goEntry['targetClass'])
+                    && ($thisB = TemplateManager::$instanceTemplateBindings[$thisOrClass] ?? null) !== null
+                    && ($valB = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                    && (TemplateManager::$fallbackBoundTemplates === null || (! isset(TemplateManager::$fallbackBoundTemplates[$value]) && ! isset(TemplateManager::$fallbackBoundTemplates[$thisOrClass])))
                 ) {
-                    return $value;
+                    $allMatched = true;
+                    foreach ($goEntry['mappings'] as [$targetT, $sourceOrConcrete, $isTemplate]) {
+                        $vb = $valB[$targetT] ?? null;
+                        if ($vb === null) {
+                            $allMatched = false;
+
+                            break;
+                        }
+                        if ($isTemplate) {
+                            $tb = $thisB[$sourceOrConcrete] ?? null;
+                            if ($tb === null) {
+                                $allMatched = false;
+
+                                break;
+                            }
+                            if ($vb !== $tb && ! ($vb instanceof IdentifierTypeNode && $tb instanceof IdentifierTypeNode && $vb->name === $tb->name)) {
+                                $allMatched = false;
+
+                                break;
+                            }
+                        } elseif (! ($vb instanceof IdentifierTypeNode) || $vb->name !== $sourceOrConcrete) {
+                            $allMatched = false;
+
+                            break;
+                        }
+                    }
+                    if ($allMatched) {
+                        TemplateManager::ensurePropagatedFast($value, $valB);
+
+                        return $value;
+                    }
                 }
             }
         }
@@ -2738,22 +3021,46 @@ final class RuntimeTypeChecker
             ! $isDynamicDispatch
             && $thisObj !== null
             && $returnTypeNode instanceof IdentifierTypeNode
-            && $contract['templates'] === []
-            && isset($contract['classTemplates'][$returnTypeNode->name])
+            && strtolower($returnTypeNode->name) === 'static'
+            && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])
+        ) {
+            if ($function === $effectiveFunction) {
+                self::$staticReturnCache[$function] = true;
+            } elseif (HierarchyResolver::getTraitAliases($thisObj::class) === []) {
+                self::$traitStaticReturnCache[$function][$thisObj::class] = true;
+            }
+            if ($value instanceof $thisObj) {
+                return $value;
+            }
+        }
+
+        if (
+            ! $isDynamicDispatch
+            && $thisObj !== null
+            && $declaringClass !== null
+            && $returnTypeNode !== null
+            && ! ($contract['returnUsesMethodTemplates'] ?? false)
+            && $contract['classTemplates'] !== []
             && \count($contract['aliases']) === 0
-            && ! ($contract['returnHasConditional'] ?? true)
             && ! $contract['returnIsDynamic']
             && ! ($contract['returnIsThis'] ?? false)
             && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])
         ) {
-            if ($declaringClass !== null) {
+            $compiledGenRet = self::compileGenericClassTemplateReturn($returnTypeNode, $contract['classTemplates']);
+            if ($compiledGenRet !== null) {
                 if ($function === $effectiveFunction) {
-                    self::$genericReturnPlanCache[$function] = [
-                        'class' => $declaringClass,
-                        'templateName' => $returnTypeNode->name,
-                    ];
+                    self::$genericReturnPlanCache[$function] = ['class' => $declaringClass, ...$compiledGenRet];
                 } elseif (HierarchyResolver::getTraitAliases($thisObj::class) === []) {
-                    self::$traitGenericReturnPlanCache[$function][$thisObj::class] = $returnTypeNode->name;
+                    self::$traitGenericReturnPlanCache[$function][$thisObj::class] = $compiledGenRet;
+                }
+            } elseif ($returnTypeNode instanceof GenericTypeNode && ! ($contract['returnHasConditional'] ?? true)) {
+                $compiledGoRet = self::compileGenericObjectReturnPlan($returnTypeNode, $contract['classTemplates']);
+                if ($compiledGoRet !== null) {
+                    if ($function === $effectiveFunction) {
+                        self::$genericObjectReturnPlanCache[$function] = ['class' => $declaringClass, ...$compiledGoRet];
+                    } elseif (HierarchyResolver::getTraitAliases($thisObj::class) === []) {
+                        self::$traitGenericObjectReturnPlanCache[$function][$thisObj::class] = $compiledGoRet;
+                    }
                 }
             }
         }
@@ -2764,7 +3071,7 @@ final class RuntimeTypeChecker
             && $declaringClass !== null
             && ! isset(self::$identitySelfReturnCheckedCache[$effectiveFunction])
             && ($returnTypeNode instanceof GenericTypeNode || $returnTypeNode instanceof \PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode)
-            && $contract['templates'] === []
+            && ! ($contract['returnUsesMethodTemplates'] ?? false)
             && $contract['classTemplates'] !== []
             && \count($contract['aliases']) === 0
             && ! ($contract['returnHasConditional'] ?? true)
@@ -2907,6 +3214,114 @@ final class RuntimeTypeChecker
         }
 
         return $targetNames;
+    }
+
+    /**
+     * Extracts bare class template (E), nullable (E|null), or boolean conditional ($flag is true ? E : E|null).
+     *
+     * @param array<string, TemplateTagValueNode> $classTemplates
+     *
+     * @return array{templateName: string, nullable: bool, condParam: ?string}|null
+     */
+    private static function compileGenericClassTemplateReturn(TypeNode $node, array $classTemplates): ?array
+    {
+        if ($node instanceof IdentifierTypeNode && isset($classTemplates[$node->name])) {
+            return ['templateName' => $node->name, 'nullable' => false, 'condParam' => null];
+        }
+
+        $nullableT = self::extractNullableClassTemplateName($node, $classTemplates);
+        if ($nullableT !== null) {
+            return ['templateName' => $nullableT, 'nullable' => true, 'condParam' => null];
+        }
+
+        if (
+            $node instanceof ConditionalTypeForParameterNode
+            && ! $node->negated
+            && (
+                ($node->targetType instanceof IdentifierTypeNode && strtolower($node->targetType->name) === 'true')
+                || ($node->targetType instanceof ConstTypeNode && $node->targetType->constExpr instanceof ConstExprTrueNode)
+            )
+            && $node->if instanceof IdentifierTypeNode
+            && isset($classTemplates[$node->if->name])
+            && self::extractNullableClassTemplateName($node->else, $classTemplates) === $node->if->name
+        ) {
+            return [
+                'templateName' => $node->if->name,
+                'nullable' => false,
+                'condParam' => ltrim($node->parameterName, '$'),
+            ];
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, TemplateTagValueNode> $classTemplates
+     */
+    private static function extractNullableClassTemplateName(TypeNode $node, array $classTemplates): ?string
+    {
+        if ($node instanceof NullableTypeNode && $node->type instanceof IdentifierTypeNode && isset($classTemplates[$node->type->name])) {
+            return $node->type->name;
+        }
+
+        if ($node instanceof UnionTypeNode && \count($node->types) === 2) {
+            $t0 = $node->types[0];
+            $t1 = $node->types[1];
+            if (self::isNullTypeNode($t0) && $t1 instanceof IdentifierTypeNode && isset($classTemplates[$t1->name])) {
+                return $t1->name;
+            }
+            if (self::isNullTypeNode($t1) && $t0 instanceof IdentifierTypeNode && isset($classTemplates[$t0->name])) {
+                return $t0->name;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, TemplateTagValueNode> $classTemplates
+     *
+     * @return array{targetClass: string, mappings: list<array{0: string, 1: string, 2: bool}>}|null
+     */
+    private static function compileGenericObjectReturnPlan(GenericTypeNode $node, array $classTemplates): ?array
+    {
+        $targetClass = ltrim((string) $node->type, '\\');
+        $lowerBase = strtolower($targetClass);
+        if (
+            isset(ReturnChecker::GENERIC_ITERABLES[$lowerBase])
+            || SpecialTypeResolver::isBuiltInTypeKeyword($targetClass)
+            || ! ClassNameValidator::isValid($targetClass)
+        ) {
+            return null;
+        }
+
+        $targetNames = TemplateManager::getDeclaredClassTemplateNames($targetClass);
+        if ($targetNames === [] || \count($targetNames) !== \count($node->genericTypes)) {
+            return null;
+        }
+
+        $mappings = [];
+        foreach ($targetNames as $idx => $targetT) {
+            $variance = $node->variances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
+            if ($variance === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
+                return null;
+            }
+
+            $gt = $node->genericTypes[$idx];
+            if (! ($gt instanceof IdentifierTypeNode)) {
+                return null;
+            }
+
+            if (isset($classTemplates[$gt->name])) {
+                $mappings[] = [$targetT, $gt->name, true];
+            } elseif (strtolower($gt->name) !== 'mixed' && $gt->name !== '*') {
+                $mappings[] = [$targetT, $gt->name, false];
+            } else {
+                return null;
+            }
+        }
+
+        return ['targetClass' => $targetClass, 'mappings' => $mappings];
     }
 
     private static function executeSimpleReturnPlan(
@@ -3140,100 +3555,137 @@ final class RuntimeTypeChecker
             return $value;
         }
 
-        if ($scopeCleaner === null && \is_object($thisOrClass) && GeneratorChecker::$fastObjectYieldCache !== null) {
+        $fastKeyOp = -1;
+        $fastKeyExtra = null;
+        $fastValOp = 0;
+        $fastValExtra = null;
+
+        if ($scopeCleaner !== null) {
+            $scoped = $scopeCleaner->resolvedYieldTypes;
+            if ($scoped !== null && ! ($scoped[0] instanceof TemplateDeclarationTypeNode)) {
+                $fastKeyOp = $scoped[4];
+                $fastValOp = $scoped[6];
+                if ($fastKeyOp === self::YIELD_OP_NONE && $fastValOp === self::YIELD_OP_NONE) {
+                    return $value;
+                }
+                $fastKeyExtra = $scoped[5];
+                $fastValExtra = $scoped[7];
+            }
+        } elseif (\is_object($thisOrClass) && GeneratorChecker::$fastObjectYieldCache !== null) {
             $entry = GeneratorChecker::$fastObjectYieldCache[$thisOrClass] ?? null;
             if (isset($entry[$function])) {
                 $t = $entry[$function]; // [0 => keyOp, 1 => keyExtra, 2 => valOp, 3 => valExtra]
-                $keyOk = ($key === null || $t[0] === self::YIELD_OP_NONE);
-                if (! $keyOk) {
-                    $kExtra = $t[1];
-                    $keyOk = match ($t[0]) {
-                        self::YIELD_OP_STRING => \is_string($key),
-                        self::YIELD_OP_INT => \is_int($key),
-                        self::YIELD_OP_ARRAY_KEY => \is_int($key) || \is_string($key),
-                        self::YIELD_OP_POSITIVE_INT => \is_int($key) && $key > 0,
-                        self::YIELD_OP_NON_EMPTY_STRING => \is_string($key) && $key !== '',
-                        self::YIELD_OP_BOOL => \is_bool($key),
-                        self::YIELD_OP_FLOAT => \is_float($key) || \is_int($key),
-                        self::YIELD_OP_OBJECT => \is_object($key),
-                        self::YIELD_OP_CLASS => \is_object($key) && \is_string($kExtra) && ($key instanceof $kExtra),
-                        self::YIELD_OP_MASK => \is_int($kExtra) && (
-                            (\is_string($key) && ($kExtra & self::PROP_BIT_STRING) !== 0)
-                            || (\is_int($key) && ($kExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
-                            || (\is_object($key) && ($kExtra & self::PROP_BIT_OBJECT) !== 0)
-                            || (\is_bool($key) && ($kExtra & self::PROP_BIT_BOOL) !== 0)
-                            || (\is_float($key) && ($kExtra & self::PROP_BIT_FLOAT) !== 0)
-                            || (\is_array($key) && ($kExtra & self::PROP_BIT_ARRAY) !== 0)
-                        ),
-                        self::YIELD_OP_GENERIC_1 => \is_object($key)
-                            && \is_array($kExtra)
-                            && ($key instanceof $kExtra[0])
-                            && TemplateManager::$instanceTemplateBindings !== null
-                            && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
-                            && ($b0 = $b[$kExtra[1]] ?? null) instanceof IdentifierTypeNode
-                            && $b0->name === $kExtra[2]
-                            && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
-                        self::YIELD_OP_GENERIC_2 => \is_object($key)
-                            && \is_array($kExtra)
-                            && ($key instanceof $kExtra[0])
-                            && TemplateManager::$instanceTemplateBindings !== null
-                            && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
-                            && ($b0 = $b[$kExtra[1]] ?? null) instanceof IdentifierTypeNode
-                            && $b0->name === $kExtra[2]
-                            && ($b1 = $b[$kExtra[3]] ?? null) instanceof IdentifierTypeNode
-                            && $b1->name === $kExtra[4]
-                            && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
-                        default => false,
-                    };
+                $fastKeyOp = $t[0];
+                $fastValOp = $t[2];
+                if ($fastKeyOp === self::YIELD_OP_NONE && $fastValOp === self::YIELD_OP_NONE) {
+                    return $value;
                 }
+                $fastKeyExtra = $t[1];
+                $fastValExtra = $t[3];
+            }
+        } elseif ($thisOrClass === null && isset(GeneratorChecker::$staticYieldTypeCache[$function])) {
+            $staticEntry = GeneratorChecker::$staticYieldTypeCache[$function];
+            if (! ($staticEntry[0] instanceof TemplateDeclarationTypeNode)) {
+                $fastKeyOp = $staticEntry[4];
+                $fastValOp = $staticEntry[6];
+                if ($fastKeyOp === self::YIELD_OP_NONE && $fastValOp === self::YIELD_OP_NONE) {
+                    return $value;
+                }
+                $fastKeyExtra = $staticEntry[5];
+                $fastValExtra = $staticEntry[7];
+            }
+        }
 
-                if ($keyOk) {
-                    $vExtra = $t[3];
-                    $valOk = match ($t[2]) {
-                        self::YIELD_OP_NONE => true,
-                        self::YIELD_OP_STRING => \is_string($value),
-                        self::YIELD_OP_INT => \is_int($value),
-                        self::YIELD_OP_BOOL => \is_bool($value),
-                        self::YIELD_OP_FLOAT => \is_float($value) || \is_int($value),
-                        self::YIELD_OP_POSITIVE_INT => \is_int($value) && $value > 0,
-                        self::YIELD_OP_NON_EMPTY_STRING => \is_string($value) && $value !== '',
-                        self::YIELD_OP_ARRAY_KEY => \is_int($value) || \is_string($value),
-                        self::YIELD_OP_ARRAY => \is_array($value),
-                        self::YIELD_OP_OBJECT => \is_object($value),
-                        self::YIELD_OP_CLASS => \is_object($value) && \is_string($vExtra) && ($value instanceof $vExtra),
-                        self::YIELD_OP_MASK => \is_int($vExtra) && (
-                            (\is_string($value) && ($vExtra & self::PROP_BIT_STRING) !== 0)
-                            || (\is_int($value) && ($vExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
-                            || (\is_object($value) && ($vExtra & self::PROP_BIT_OBJECT) !== 0)
-                            || (\is_bool($value) && ($vExtra & self::PROP_BIT_BOOL) !== 0)
-                            || (\is_float($value) && ($vExtra & self::PROP_BIT_FLOAT) !== 0)
-                            || ($value === null && ($vExtra & self::PROP_BIT_NULL) !== 0)
-                            || (\is_array($value) && ($vExtra & self::PROP_BIT_ARRAY) !== 0)
-                        ),
-                        self::YIELD_OP_GENERIC_1 => \is_object($value)
-                            && \is_array($vExtra)
-                            && ($value instanceof $vExtra[0])
-                            && TemplateManager::$instanceTemplateBindings !== null
-                            && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
-                            && ($b0 = $b[$vExtra[1]] ?? null) instanceof IdentifierTypeNode
-                            && $b0->name === $vExtra[2]
-                            && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
-                        self::YIELD_OP_GENERIC_2 => \is_object($value)
-                            && \is_array($vExtra)
-                            && ($value instanceof $vExtra[0])
-                            && TemplateManager::$instanceTemplateBindings !== null
-                            && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
-                            && ($b0 = $b[$vExtra[1]] ?? null) instanceof IdentifierTypeNode
-                            && $b0->name === $vExtra[2]
-                            && ($b1 = $b[$vExtra[3]] ?? null) instanceof IdentifierTypeNode
-                            && $b1->name === $vExtra[4]
-                            && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
-                        default => false,
-                    };
+        if ($fastKeyOp !== -1) {
+            $keyOk = ($key === null || $fastKeyOp === self::YIELD_OP_NONE);
+            if (! $keyOk) {
+                $keyOk = match ($fastKeyOp) {
+                    self::YIELD_OP_STRING => \is_string($key),
+                    self::YIELD_OP_INT => \is_int($key),
+                    self::YIELD_OP_ARRAY_KEY => \is_int($key) || \is_string($key),
+                    self::YIELD_OP_NON_NEGATIVE_INT => \is_int($key) && $key >= 0,
+                    self::YIELD_OP_POSITIVE_INT => \is_int($key) && $key > 0,
+                    self::YIELD_OP_NON_EMPTY_STRING => \is_string($key) && $key !== '',
+                    self::YIELD_OP_BOOL => \is_bool($key),
+                    self::YIELD_OP_FLOAT => \is_float($key) || \is_int($key),
+                    self::YIELD_OP_OBJECT => \is_object($key),
+                    self::YIELD_OP_CLASS => \is_object($key) && \is_string($fastKeyExtra) && ($key instanceof $fastKeyExtra),
+                    self::YIELD_OP_MASK => \is_int($fastKeyExtra) && (
+                        (\is_string($key) && ($fastKeyExtra & self::PROP_BIT_STRING) !== 0)
+                        || (\is_int($key) && ($fastKeyExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
+                        || (\is_object($key) && ($fastKeyExtra & self::PROP_BIT_OBJECT) !== 0)
+                        || (\is_bool($key) && ($fastKeyExtra & self::PROP_BIT_BOOL) !== 0)
+                        || (\is_float($key) && ($fastKeyExtra & self::PROP_BIT_FLOAT) !== 0)
+                        || (\is_array($key) && ($fastKeyExtra & self::PROP_BIT_ARRAY) !== 0)
+                    ),
+                    self::YIELD_OP_GENERIC_1 => \is_object($key)
+                        && \is_array($fastKeyExtra)
+                        && ($key instanceof $fastKeyExtra[0])
+                        && TemplateManager::$instanceTemplateBindings !== null
+                        && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                        && ($b0 = $b[$fastKeyExtra[1]] ?? null) instanceof IdentifierTypeNode
+                        && $b0->name === $fastKeyExtra[2]
+                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                    self::YIELD_OP_GENERIC_2 => \is_object($key)
+                        && \is_array($fastKeyExtra)
+                        && ($key instanceof $fastKeyExtra[0])
+                        && TemplateManager::$instanceTemplateBindings !== null
+                        && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                        && ($b0 = $b[$fastKeyExtra[1]] ?? null) instanceof IdentifierTypeNode
+                        && $b0->name === $fastKeyExtra[2]
+                        && ($b1 = $b[$fastKeyExtra[3]] ?? null) instanceof IdentifierTypeNode
+                        && $b1->name === $fastKeyExtra[4]
+                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                    default => false,
+                };
+            }
 
-                    if ($valOk) {
-                        return $value;
-                    }
+            if ($keyOk) {
+                $valOk = match ($fastValOp) {
+                    self::YIELD_OP_NONE => true,
+                    self::YIELD_OP_STRING => \is_string($value),
+                    self::YIELD_OP_INT => \is_int($value),
+                    self::YIELD_OP_BOOL => \is_bool($value),
+                    self::YIELD_OP_FLOAT => \is_float($value) || \is_int($value),
+                    self::YIELD_OP_NON_NEGATIVE_INT => \is_int($value) && $value >= 0,
+                    self::YIELD_OP_POSITIVE_INT => \is_int($value) && $value > 0,
+                    self::YIELD_OP_NON_EMPTY_STRING => \is_string($value) && $value !== '',
+                    self::YIELD_OP_ARRAY_KEY => \is_int($value) || \is_string($value),
+                    self::YIELD_OP_ARRAY => \is_array($value),
+                    self::YIELD_OP_OBJECT => \is_object($value),
+                    self::YIELD_OP_CLASS => \is_object($value) && \is_string($fastValExtra) && ($value instanceof $fastValExtra),
+                    self::YIELD_OP_MASK => \is_int($fastValExtra) && (
+                        (\is_string($value) && ($fastValExtra & self::PROP_BIT_STRING) !== 0)
+                        || (\is_int($value) && ($fastValExtra & (self::PROP_BIT_INT | self::PROP_BIT_FLOAT)) !== 0)
+                        || (\is_object($value) && ($fastValExtra & self::PROP_BIT_OBJECT) !== 0)
+                        || (\is_bool($value) && ($fastValExtra & self::PROP_BIT_BOOL) !== 0)
+                        || (\is_float($value) && ($fastValExtra & self::PROP_BIT_FLOAT) !== 0)
+                        || ($value === null && ($fastValExtra & self::PROP_BIT_NULL) !== 0)
+                        || (\is_array($value) && ($fastValExtra & self::PROP_BIT_ARRAY) !== 0)
+                    ),
+                    self::YIELD_OP_GENERIC_1 => \is_object($value)
+                        && \is_array($fastValExtra)
+                        && ($value instanceof $fastValExtra[0])
+                        && TemplateManager::$instanceTemplateBindings !== null
+                        && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                        && ($b0 = $b[$fastValExtra[1]] ?? null) instanceof IdentifierTypeNode
+                        && $b0->name === $fastValExtra[2]
+                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
+                    self::YIELD_OP_GENERIC_2 => \is_object($value)
+                        && \is_array($fastValExtra)
+                        && ($value instanceof $fastValExtra[0])
+                        && TemplateManager::$instanceTemplateBindings !== null
+                        && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                        && ($b0 = $b[$fastValExtra[1]] ?? null) instanceof IdentifierTypeNode
+                        && $b0->name === $fastValExtra[2]
+                        && ($b1 = $b[$fastValExtra[3]] ?? null) instanceof IdentifierTypeNode
+                        && $b1->name === $fastValExtra[4]
+                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
+                    default => false,
+                };
+
+                if ($valOk) {
+                    return $value;
                 }
             }
         }

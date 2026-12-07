@@ -78,6 +78,8 @@ final class GeneratorChecker
 
     private const OP_GENERIC_2 = 14;
 
+    private const OP_NON_NEGATIVE_INT = 15;
+
     private const BIT_INT = 1;
 
     private const BIT_STRING = 2;
@@ -121,7 +123,7 @@ final class GeneratorChecker
      *
      * @var array<string, array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode, 3: ?TypeNode, 4: int, 5: string|int|array<int, string>|null, 6: int, 7: string|int|array<int, string>|null}>
      */
-    private static array $staticYieldTypeCache = [];
+    public static array $staticYieldTypeCache = [];
 
     /**
      * 2D Cache for resolved yield & send types of generic generators:
@@ -234,6 +236,7 @@ final class GeneratorChecker
                 self::OP_INT => \is_int($key),
                 self::OP_STRING => \is_string($key),
                 self::OP_ARRAY_KEY => \is_int($key) || \is_string($key),
+                self::OP_NON_NEGATIVE_INT => \is_int($key) && $key >= 0,
                 self::OP_POSITIVE_INT => \is_int($key) && $key > 0,
                 self::OP_NON_EMPTY_STRING => \is_string($key) && $key !== '',
                 self::OP_BOOL => \is_bool($key),
@@ -285,6 +288,7 @@ final class GeneratorChecker
                 self::OP_INT => \is_int($value),
                 self::OP_BOOL => \is_bool($value),
                 self::OP_FLOAT => \is_float($value) || \is_int($value),
+                self::OP_NON_NEGATIVE_INT => \is_int($value) && $value >= 0,
                 self::OP_POSITIVE_INT => \is_int($value) && $value > 0,
                 self::OP_NON_EMPTY_STRING => \is_string($value) && $value !== '',
                 self::OP_ARRAY_KEY => \is_int($value) || \is_string($value),
@@ -382,11 +386,20 @@ final class GeneratorChecker
         string $rawFunction = ''
     ): ?array {
         if (isset(self::$noContractCache[$function])) {
+            if ($scopeCleaner !== null) {
+                $scopeCleaner->resolvedYieldTypes = [null, null, null, null, self::OP_NONE, null, self::OP_NONE, null];
+            }
+
             return null;
         }
 
-        if ($scopeCleaner === null && isset(self::$staticYieldTypeCache[$function])) {
-            return self::$staticYieldTypeCache[$function];
+        if (isset(self::$staticYieldTypeCache[$function])) {
+            $types = self::$staticYieldTypeCache[$function];
+            if ($scopeCleaner !== null) {
+                $scopeCleaner->resolvedYieldTypes = $types;
+            }
+
+            return $types;
         }
 
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
@@ -397,6 +410,9 @@ final class GeneratorChecker
 
             if ($returnTypeNode === null) {
                 self::$noContractCache[$function] = true;
+                if ($scopeCleaner !== null) {
+                    $scopeCleaner->resolvedYieldTypes = [null, null, null, null, self::OP_NONE, null, self::OP_NONE, null];
+                }
 
                 return null;
             }
@@ -639,6 +655,7 @@ final class GeneratorChecker
                 'string' => [self::OP_STRING, null],
                 'bool', 'boolean' => [self::OP_BOOL, null],
                 'float', 'double' => [self::OP_FLOAT, null],
+                'non-negative-int', 'unsigned-int' => [self::OP_NON_NEGATIVE_INT, null],
                 'positive-int' => [self::OP_POSITIVE_INT, null],
                 'non-empty-string' => [self::OP_NON_EMPTY_STRING, null],
                 'array-key' => [self::OP_ARRAY_KEY, null],

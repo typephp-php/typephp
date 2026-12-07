@@ -3123,8 +3123,6 @@ final class ParamChecker
         $isClassLevelTemplate = ! TemplateManager::isMethodTemplate($function, $templateName) && isset($classTemplates[$templateName]);
         $targetObj = $isClassLevelTemplate ? $thisObj : null;
 
-        $redact = $isSensitive || Config::isRedactValuesEnabled();
-
         if (! TemplateManager::isBound($function, $targetObj, $templateName)) {
             if (! \is_string($val) || ! ClassNameValidator::isValidClassString($val)) {
                 $redact = $isSensitive || Config::isRedactValuesEnabled();

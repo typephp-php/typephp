@@ -58,11 +58,33 @@ final class CallableWrapper
 
     private const OP_ARRAY_KEY = 7;
 
-    private const OP_CLASS = 8;
+    private const OP_NON_NEGATIVE_INT = 8;
 
-    private const OP_GENERIC_1 = 9;
+    private const OP_POSITIVE_INT = 9;
 
-    private const OP_GENERIC_2 = 10;
+    private const OP_NON_EMPTY_STRING = 10;
+
+    private const OP_CLASS = 11;
+
+    private const OP_GENERIC_1 = 12;
+
+    private const OP_GENERIC_2 = 13;
+
+    private const OP_MASK = 14;
+
+    private const BIT_INT = 1;
+
+    private const BIT_STRING = 2;
+
+    private const BIT_BOOL = 4;
+
+    private const BIT_FLOAT = 8;
+
+    private const BIT_OBJECT = 16;
+
+    private const BIT_NULL = 32;
+
+    private const BIT_ARRAY = 64;
 
     /**
      * Cache for monomorphized callable AST nodes by function, parameter name, and argument signature:
@@ -208,7 +230,7 @@ final class CallableWrapper
     }
 
     /**
-     * @return array{0: int, 1: string|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null}
+     * @return array{0: int, 1: string|int|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null}
      */
     private static function compileFastCallableOp(TypeNode $typeNode): array
     {
@@ -222,6 +244,9 @@ final class CallableWrapper
                 'array' => self::OP_ARRAY,
                 'object' => self::OP_OBJECT,
                 'array-key' => self::OP_ARRAY_KEY,
+                'non-negative-int', 'unsigned-int' => self::OP_NON_NEGATIVE_INT,
+                'positive-int' => self::OP_POSITIVE_INT,
+                'non-empty-string' => self::OP_NON_EMPTY_STRING,
                 default => self::OP_FALLBACK,
             };
 
@@ -238,6 +263,39 @@ final class CallableWrapper
             }
 
             return [self::OP_FALLBACK, null];
+        }
+
+        if ($typeNode instanceof UnionTypeNode) {
+            $mask = 0;
+            foreach ($typeNode->types as $member) {
+                if (! ($member instanceof IdentifierTypeNode)) {
+                    return [self::OP_FALLBACK, null];
+                }
+
+                $bit = match (strtolower($member->name)) {
+                    'int', 'integer' => self::BIT_INT,
+                    'string' => self::BIT_STRING,
+                    'bool', 'boolean' => self::BIT_BOOL,
+                    'float', 'double' => self::BIT_FLOAT,
+                    'object' => self::BIT_OBJECT,
+                    'null' => self::BIT_NULL,
+                    'array' => self::BIT_ARRAY,
+                    'array-key' => self::BIT_INT | self::BIT_STRING,
+                    default => 0,
+                };
+
+                if ($bit === 0) {
+                    return [self::OP_FALLBACK, null];
+                }
+
+                $mask |= $bit;
+            }
+
+            if ($mask === (self::BIT_INT | self::BIT_STRING)) {
+                return [self::OP_ARRAY_KEY, null];
+            }
+
+            return $mask !== 0 ? [self::OP_MASK, $mask] : [self::OP_FALLBACK, null];
         }
 
         if ($typeNode instanceof GenericTypeNode) {
@@ -440,16 +498,16 @@ final class CallableWrapper
                         return $callable instanceof Closure ? $callable : $callable(...);
                     }
 
-                    // Fast specialized closure for 2-param (Generic2, int) callbacks with void/mixed return (e.g. MapEntrySet::map)
+                    // Fast specialized closure for 2-param (Generic2, int|non-negative-int|array-key|mask) callbacks
                     if (
                         \count($paramChecks) === 2
                         && $paramChecks[0][0] === 0
                         && $paramChecks[1][0] === 1
                         && $paramChecks[0][3] === self::OP_GENERIC_2
-                        && $paramChecks[1][3] === self::OP_INT
+                        && ($paramChecks[1][3] === self::OP_INT || $paramChecks[1][3] === self::OP_NON_NEGATIVE_INT || $paramChecks[1][3] === self::OP_ARRAY_KEY || $paramChecks[1][3] === self::OP_MASK)
                         && \is_array($paramChecks[0][4])
                         && isset($paramChecks[0][4][3], $paramChecks[0][4][4])
-                        && $isVoidOrMixedReturn
+                        && ($isVoidOrMixedReturn || $retOp === self::OP_BOOL || $retOp === self::OP_INT || $retOp === self::OP_STRING)
                         && ! $retIsCallable
                     ) {
                         $gClass = $paramChecks[0][4][0];
@@ -457,13 +515,26 @@ final class CallableWrapper
                         $e0 = $paramChecks[0][4][2];
                         $k1 = $paramChecks[0][4][3];
                         $e1 = $paramChecks[0][4][4];
+                        $p1Op = $paramChecks[1][3];
+                        $p1Mask = \is_int($paramChecks[1][4]) ? $paramChecks[1][4] : 0;
 
-                        return function (...$args) use ($callable, $typeNode, $registry, $prefix, $gClass, $k0, $e0, $k1, $e1) {
+                        return function (...$args) use ($callable, $typeNode, $retType, $isVoidOrMixedReturn, $retOp, $registry, $prefix, $gClass, $k0, $e0, $k1, $e1, $p1Op, $p1Mask) {
                             if (\count($args) === 2 && isset($args[0], $args[1])) {
                                 $a0 = $args[0];
                                 $a1 = $args[1];
+                                $p1Ok = match ($p1Op) {
+                                    self::OP_INT => \is_int($a1),
+                                    self::OP_NON_NEGATIVE_INT => \is_int($a1) && $a1 >= 0,
+                                    self::OP_ARRAY_KEY => \is_int($a1) || \is_string($a1),
+                                    default => (\is_int($a1) && ($p1Mask & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
+                                        || (\is_string($a1) && ($p1Mask & self::BIT_STRING) !== 0)
+                                        || (\is_object($a1) && ($p1Mask & self::BIT_OBJECT) !== 0)
+                                        || (\is_bool($a1) && ($p1Mask & self::BIT_BOOL) !== 0)
+                                        || (\is_float($a1) && ($p1Mask & self::BIT_FLOAT) !== 0)
+                                        || (\is_array($a1) && ($p1Mask & self::BIT_ARRAY) !== 0), // self::OP_MASK
+                                };
                                 if (
-                                    \is_int($a1)
+                                    $p1Ok
                                     && \is_object($a0)
                                     && ($a0 instanceof $gClass)
                                     && TemplateManager::$instanceTemplateBindings !== null
@@ -475,39 +546,84 @@ final class CallableWrapper
                                     && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$a0]))
                                 ) {
                                     try {
-                                        return $callable($a0, $a1);
+                                        $result = $callable($a0, $a1);
                                     } catch (TypeError $e) {
                                         throw ErrorFactory::prepareException($e);
                                     }
+
+                                    if ($isVoidOrMixedReturn) {
+                                        return $result;
+                                    }
+
+                                    $retOk = match ($retOp) {
+                                        self::OP_BOOL => \is_bool($result),
+                                        self::OP_INT => \is_int($result),
+                                        default => \is_string($result), // self::OP_STRING
+                                    };
+
+                                    if (! $retOk) {
+                                        $err = $registry->validate($result, $retType, '');
+                                        if ($err !== null && ! CallerBoundaryResolver::shouldBypassCallback($callable, $prefix) && ! IgnoreManager::isCallerIgnored()) {
+                                            $fullErr = ErrorFactory::createError("$prefix return value" . $err->getMessage());
+                                            $handled = ViolationCollector::handle($fullErr, 'callback', $result);
+                                            if ($handled instanceof ErrorMessage) {
+                                                throw ErrorFactory::prepareException(new TypePHPTypeError($fullErr->getMessage()));
+                                            }
+                                        }
+                                    }
+
+                                    return $result;
                                 }
                             }
 
                             self::validateCallbackArguments($typeNode, $args, $prefix, $registry, $callable);
 
                             try {
-                                return $callable(...$args);
+                                $result = $callable(...$args);
                             } catch (TypeError $e) {
                                 throw ErrorFactory::prepareException($e);
                             }
+
+                            if (! $isVoidOrMixedReturn) {
+                                $retOk = match ($retOp) {
+                                    self::OP_BOOL => \is_bool($result),
+                                    self::OP_INT => \is_int($result),
+                                    default => \is_string($result), // self::OP_STRING
+                                };
+
+                                if (! $retOk) {
+                                    $err = $registry->validate($result, $retType, '');
+                                    if ($err !== null && ! CallerBoundaryResolver::shouldBypassCallback($callable, $prefix) && ! IgnoreManager::isCallerIgnored()) {
+                                        $fullErr = ErrorFactory::createError("$prefix return value" . $err->getMessage());
+                                        $handled = ViolationCollector::handle($fullErr, 'callback', $result);
+                                        if ($handled instanceof ErrorMessage) {
+                                            throw ErrorFactory::prepareException(new TypePHPTypeError($fullErr->getMessage()));
+                                        }
+                                    }
+                                }
+                            }
+
+                            return $result;
                         };
                     }
 
-                    // Fast specialized closure for 2-param scalar/class callbacks with void/mixed/bool return (e.g. filter/map/forEach)
+                    // Fast specialized closure for 2-param scalar/class callbacks with void/mixed/bool/int/string return
                     if (
                         \count($paramChecks) === 2
                         && $paramChecks[0][0] === 0
                         && $paramChecks[1][0] === 1
                         && $paramChecks[0][3] >= self::OP_INT
                         && $paramChecks[0][3] <= self::OP_CLASS
-                        && ($paramChecks[1][3] === self::OP_INT || $paramChecks[1][3] === self::OP_STRING)
-                        && ($isVoidOrMixedReturn || $retOp === self::OP_BOOL)
+                        && ($paramChecks[1][3] === self::OP_INT || $paramChecks[1][3] === self::OP_NON_NEGATIVE_INT || $paramChecks[1][3] === self::OP_ARRAY_KEY || $paramChecks[1][3] === self::OP_STRING || $paramChecks[1][3] === self::OP_MASK)
+                        && ($isVoidOrMixedReturn || $retOp === self::OP_BOOL || $retOp === self::OP_INT || $retOp === self::OP_STRING)
                         && ! $retIsCallable
                     ) {
                         $p0Op = $paramChecks[0][3];
                         $p0Extra = \is_string($paramChecks[0][4]) ? $paramChecks[0][4] : null;
-                        $p1IsInt = $paramChecks[1][3] === self::OP_INT;
+                        $p1Op = $paramChecks[1][3];
+                        $p1Mask = \is_int($paramChecks[1][4]) ? $paramChecks[1][4] : 0;
 
-                        return function (...$args) use ($callable, $typeNode, $retType, $isVoidOrMixedReturn, $p0Op, $p0Extra, $p1IsInt, $registry, $prefix) {
+                        return function (...$args) use ($callable, $typeNode, $retType, $isVoidOrMixedReturn, $retOp, $p0Op, $p0Extra, $p1Op, $p1Mask, $registry, $prefix) {
                             if (\count($args) === 2 && isset($args[0], $args[1])) {
                                 $a0 = $args[0];
                                 $a1 = $args[1];
@@ -519,9 +635,23 @@ final class CallableWrapper
                                     self::OP_ARRAY => \is_array($a0),
                                     self::OP_OBJECT => \is_object($a0),
                                     self::OP_ARRAY_KEY => \is_int($a0) || \is_string($a0),
+                                    self::OP_NON_NEGATIVE_INT => \is_int($a0) && $a0 >= 0,
+                                    self::OP_POSITIVE_INT => \is_int($a0) && $a0 > 0,
+                                    self::OP_NON_EMPTY_STRING => \is_string($a0) && $a0 !== '',
                                     default => \is_object($a0) && $p0Extra !== null && ($a0 instanceof $p0Extra), // self::OP_CLASS
                                 };
-                                $p1Ok = $p1IsInt ? \is_int($a1) : \is_string($a1);
+                                $p1Ok = match ($p1Op) {
+                                    self::OP_INT => \is_int($a1),
+                                    self::OP_NON_NEGATIVE_INT => \is_int($a1) && $a1 >= 0,
+                                    self::OP_ARRAY_KEY => \is_int($a1) || \is_string($a1),
+                                    self::OP_STRING => \is_string($a1),
+                                    default => (\is_int($a1) && ($p1Mask & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
+                                        || (\is_string($a1) && ($p1Mask & self::BIT_STRING) !== 0)
+                                        || (\is_object($a1) && ($p1Mask & self::BIT_OBJECT) !== 0)
+                                        || (\is_bool($a1) && ($p1Mask & self::BIT_BOOL) !== 0)
+                                        || (\is_float($a1) && ($p1Mask & self::BIT_FLOAT) !== 0)
+                                        || (\is_array($a1) && ($p1Mask & self::BIT_ARRAY) !== 0), // self::OP_MASK
+                                };
 
                                 if ($p0Ok && $p1Ok) {
                                     try {
@@ -530,7 +660,17 @@ final class CallableWrapper
                                         throw ErrorFactory::prepareException($e);
                                     }
 
-                                    if ($isVoidOrMixedReturn || \is_bool($result)) {
+                                    if ($isVoidOrMixedReturn) {
+                                        return $result;
+                                    }
+
+                                    $retOk = match ($retOp) {
+                                        self::OP_BOOL => \is_bool($result),
+                                        self::OP_INT => \is_int($result),
+                                        default => \is_string($result), // self::OP_STRING
+                                    };
+
+                                    if ($retOk) {
                                         return $result;
                                     }
 
@@ -555,13 +695,21 @@ final class CallableWrapper
                                 throw ErrorFactory::prepareException($e);
                             }
 
-                            if (! $isVoidOrMixedReturn && ! \is_bool($result)) {
-                                $err = $registry->validate($result, $retType, '');
-                                if ($err !== null && ! CallerBoundaryResolver::shouldBypassCallback($callable, $prefix) && ! IgnoreManager::isCallerIgnored()) {
-                                    $fullErr = ErrorFactory::createError("$prefix return value" . $err->getMessage());
-                                    $handled = ViolationCollector::handle($fullErr, 'callback', $result);
-                                    if ($handled instanceof ErrorMessage) {
-                                        throw ErrorFactory::prepareException(new TypePHPTypeError($fullErr->getMessage()));
+                            if (! $isVoidOrMixedReturn) {
+                                $retOk = match ($retOp) {
+                                    self::OP_BOOL => \is_bool($result),
+                                    self::OP_INT => \is_int($result),
+                                    default => \is_string($result), // self::OP_STRING
+                                };
+
+                                if (! $retOk) {
+                                    $err = $registry->validate($result, $retType, '');
+                                    if ($err !== null && ! CallerBoundaryResolver::shouldBypassCallback($callable, $prefix) && ! IgnoreManager::isCallerIgnored()) {
+                                        $fullErr = ErrorFactory::createError("$prefix return value" . $err->getMessage());
+                                        $handled = ViolationCollector::handle($fullErr, 'callback', $result);
+                                        if ($handled instanceof ErrorMessage) {
+                                            throw ErrorFactory::prepareException(new TypePHPTypeError($fullErr->getMessage()));
+                                        }
                                     }
                                 }
                             }
@@ -589,7 +737,19 @@ final class CallableWrapper
                                             self::OP_ARRAY => \is_array($argVal),
                                             self::OP_OBJECT => \is_object($argVal),
                                             self::OP_ARRAY_KEY => \is_int($argVal) || \is_string($argVal),
+                                            self::OP_NON_NEGATIVE_INT => \is_int($argVal) && $argVal >= 0,
+                                            self::OP_POSITIVE_INT => \is_int($argVal) && $argVal > 0,
+                                            self::OP_NON_EMPTY_STRING => \is_string($argVal) && $argVal !== '',
                                             self::OP_CLASS => \is_object($argVal) && \is_string($pExtra) && ($argVal instanceof $pExtra),
+                                            self::OP_MASK => \is_int($pExtra) && (
+                                                (\is_string($argVal) && ($pExtra & self::BIT_STRING) !== 0)
+                                                || (\is_int($argVal) && ($pExtra & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
+                                                || (\is_object($argVal) && ($pExtra & self::BIT_OBJECT) !== 0)
+                                                || (\is_bool($argVal) && ($pExtra & self::BIT_BOOL) !== 0)
+                                                || (\is_float($argVal) && ($pExtra & self::BIT_FLOAT) !== 0)
+                                                || ($argVal === null && ($pExtra & self::BIT_NULL) !== 0)
+                                                || (\is_array($argVal) && ($pExtra & self::BIT_ARRAY) !== 0)
+                                            ),
                                             self::OP_GENERIC_1 => \is_object($argVal)
                                                 && \is_array($pExtra)
                                                 && ($argVal instanceof $pExtra[0])
@@ -649,7 +809,19 @@ final class CallableWrapper
                                 self::OP_ARRAY => \is_array($result),
                                 self::OP_OBJECT => \is_object($result),
                                 self::OP_ARRAY_KEY => \is_int($result) || \is_string($result),
+                                self::OP_NON_NEGATIVE_INT => \is_int($result) && $result >= 0,
+                                self::OP_POSITIVE_INT => \is_int($result) && $result > 0,
+                                self::OP_NON_EMPTY_STRING => \is_string($result) && $result !== '',
                                 self::OP_CLASS => \is_object($result) && \is_string($retExtra) && ($result instanceof $retExtra),
+                                self::OP_MASK => \is_int($retExtra) && (
+                                    (\is_string($result) && ($retExtra & self::BIT_STRING) !== 0)
+                                    || (\is_int($result) && ($retExtra & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
+                                    || (\is_object($result) && ($retExtra & self::BIT_OBJECT) !== 0)
+                                    || (\is_bool($result) && ($retExtra & self::BIT_BOOL) !== 0)
+                                    || (\is_float($result) && ($retExtra & self::BIT_FLOAT) !== 0)
+                                    || ($result === null && ($retExtra & self::BIT_NULL) !== 0)
+                                    || (\is_array($result) && ($retExtra & self::BIT_ARRAY) !== 0)
+                                ),
                                 self::OP_GENERIC_1 => \is_object($result)
                                     && \is_array($retExtra)
                                     && ($result instanceof $retExtra[0])

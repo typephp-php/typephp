@@ -337,7 +337,7 @@ final class MemberAssignChecker
             return null;
         }
 
-        if (Config::isEliminateStaticallyProvenChecksEnabled()) {
+        if (RuntimeTypeChecker::$eliminateStaticallyProvenChecks) {
             $propPlan = (isset(self::$propertyMutationPlanCache[$className]) && \array_key_exists($propName, self::$propertyMutationPlanCache[$className]))
                 ? self::$propertyMutationPlanCache[$className][$propName]
                 : self::buildPropertyMutationPlan($className, $propName);

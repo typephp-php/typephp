@@ -39,6 +39,38 @@ use TypePHP\Internal\Validator\TypeValidatorRegistry;
  */
 final class IterableWrapper
 {
+    private const OP_NONE = 0;
+
+    private const OP_INT = 1;
+
+    private const OP_STRING = 2;
+
+    private const OP_BOOL = 3;
+
+    private const OP_FLOAT = 4;
+
+    private const OP_NON_NEGATIVE_INT = 5;
+
+    private const OP_POSITIVE_INT = 6;
+
+    private const OP_NON_EMPTY_STRING = 7;
+
+    private const OP_ARRAY_KEY = 8;
+
+    private const OP_ARRAY = 9;
+
+    private const OP_OBJECT = 10;
+
+    private const OP_CLASS = 11;
+
+    private const OP_MASK = 12;
+
+    private const OP_GENERIC_1 = 13;
+
+    private const OP_GENERIC_2 = 14;
+
+    private const OP_FALLBACK = 15;
+
     private const BIT_INT = 1;
 
     private const BIT_STRING = 2;
@@ -161,12 +193,16 @@ final class IterableWrapper
         }
 
         $typeCheckCallback = self::createValidationCallback($registry, $keyTypeNode, $itemTypeNode, $prefix, $function);
+        [$keyOp, $keyExtra] = self::compileFastOp($keyTypeNode, true);
+        [$valOp, $valExtra] = $keyTypeNode instanceof TemplateDeclarationTypeNode
+            ? [self::OP_FALLBACK, null]
+            : self::compileFastOp($itemTypeNode, false);
 
         if (! ($iterable instanceof Generator)) {
-            return new IteratorProxy($iterable, $typeCheckCallback);
+            return new IteratorProxy($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra);
         }
 
-        return self::wrapGenerator($iterable, $typeCheckCallback);
+        return self::wrapGenerator($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra);
     }
 
     /**
@@ -197,18 +233,20 @@ final class IterableWrapper
 
         $prefix = ($paramName === 'return') ? "$function(): Return iterator" : "$function(): Iterator \$$paramName";
         $typeCheckCallback = self::createValidationCallback($registry, $keyTypeNode, $itemTypeNode, $prefix, $function);
+        [$keyOp, $keyExtra] = self::compileFastOp($keyTypeNode, true);
+        [$valOp, $valExtra] = $keyTypeNode instanceof TemplateDeclarationTypeNode
+            ? [self::OP_FALLBACK, null]
+            : self::compileFastOp($itemTypeNode, false);
 
         if (\is_array($iterable)) {
-            return self::wrapGenerator((function () use ($iterable) {
-                yield from $iterable;
-            })(), $typeCheckCallback);
+            return self::wrapGenerator($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra);
         }
 
         if (! ($iterable instanceof Generator)) {
-            return new IteratorProxy($iterable, $typeCheckCallback);
+            return new IteratorProxy($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra);
         }
 
-        return self::wrapGenerator($iterable, $typeCheckCallback);
+        return self::wrapGenerator($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra);
     }
 
     /**
@@ -420,6 +458,67 @@ final class IterableWrapper
         return [$keyTypeNode, $itemTypeNode];
     }
 
+    /**
+     * Compiles a key or value TypeNode into an integer opcode and auxiliary payload
+     * synchronized with IteratorProxy::OP_*.
+     *
+     * @return array{0: int, 1: string|int|array<int, string>|null}
+     */
+    private static function compileFastOp(?TypeNode $typeNode, bool $isKey): array
+    {
+        if ($typeNode === null) {
+            return [self::OP_NONE, null];
+        }
+
+        if ($typeNode instanceof TemplateDeclarationTypeNode) {
+            return [self::OP_FALLBACK, null];
+        }
+
+        if ($typeNode instanceof IdentifierTypeNode) {
+            $name = $typeNode->name;
+            $lower = strtolower($name);
+            if ($lower === 'mixed' || ($isKey && $lower === 'array-key')) {
+                return [self::OP_NONE, null];
+            }
+
+            return match ($lower) {
+                'int', 'integer' => [self::OP_INT, null],
+                'string' => [self::OP_STRING, null],
+                'bool', 'boolean' => [self::OP_BOOL, null],
+                'float', 'double' => [self::OP_FLOAT, null],
+                'non-negative-int', 'unsigned-int' => [self::OP_NON_NEGATIVE_INT, null],
+                'positive-int' => [self::OP_POSITIVE_INT, null],
+                'non-empty-string' => [self::OP_NON_EMPTY_STRING, null],
+                'array-key' => [self::OP_ARRAY_KEY, null],
+                'array' => [self::OP_ARRAY, null],
+                'object' => [self::OP_OBJECT, null],
+                default => (
+                    $typeNode->getAttribute('typephp_recursive_alias') === null
+                    && ! SpecialTypeResolver::isBuiltInTypeKeyword($name)
+                    && \TypePHP\Internal\Util\ClassNameValidator::isValid($name)
+                ) ? [self::OP_CLASS, $name] : [self::OP_FALLBACK, null],
+            };
+        }
+
+        if ($typeNode instanceof UnionTypeNode) {
+            $mask = self::compilePrimitiveUnionMask($typeNode);
+            if ($mask === (self::BIT_INT | self::BIT_STRING)) {
+                return $isKey ? [self::OP_NONE, null] : [self::OP_ARRAY_KEY, null];
+            }
+
+            return $mask !== 0 ? [self::OP_MASK, $mask] : [self::OP_FALLBACK, null];
+        }
+
+        if ($typeNode instanceof GenericTypeNode) {
+            $spec = TemplateManager::getFastGenericSpec($typeNode);
+            if ($spec !== null) {
+                return [\count($spec) === 3 ? self::OP_GENERIC_1 : self::OP_GENERIC_2, $spec];
+            }
+        }
+
+        return [self::OP_FALLBACK, null];
+    }
+
     private static function compilePrimitiveUnionMask(?TypeNode $node): int
     {
         if (! ($node instanceof UnionTypeNode)) {
@@ -530,6 +629,9 @@ final class IterableWrapper
                     : match ($keyName) {
                         'int', 'integer' => \is_int($key),
                         'string' => \is_string($key),
+                        'non-negative-int', 'unsigned-int' => \is_int($key) && $key >= 0,
+                        'positive-int' => \is_int($key) && $key > 0,
+                        'non-empty-string' => \is_string($key) && $key !== '',
                         default => false,
                     };
 
@@ -578,6 +680,9 @@ final class IterableWrapper
                         'string' => \is_string($value),
                         'bool', 'boolean' => \is_bool($value),
                         'float', 'double' => \is_float($value) || \is_int($value),
+                        'non-negative-int', 'unsigned-int' => \is_int($value) && $value >= 0,
+                        'positive-int' => \is_int($value) && $value > 0,
+                        'non-empty-string' => \is_string($value) && $value !== '',
                         'array' => \is_array($value),
                         'object' => \is_object($value),
                         default => false,
@@ -611,16 +716,107 @@ final class IterableWrapper
      *
      * @param iterable<mixed, mixed> $iterable
      * @param \Closure(mixed, mixed): void $typeCheckCallback
+     * @param string|int|array<int, string>|null $keyExtra
+     * @param string|int|array<int, string>|null $valExtra
      *
      * @return Generator<mixed, mixed>
      */
-    private static function wrapGenerator(iterable $iterable, \Closure $typeCheckCallback): Generator
-    {
+    private static function wrapGenerator(
+        iterable $iterable,
+        \Closure $typeCheckCallback,
+        int $keyOp = self::OP_FALLBACK,
+        string|int|array|null $keyExtra = null,
+        int $valOp = self::OP_FALLBACK,
+        string|int|array|null $valExtra = null,
+    ): Generator {
         if ($iterable instanceof Generator) {
             while ($iterable->valid()) {
                 $key = $iterable->key();
                 $value = $iterable->current();
-                $typeCheckCallback($key, $value);
+                $keyOk = ($keyOp === self::OP_NONE) || ($key === null && $keyOp !== self::OP_FALLBACK) || match ($keyOp) {
+                    self::OP_INT => \is_int($key),
+                    self::OP_STRING => \is_string($key),
+                    self::OP_NON_NEGATIVE_INT => \is_int($key) && $key >= 0,
+                    self::OP_POSITIVE_INT => \is_int($key) && $key > 0,
+                    self::OP_NON_EMPTY_STRING => \is_string($key) && $key !== '',
+                    self::OP_ARRAY_KEY => \is_int($key) || \is_string($key),
+                    self::OP_BOOL => \is_bool($key),
+                    self::OP_FLOAT => \is_float($key) || \is_int($key),
+                    self::OP_OBJECT => \is_object($key),
+                    self::OP_CLASS => \is_object($key) && \is_string($keyExtra) && ($key instanceof $keyExtra),
+                    self::OP_MASK => \is_int($keyExtra) && (
+                        (\is_string($key) && ($keyExtra & self::BIT_STRING) !== 0)
+                        || (\is_int($key) && ($keyExtra & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
+                        || (\is_object($key) && ($keyExtra & self::BIT_OBJECT) !== 0)
+                        || (\is_bool($key) && ($keyExtra & self::BIT_BOOL) !== 0)
+                        || (\is_float($key) && ($keyExtra & self::BIT_FLOAT) !== 0)
+                        || (\is_array($key) && ($keyExtra & self::BIT_ARRAY) !== 0)
+                    ),
+                    self::OP_GENERIC_1 => \is_object($key)
+                        && \is_array($keyExtra)
+                        && ($key instanceof $keyExtra[0])
+                        && TemplateManager::$instanceTemplateBindings !== null
+                        && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                        && ($b0 = $b[$keyExtra[1]] ?? null) instanceof IdentifierTypeNode
+                        && $b0->name === $keyExtra[2]
+                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                    self::OP_GENERIC_2 => \is_object($key)
+                        && \is_array($keyExtra)
+                        && ($key instanceof $keyExtra[0])
+                        && TemplateManager::$instanceTemplateBindings !== null
+                        && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                        && ($b0 = $b[$keyExtra[1]] ?? null) instanceof IdentifierTypeNode
+                        && $b0->name === $keyExtra[2]
+                        && ($b1 = $b[$keyExtra[3]] ?? null) instanceof IdentifierTypeNode
+                        && $b1->name === $keyExtra[4]
+                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                    default => false,
+                };
+                $valOk = $keyOk && match ($valOp) {
+                    self::OP_NONE => true,
+                    self::OP_STRING => \is_string($value),
+                    self::OP_INT => \is_int($value),
+                    self::OP_BOOL => \is_bool($value),
+                    self::OP_FLOAT => \is_float($value) || \is_int($value),
+                    self::OP_NON_NEGATIVE_INT => \is_int($value) && $value >= 0,
+                    self::OP_POSITIVE_INT => \is_int($value) && $value > 0,
+                    self::OP_NON_EMPTY_STRING => \is_string($value) && $value !== '',
+                    self::OP_ARRAY_KEY => \is_int($value) || \is_string($value),
+                    self::OP_ARRAY => \is_array($value),
+                    self::OP_OBJECT => \is_object($value),
+                    self::OP_CLASS => \is_object($value) && \is_string($valExtra) && ($value instanceof $valExtra),
+                    self::OP_MASK => \is_int($valExtra) && (
+                        (\is_string($value) && ($valExtra & self::BIT_STRING) !== 0)
+                        || (\is_int($value) && ($valExtra & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
+                        || (\is_object($value) && ($valExtra & self::BIT_OBJECT) !== 0)
+                        || (\is_bool($value) && ($valExtra & self::BIT_BOOL) !== 0)
+                        || (\is_float($value) && ($valExtra & self::BIT_FLOAT) !== 0)
+                        || ($value === null && ($valExtra & self::BIT_NULL) !== 0)
+                        || (\is_array($value) && ($valExtra & self::BIT_ARRAY) !== 0)
+                    ),
+                    self::OP_GENERIC_1 => \is_object($value)
+                        && \is_array($valExtra)
+                        && ($value instanceof $valExtra[0])
+                        && TemplateManager::$instanceTemplateBindings !== null
+                        && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                        && ($b0 = $b[$valExtra[1]] ?? null) instanceof IdentifierTypeNode
+                        && $b0->name === $valExtra[2]
+                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
+                    self::OP_GENERIC_2 => \is_object($value)
+                        && \is_array($valExtra)
+                        && ($value instanceof $valExtra[0])
+                        && TemplateManager::$instanceTemplateBindings !== null
+                        && ($b = TemplateManager::$instanceTemplateBindings[$value] ?? null) !== null
+                        && ($b0 = $b[$valExtra[1]] ?? null) instanceof IdentifierTypeNode
+                        && $b0->name === $valExtra[2]
+                        && ($b1 = $b[$valExtra[3]] ?? null) instanceof IdentifierTypeNode
+                        && $b1->name === $valExtra[4]
+                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$value])),
+                    default => false,
+                };
+                if (! $valOk) {
+                    $typeCheckCallback($key, $value);
+                }
                 yield $key => $value;
                 $iterable->next();
             }
