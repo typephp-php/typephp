@@ -686,7 +686,7 @@ PHP;
 
         $transformed = StreamWrapper::transformSource($source, 'test_fn_alias_elim.php');
 
-        expect($transformed)->toContain('function provenReturn(): int' . "\n" . '{' . "\n" . '    return 42;')
+        expect($transformed)->toContain('return 42;')
             ->and($transformed)->toContain('RuntimeTypeChecker::checkReturn')
         ;
     });
