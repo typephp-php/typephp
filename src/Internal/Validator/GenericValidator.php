@@ -633,12 +633,7 @@ final class GenericValidator implements TypeValidatorInterface
         $isComplexObjectGeneric = $plan['isComplexObjectGeneric'];
 
         if ($count > Config::HYBRID_SAMPLE_THRESHOLD && RuntimeTypeChecker::$arrayValidationHybrid) {
-            $keys = array_keys($value);
-            $sampleKeys = [$keys[0], $keys[$count - 1]];
-            $samplesToTake = min(3, $count - 2);
-            for ($i = 0; $i < $samplesToTake; $i++) {
-                $sampleKeys[] = $keys[mt_rand(1, $count - 2)];
-            }
+            $sampleKeys = self::pickHybridSampleKeys($value, $count);
 
             foreach ($sampleKeys as $k) {
                 if ($keyFast !== 3) {
@@ -1552,12 +1547,7 @@ final class GenericValidator implements TypeValidatorInterface
 
         $entries = $value;
         if ($count > Config::HYBRID_SAMPLE_THRESHOLD && RuntimeTypeChecker::$arrayValidationHybrid) {
-            $keys = array_keys($value);
-            $sampleKeys = [$keys[0], $keys[$count - 1]];
-            $samplesToTake = min(3, $count - 2);
-            for ($i = 0; $i < $samplesToTake; $i++) {
-                $sampleKeys[] = $keys[mt_rand(1, $count - 2)];
-            }
+            $sampleKeys = self::pickHybridSampleKeys($value, $count);
             $entries = [];
             foreach ($sampleKeys as $sk) {
                 $entries[$sk] = $value[$sk];
@@ -1648,12 +1638,7 @@ final class GenericValidator implements TypeValidatorInterface
 
         $entries = $value;
         if ($count > Config::HYBRID_SAMPLE_THRESHOLD && RuntimeTypeChecker::$arrayValidationHybrid) {
-            $keys = array_keys($value);
-            $sampleKeys = [$keys[0], $keys[$count - 1]];
-            $samplesToTake = min(3, $count - 2);
-            for ($i = 0; $i < $samplesToTake; $i++) {
-                $sampleKeys[] = $keys[mt_rand(1, $count - 2)];
-            }
+            $sampleKeys = self::pickHybridSampleKeys($value, $count);
             $entries = [];
             foreach ($sampleKeys as $sk) {
                 $entries[$sk] = $value[$sk];
@@ -1790,5 +1775,41 @@ final class GenericValidator implements TypeValidatorInterface
         }
 
         return $registry->validate($value, $resolvedValType, $valueContext, $isSensitive);
+    }
+
+    /**
+     * Picks boundary + 3 random sample keys in O(1)/zero-copy without allocating array_keys($value).
+     *
+     * @param non-empty-array<mixed> $value
+     *
+     * @return list<int|string>
+     */
+    private static function pickHybridSampleKeys(array $value, int $count): array
+    {
+        if (array_is_list($value)) {
+            return [
+                0,
+                $count - 1,
+                mt_rand(1, $count - 2),
+                mt_rand(1, $count - 2),
+                mt_rand(1, $count - 2),
+            ];
+        }
+
+        $sampleKeys = [];
+        $firstKey = array_key_first($value);
+        $lastKey = array_key_last($value);
+        if ($firstKey !== null) {
+            $sampleKeys[] = $firstKey;
+        }
+        if ($lastKey !== null) {
+            $sampleKeys[] = $lastKey;
+        }
+
+        foreach (array_rand($value, 3) as $rk) {
+            $sampleKeys[] = $rk;
+        }
+
+        return $sampleKeys;
     }
 }

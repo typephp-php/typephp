@@ -149,9 +149,10 @@ final class MemberAssignChecker
 
     /**
      * Fast packed per-instance contract cache for direct property-dim mutation fast-path in RuntimeTypeChecker:
-     * [$obj] => array{0: ?array<string, TypeNode>, 1: array<string, array{0: bool, 1: int, 2: string|int|null, 3: int, 4: string|int|null}>}
+     * [$obj] => array<string, array{0: bool, 1: int, 2: string|int|null, 3: int, 4: string|int|null}>
+     * Invalidated by TemplateManager whenever $instanceTemplateBindings[$obj] is modified.
      *
-     * @var WeakMap<object, array{0: ?array<string, TypeNode>, 1: array<string, array{0: bool, 1: int, 2: string|int|null, 3: int, 4: string|int|null}>}>|null
+     * @var WeakMap<object, array<string, array{0: bool, 1: int, 2: string|int|null, 3: int, 4: string|int|null}>>|null
      */
     public static ?WeakMap $fastObjectContractCache = null;
 
@@ -551,14 +552,9 @@ final class MemberAssignChecker
 
                 if ($contract !== null) {
                     self::$fastObjectContractCache ??= new WeakMap();
-                    $fastEntry = self::$fastObjectContractCache[$objectOrClass] ?? null;
-                    $packed = [$contract['isList'], $contract['keyOp'], $contract['keyExtra'], $contract['valOp'], $contract['valExtra']];
-                    if ($fastEntry === null || $fastEntry[0] !== $rawBindings) {
-                        self::$fastObjectContractCache[$objectOrClass] = [$rawBindings, [$propName => $packed]];
-                    } else {
-                        $fastEntry[1][$propName] = $packed;
-                        self::$fastObjectContractCache[$objectOrClass] = $fastEntry;
-                    }
+                    $fastEntry = self::$fastObjectContractCache[$objectOrClass] ?? [];
+                    $fastEntry[$propName] = [$contract['isList'], $contract['keyOp'], $contract['keyExtra'], $contract['valOp'], $contract['valExtra']];
+                    self::$fastObjectContractCache[$objectOrClass] = $fastEntry;
                 }
 
                 $key = $chain[0][1];
@@ -1323,6 +1319,10 @@ final class MemberAssignChecker
                 }
 
                 $mask |= $bit;
+            }
+
+            if ($mask === (self::BIT_INT | self::BIT_STRING)) {
+                return [self::OP_ARRAY_KEY, null];
             }
 
             return $mask !== 0 ? [self::OP_MASK, $mask] : [self::OP_FALLBACK, null];

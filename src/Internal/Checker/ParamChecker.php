@@ -2077,15 +2077,32 @@ final class ParamChecker
             return $arrVal;
         }
 
-        $keys = array_keys($arrVal);
-        $sampleKeys = [$keys[0], $keys[$count - 1]];
-        $samplesToTake = min(3, $count - 2);
-        for ($i = 0; $i < $samplesToTake; $i++) {
-            $sampleKeys[] = $keys[mt_rand(1, $count - 2)];
+        if (array_is_list($arrVal)) {
+            $lastIdx = $count - 1;
+            $samples = [
+                0 => $arrVal[0],
+                $lastIdx => $arrVal[$lastIdx],
+            ];
+            for ($i = 0; $i < 3; $i++) {
+                $idx = mt_rand(1, $count - 2);
+                $samples[$idx] = $arrVal[$idx];
+            }
+
+            return $samples;
         }
 
+        $firstKey = array_key_first($arrVal);
+        $lastKey = array_key_last($arrVal);
         $samples = [];
-        foreach ($sampleKeys as $k) {
+        if ($firstKey !== null) {
+            $samples[$firstKey] = $arrVal[$firstKey];
+        }
+        if ($lastKey !== null) {
+            $samples[$lastKey] = $arrVal[$lastKey];
+        }
+
+        $randKeys = array_rand($arrVal, 3);
+        foreach ($randKeys as $k) {
             $samples[$k] = $arrVal[$k];
         }
 

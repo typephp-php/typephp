@@ -31,6 +31,7 @@ use PHPStan\PhpDocParser\Ast\Type\ThisTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use PHPStan\PhpDocParser\Parser\TokenIterator;
+use TypePHP\Internal\Checker\MemberAssignChecker;
 use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
@@ -714,6 +715,22 @@ final class TemplateManager
     public static array $topCallThis = [];
 
     /**
+     * Cache for parsed and file-resolved TypeNodes in bindInstance():
+     * [$file][$typeString] => TypeNode|false.
+     *
+     * @var array<string, array<string, TypeNode|false>>
+     */
+    private static array $parsedBindInstanceTypeCache = [];
+
+    /**
+     * Cache for extractSingleGenericTypeString():
+     * [$typeString] => array{0: string, 1: string}|false.
+     *
+     * @var array<string, array{0: string, 1: string}|false>
+     */
+    private static array $singleGenericExtractCache = [];
+
+    /**
      * Resets all static generic template bindings, call stack frames, and method template caches.
      */
     public static function reset(): void
@@ -723,6 +740,9 @@ final class TemplateManager
         self::$propagatedBindingsCache = null;
         self::$refClassCache = [];
         self::$instanceTemplateBindings = null;
+        self::$parsedBindInstanceTypeCache = [];
+        self::$singleGenericExtractCache = [];
+        MemberAssignChecker::$fastObjectContractCache = null;
         self::$callStackBindings = [];
         self::$activeCallOrder = [];
         self::$classHierarchyTemplatesCache = [];
@@ -775,6 +795,13 @@ final class TemplateManager
         return $popped;
     }
 
+    private static function invalidateInstanceCaches(object $instance): void
+    {
+        if (MemberAssignChecker::$fastObjectContractCache !== null) {
+            unset(MemberAssignChecker::$fastObjectContractCache[$instance]);
+        }
+    }
+
     /**
      * Restores or clears instance template bindings in WeakMap.
      *
@@ -789,6 +816,7 @@ final class TemplateManager
         } else {
             self::$instanceTemplateBindings[$instance] = $bindings;
         }
+        self::invalidateInstanceCaches($instance);
     }
 
     public static function isFallbackBound(object $instance, string $templateName): bool
@@ -1181,6 +1209,7 @@ final class TemplateManager
             $sourceBindings = self::$instanceTemplateBindings[$source];
             $bindings = self::widenClonedBindingsFromActiveCall($target, $sourceBindings);
             self::$instanceTemplateBindings[$target] = $bindings;
+            self::invalidateInstanceCaches($target);
 
             if (self::$fallbackBoundTemplates !== null && isset(self::$fallbackBoundTemplates[$source])) {
                 $copiedFallbacks = [];
@@ -1619,6 +1648,7 @@ final class TemplateManager
             }
 
             self::$instanceTemplateBindings[$thisObj] = $bindings;
+            self::invalidateInstanceCaches($thisObj);
             self::clearFallbackBound($thisObj, $templateName);
         } else {
             if (! isset(self::$topCallFrame[$function])) {
@@ -1701,6 +1731,7 @@ final class TemplateManager
 
                 if ($defaultsApplied) {
                     self::$instanceTemplateBindings[$instance] = $currentInstBindings;
+                    self::invalidateInstanceCaches($instance);
                 }
             }
         }
@@ -2042,6 +2073,7 @@ final class TemplateManager
 
         if ($changed) {
             self::$instanceTemplateBindings[$instance] = $bindings;
+            self::invalidateInstanceCaches($instance);
         }
     }
 
@@ -2550,6 +2582,7 @@ final class TemplateManager
                     $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                     $bindings[$templateName] = $expectedTypeNode;
                     self::$instanceTemplateBindings[$instance] = $bindings;
+                    self::invalidateInstanceCaches($instance);
                     self::clearFallbackBound($instance, $templateName);
                 }
             } else {
@@ -2569,6 +2602,7 @@ final class TemplateManager
 
                     self::$instanceTemplateBindings ??= new WeakMap();
                     self::$instanceTemplateBindings[$instance] = $bindings;
+                    self::invalidateInstanceCaches($instance);
                     self::clearFallbackBound($instance, $templateName);
 
                     if ($isReturnContext && self::isGeneratorInferred($instance)) {
@@ -2604,6 +2638,7 @@ final class TemplateManager
 
                         self::$instanceTemplateBindings ??= new WeakMap();
                         self::$instanceTemplateBindings[$instance] = $bindings;
+                        self::invalidateInstanceCaches($instance);
                         self::clearFallbackBound($instance, $templateName);
 
                         return null;
@@ -2621,6 +2656,7 @@ final class TemplateManager
                         $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                         $bindings[$templateName] = $expectedTypeNode;
                         self::$instanceTemplateBindings[$instance] = $bindings;
+                        self::invalidateInstanceCaches($instance);
                         self::clearFallbackBound($instance, $templateName);
 
                         return null;
@@ -2677,6 +2713,7 @@ final class TemplateManager
             }
 
             $map[$instance] = $bindings;
+            self::invalidateInstanceCaches($instance);
         }
 
         return null;
@@ -2716,6 +2753,7 @@ final class TemplateManager
                         }
                     }
                     $map[$propVal] = $propBindings;
+                    self::invalidateInstanceCaches($propVal);
                 }
             }
         } catch (\Throwable $e) {
@@ -2859,6 +2897,7 @@ final class TemplateManager
         if ($existing === []) {
             if ($cachedBindings !== []) {
                 self::$instanceTemplateBindings[$instance] = $cachedBindings;
+                self::invalidateInstanceCaches($instance);
                 foreach ($inheritedFallbackKeys as $fbName => $_) {
                     self::markFallbackBound($instance, $fbName);
                 }
@@ -2901,6 +2940,7 @@ final class TemplateManager
         $merged = [...$existing, ...$specializedBindings];
         if ($merged !== [] && $merged !== $existing) {
             self::$instanceTemplateBindings[$instance] = $merged;
+            self::invalidateInstanceCaches($instance);
             foreach ($newFallbackKeys as $fbName => $_) {
                 self::markFallbackBound($instance, $fbName);
             }
@@ -4526,31 +4566,46 @@ final class TemplateManager
      */
     public static function bindInstance(object $instance, string $typeString, string $file = ''): object
     {
+        $cached = self::$parsedBindInstanceTypeCache[$file][$typeString] ?? null;
+
+        if ($cached === null) {
+            try {
+                [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
+                $tokens = new TokenIterator($lexer->tokenize($typeString));
+                $typeNode = $typeParser->parse($tokens);
+
+                if ($file !== '') {
+                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file);
+                }
+
+                while ($typeNode instanceof NullableTypeNode) {
+                    $typeNode = $typeNode->type;
+                }
+
+                $cached = self::$parsedBindInstanceTypeCache[$file][$typeString] = $typeNode;
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+                self::$parsedBindInstanceTypeCache[$file][$typeString] = false;
+
+                return $instance;
+            }
+        }
+
+        if ($cached === false) {
+            return $instance;
+        }
+
         try {
-            [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
-
-            $tokens = new TokenIterator($lexer->tokenize($typeString));
-            $typeNode = $typeParser->parse($tokens);
-
-            if ($file !== '') {
-                $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file);
-            }
-
-            while ($typeNode instanceof NullableTypeNode) {
-                $typeNode = $typeNode->type;
-            }
-
-            if ($typeNode instanceof GenericTypeNode) {
-                self::bindInstanceFromNode($instance, $typeNode, '', false, false, true);
-            } elseif ($typeNode instanceof UnionTypeNode || $typeNode instanceof IntersectionTypeNode) {
-                $matching = self::collectMatchingObjectGenericNodes($instance, $typeNode);
+            if ($cached instanceof GenericTypeNode) {
+                self::bindInstanceFromNode($instance, $cached, '', false, false, true);
+            } elseif ($cached instanceof UnionTypeNode || $cached instanceof IntersectionTypeNode) {
+                $matching = self::collectMatchingObjectGenericNodes($instance, $cached);
                 if (\count($matching) === 1) {
                     self::bindInstanceFromNode($instance, $matching[0], '', false, false, true);
                 }
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
-            // Silently ignore malformed docblock strings
         }
 
         return $instance;
@@ -4613,6 +4668,12 @@ final class TemplateManager
      */
     private static function extractSingleGenericTypeString(string $typeString): ?array
     {
+        if (isset(self::$singleGenericExtractCache[$typeString])) {
+            $cached = self::$singleGenericExtractCache[$typeString];
+
+            return $cached !== false ? $cached : null;
+        }
+
         try {
             [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
             $tokens = new TokenIterator($lexer->tokenize($typeString));
@@ -4622,11 +4683,13 @@ final class TemplateManager
             if (\count($candidates) === 1) {
                 $node = $candidates[0];
 
-                return [(string) $node, (string) $node->type];
+                return self::$singleGenericExtractCache[$typeString] = [(string) $node, (string) $node->type];
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
         }
+
+        self::$singleGenericExtractCache[$typeString] = false;
 
         return null;
     }
