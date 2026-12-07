@@ -13,6 +13,15 @@ body:
       required: true
 
   - type: input
+    id: version
+    attributes:
+      label: TypePHP version
+      description: Output of `composer show typephp/typephp`, or the version/branch you're using
+      placeholder: "1.0.0"
+    validations:
+      required: true
+
+  - type: input
     id: reproduction
     attributes:
       label: Code snippet that reproduces the problem
