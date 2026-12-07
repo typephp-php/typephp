@@ -208,7 +208,7 @@ final class ReturnChecker
             return $value;
         }
 
-        $allTemplates = [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
+        $allTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
 
         return self::evaluateReturn(
             $returnTypeNode,
@@ -268,7 +268,7 @@ final class ReturnChecker
             if ($allTemplates === []) {
                 $constructorTarget = $className . '::__construct';
                 $contract = DocblockParser::parse($constructorTarget);
-                $allTemplates = [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
+                $allTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
             }
 
             $boundTemplates = TemplateManager::getBoundTemplates('none', $thisObj, $allTemplates);
@@ -549,9 +549,23 @@ final class ReturnChecker
             }
         }
 
-        $preExistingBindings = null;
+        $needsFallbackMark = false;
+        $preRawBindings = null;
+        $preFallbacks = null;
+        $preExistingBindings = [];
         if (($fallbackMeta[0] === -1 || $fallbackMeta[1] !== []) && \is_object($value) && $resolvedType instanceof GenericTypeNode) {
-            $preExistingBindings = TemplateManager::getConcreteInstanceBindings($value);
+            $needsFallbackMark = true;
+            $preRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                : null;
+            if ($preRawBindings !== null) {
+                $preFallbacks = TemplateManager::$fallbackBoundTemplates !== null
+                    ? (TemplateManager::$fallbackBoundTemplates[$value] ?? null)
+                    : null;
+                $preExistingBindings = $preFallbacks !== null
+                    ? array_diff_key($preRawBindings, $preFallbacks)
+                    : $preRawBindings;
+            }
         }
 
         $err = $registry->validate($value, $resolvedType, 'Return value');
@@ -559,8 +573,13 @@ final class ReturnChecker
             return ErrorFactory::createError($function . '(): ' . $err->getMessage());
         }
 
-        if ($preExistingBindings !== null && \is_object($value) && $resolvedType instanceof GenericTypeNode) {
-            TemplateManager::markFallbackReturnBindings($value, $resolvedType, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+        if ($needsFallbackMark && \is_object($value) && $resolvedType instanceof GenericTypeNode) {
+            $postRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                : null;
+            if ($preFallbacks !== null || $postRawBindings !== $preRawBindings) {
+                TemplateManager::markFallbackReturnBindings($value, $resolvedType, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+            }
         }
 
         if ($resolvedType instanceof CallableTypeNode && CallableWrapper::isCallable($value)) {

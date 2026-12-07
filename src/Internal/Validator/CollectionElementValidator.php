@@ -245,11 +245,18 @@ final class CollectionElementValidator
             return null;
         }
 
-        $keys = array_keys($items);
-        $sampleKeys = [$keys[0], $keys[$count - 1]];
-        $samplesToTake = min(3, $count - 2);
-        for ($i = 0; $i < $samplesToTake; $i++) {
-            $sampleKeys[] = $keys[mt_rand(1, $count - 2)];
+        $firstKey = array_key_first($items);
+        $lastKey = array_key_last($items);
+        $randKeys = array_rand($items, 3);
+        $sampleKeys = [];
+        if ($firstKey !== null) {
+            $sampleKeys[] = $firstKey;
+        }
+        if ($lastKey !== null) {
+            $sampleKeys[] = $lastKey;
+        }
+        foreach ($randKeys as $rk) {
+            $sampleKeys[] = $rk;
         }
 
         foreach ($sampleKeys as $k) {

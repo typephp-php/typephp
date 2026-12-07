@@ -31,6 +31,8 @@ use PHPStan\PhpDocParser\Ast\Type\ThisTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use PHPStan\PhpDocParser\Parser\TokenIterator;
+use TypePHP\Internal\Checker\GeneratorChecker;
+use TypePHP\Internal\Checker\MemberAssignChecker;
 use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
@@ -87,7 +89,7 @@ final class TemplateManager
      *
      * @var WeakMap<object, array<string, true>>|null
      */
-    private static ?WeakMap $fallbackBoundTemplates = null;
+    public static ?WeakMap $fallbackBoundTemplates = null;
 
     /**
      * Memoized expansions of key-of<...> and value-of<...> GenericTypeNodes.
@@ -538,7 +540,7 @@ final class TemplateManager
      *
      * @var array<string, bool>
      */
-    private static array $generatorInferredCallFrames = [];
+    public static array $generatorInferredCallFrames = [];
 
     /**
      * Call stack frames storing $this objects per function or method call.
@@ -558,9 +560,16 @@ final class TemplateManager
      * Per-class propagation plan: non-static properties whose declared type is generic.
      * Holds reusable ReflectionProperty descriptors so propagation allocates nothing per instance.
      *
-     * @var array<string, list<array{prop: \ReflectionProperty, type: GenericTypeNode}>>
+     * @var array<string, list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool}>>
      */
     private static array $propagationPlanCache = [];
+
+    /**
+     * Fast O(1) cache of class names with empty propagation plans.
+     *
+     * @var array<string, true>
+     */
+    private static array $noPropagationClasses = [];
 
     /**
      * Compiled binding plan cache per non-relative GenericTypeNode.
@@ -575,6 +584,12 @@ final class TemplateManager
      *     normalizedTypeArgs: array<TypeNode>,
      *     hasPropagation: bool,
      *     allStaticValid: bool,
+     *     staticBindings: ?array<string, TypeNode>,
+     *     fastKind: int,
+     *     k0: string,
+     *     e0: string,
+     *     k1: string,
+     *     e1: string,
      *     items: list<array{
      *         index: int,
      *         name: string,
@@ -603,6 +618,12 @@ final class TemplateManager
      *     normalizedTypeArgs: array<TypeNode>,
      *     hasPropagation: bool,
      *     allStaticValid: bool,
+     *     staticBindings: ?array<string, TypeNode>,
+     *     fastKind: int,
+     *     k0: string,
+     *     e0: string,
+     *     k1: string,
+     *     e1: string,
      *     items: list<array{
      *         index: int,
      *         name: string,
@@ -654,6 +675,12 @@ final class TemplateManager
      *     normalizedTypeArgs: array<TypeNode>,
      *     hasPropagation: bool,
      *     allStaticValid: bool,
+     *     staticBindings: ?array<string, TypeNode>,
+     *     fastKind: int,
+     *     k0: string,
+     *     e0: string,
+     *     k1: string,
+     *     e1: string,
      *     items: list<array{
      *         index: int,
      *         name: string,
@@ -714,6 +741,37 @@ final class TemplateManager
     public static array $topCallThis = [];
 
     /**
+     * Cache for parsed and file-resolved TypeNodes in bindInstance():
+     * [$file][$typeString] => TypeNode|false.
+     *
+     * @var array<string, array<string, TypeNode|false>>
+     */
+    private static array $parsedBindInstanceTypeCache = [];
+
+    /**
+     * Cache for extractSingleGenericTypeString():
+     * [$typeString] => array{0: string, 1: string}|false.
+     *
+     * @var array<string, array{0: string, 1: string}|false>
+     */
+    private static array $singleGenericExtractCache = [];
+
+    /**
+     * Tracks instances whose inherited template mappings have already been resolved for their current bindings.
+     * Invalidated automatically whenever $instanceTemplateBindings[$instance] changes.
+     *
+     * @var WeakMap<object, true>|null
+     */
+    private static ?WeakMap $inheritedResolvedForInstance = null;
+
+    /**
+     * Memoized static class-level bindings (inherited + template defaults) per class name.
+     *
+     * @var array<string, array<string, TypeNode>>
+     */
+    private static array $classStaticBindingsCache = [];
+
+    /**
      * Resets all static generic template bindings, call stack frames, and method template caches.
      */
     public static function reset(): void
@@ -723,6 +781,12 @@ final class TemplateManager
         self::$propagatedBindingsCache = null;
         self::$refClassCache = [];
         self::$instanceTemplateBindings = null;
+        self::$parsedBindInstanceTypeCache = [];
+        self::$singleGenericExtractCache = [];
+        self::$inheritedResolvedForInstance = null;
+        self::$classStaticBindingsCache = [];
+        MemberAssignChecker::$fastObjectContractCache = null;
+        GeneratorChecker::$fastObjectYieldCache = null;
         self::$callStackBindings = [];
         self::$activeCallOrder = [];
         self::$classHierarchyTemplatesCache = [];
@@ -748,6 +812,7 @@ final class TemplateManager
         self::$callStackThis = [];
         self::$propagationStack = [];
         self::$propagationPlanCache = [];
+        self::$noPropagationClasses = [];
         self::$compiledNodeBindPlanCache = null;
         self::$compiledRelativeNodeBindPlanCache = null;
         self::$compiledUnionMembersCache = null;
@@ -775,6 +840,25 @@ final class TemplateManager
         return $popped;
     }
 
+    private static function invalidateInstanceCaches(object $instance): void
+    {
+        if (MemberAssignChecker::$fastObjectContractCache !== null) {
+            unset(MemberAssignChecker::$fastObjectContractCache[$instance]);
+        }
+
+        if (self::$inheritedResolvedForInstance !== null) {
+            unset(self::$inheritedResolvedForInstance[$instance]);
+        }
+
+        if (GeneratorChecker::$fastObjectYieldCache !== null) {
+            unset(GeneratorChecker::$fastObjectYieldCache[$instance]);
+        }
+
+        if (self::$propagatedBindingsCache !== null) {
+            unset(self::$propagatedBindingsCache[$instance]);
+        }
+    }
+
     /**
      * Restores or clears instance template bindings in WeakMap.
      *
@@ -789,6 +873,7 @@ final class TemplateManager
         } else {
             self::$instanceTemplateBindings[$instance] = $bindings;
         }
+        self::invalidateInstanceCaches($instance);
     }
 
     public static function isFallbackBound(object $instance, string $templateName): bool
@@ -1157,7 +1242,7 @@ final class TemplateManager
             self::$generatorInferredInstances[$instance] = true;
         }
 
-        if ($function !== '') {
+        if ($function !== '' && isset(self::$topCallFrame[$function])) {
             self::$generatorInferredCallFrames[$function] = true;
         }
     }
@@ -1181,6 +1266,7 @@ final class TemplateManager
             $sourceBindings = self::$instanceTemplateBindings[$source];
             $bindings = self::widenClonedBindingsFromActiveCall($target, $sourceBindings);
             self::$instanceTemplateBindings[$target] = $bindings;
+            self::invalidateInstanceCaches($target);
 
             if (self::$fallbackBoundTemplates !== null && isset(self::$fallbackBoundTemplates[$source])) {
                 $copiedFallbacks = [];
@@ -1299,6 +1385,10 @@ final class TemplateManager
      */
     public static function getClassStaticBindings(string $className): array
     {
+        if (isset(self::$classStaticBindingsCache[$className])) {
+            return self::$classStaticBindingsCache[$className];
+        }
+
         $bindings = self::getClassInheritedBindings($className);
 
         foreach (self::classTemplateDefaults($className) as $tName => $default) {
@@ -1307,7 +1397,7 @@ final class TemplateManager
             }
         }
 
-        return $bindings;
+        return self::$classStaticBindingsCache[$className] = $bindings;
     }
 
     /**
@@ -1372,6 +1462,10 @@ final class TemplateManager
 
     public static function hasInstanceBindings(object $instance): bool
     {
+        if (self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$instance])) {
+            return true;
+        }
+
         self::ensureInstanceInherited($instance);
 
         return self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$instance]);
@@ -1384,15 +1478,21 @@ final class TemplateManager
      */
     public static function getBoundTemplatesForInstance(object $instance): array
     {
-        self::ensureInstanceInherited($instance);
+        if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$instance])) {
+            self::ensureInstanceInherited($instance);
+        }
 
         $bindings = (self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$instance]))
             ? self::$instanceTemplateBindings[$instance]
             : [];
 
-        foreach (self::classTemplateDefaults($instance::class) as $tName => $default) {
-            if (! isset($bindings[$tName])) {
-                $bindings[$tName] = $default;
+        $className = $instance::class;
+        $defaults = self::$classTemplateDefaultsCache[$className] ?? self::classTemplateDefaults($className);
+        if ($defaults !== []) {
+            foreach ($defaults as $tName => $default) {
+                if (! isset($bindings[$tName])) {
+                    $bindings[$tName] = $default;
+                }
             }
         }
 
@@ -1527,13 +1627,19 @@ final class TemplateManager
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
 
         if ($thisObj !== null) {
-            self::ensureInstanceInherited($thisObj);
-
             if (self::isMethodTemplate($function, $templateName)) {
                 return false;
             }
 
-            $isCtor = str_ends_with(strtolower($function), '::__construct');
+            if (self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$thisObj][$templateName])) {
+                return true;
+            }
+
+            if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$thisObj])) {
+                self::ensureInstanceInherited($thisObj);
+            }
+
+            $isCtor = \strlen($function) > 13 && substr_compare($function, '::__construct', -13, 13, true) === 0;
             $instanceBindings = $isCtor
                 ? (self::$instanceTemplateBindings[$thisObj] ?? [])
                 : self::getBoundTemplatesForInstance($thisObj);
@@ -1570,13 +1676,19 @@ final class TemplateManager
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
 
         if ($thisObj !== null) {
-            self::ensureInstanceInherited($thisObj);
-
             if (self::isMethodTemplate($function, $templateName)) {
                 return null;
             }
 
-            $isCtor = str_ends_with(strtolower($function), '::__construct');
+            if (self::$instanceTemplateBindings !== null && isset(self::$instanceTemplateBindings[$thisObj][$templateName])) {
+                return self::$instanceTemplateBindings[$thisObj][$templateName];
+            }
+
+            if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$thisObj])) {
+                self::ensureInstanceInherited($thisObj);
+            }
+
+            $isCtor = \strlen($function) > 13 && substr_compare($function, '::__construct', -13, 13, true) === 0;
             $instanceBindings = $isCtor
                 ? (self::$instanceTemplateBindings[$thisObj] ?? [])
                 : self::getBoundTemplatesForInstance($thisObj);
@@ -1619,6 +1731,7 @@ final class TemplateManager
             }
 
             self::$instanceTemplateBindings[$thisObj] = $bindings;
+            self::invalidateInstanceCaches($thisObj);
             self::clearFallbackBound($thisObj, $templateName);
         } else {
             if (! isset(self::$topCallFrame[$function])) {
@@ -1629,6 +1742,44 @@ final class TemplateManager
                 self::$topCallFrame[$function][$templateName] = $inferredType;
             }
         }
+    }
+
+    /**
+     * Returns a compact tuple for non-propagating, 1- or 2-template concrete-identifier GenericTypeNodes
+     * eligible for zero-call inline validation:
+     * - 1 template: array{0: string, 1: string, 2: string} [className, t0Name, t0Ident]
+     * - 2 templates: array{0: string, 1: string, 2: string, 3: string, 4: string} [className, t0Name, t0Ident, t1Name, t1Ident]
+     *
+     * @return array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null
+     */
+    public static function getFastGenericSpec(GenericTypeNode $typeNode): ?array
+    {
+        self::$compiledNodeBindPlanCache ??= new WeakMap();
+        $plan = self::$compiledNodeBindPlanCache[$typeNode] ?? null;
+
+        if ($plan === null) {
+            $rawClass = (string) $typeNode->type;
+            if (isset(self::CONTEXT_SELF_REFERENCES[strtolower($rawClass)])) {
+                $plan = ['isRelative' => true];
+            } else {
+                $plan = self::compileGenericBindingPlan($typeNode, $rawClass);
+            }
+            self::$compiledNodeBindPlanCache[$typeNode] = $plan;
+        }
+
+        if ($plan['isRelative'] || $plan['skip'] || $plan['hasPropagation'] || ! $plan['allStaticValid']) {
+            return null;
+        }
+
+        if ($plan['fastKind'] === 1) {
+            return [$plan['className'], $plan['k0'], $plan['e0']];
+        }
+
+        if ($plan['fastKind'] === 2) {
+            return [$plan['className'], $plan['k0'], $plan['e0'], $plan['k1'], $plan['e1']];
+        }
+
+        return null;
     }
 
     /**
@@ -1643,6 +1794,29 @@ final class TemplateManager
         bool $refineOnly = false,
         bool $allowBoundSpecialization = false
     ): ?ErrorMessage {
+        if (! $forceBind && self::$instanceTemplateBindings !== null && self::$compiledNodeBindPlanCache !== null) {
+            $fastBindings = self::$instanceTemplateBindings[$instance] ?? null;
+            if ($fastBindings !== null) {
+                $fastPlan = self::$compiledNodeBindPlanCache[$typeNode] ?? null;
+                if ($fastPlan !== null && ! $fastPlan['isRelative'] && $fastPlan['fastKind'] > 0 && ($instance instanceof $fastPlan['className'])) {
+                    $fastHit = $fastPlan['fastKind'] === 1
+                        ? (($b0 = $fastBindings[$fastPlan['k0']] ?? null) instanceof IdentifierTypeNode && $b0->name === $fastPlan['e0'])
+                        : (($b0 = $fastBindings[$fastPlan['k0']] ?? null) instanceof IdentifierTypeNode && $b0->name === $fastPlan['e0']
+                            && ($b1 = $fastBindings[$fastPlan['k1']] ?? null) instanceof IdentifierTypeNode && $b1->name === $fastPlan['e1']);
+
+                    if (
+                        $fastHit
+                        && ($context === '' || self::$generatorInferredCallFrames === [])
+                        && (self::$fallbackBoundTemplates === null || ! isset(self::$fallbackBoundTemplates[$instance]))
+                    ) {
+                        self::ensurePropagatedFast($instance, $fastBindings);
+
+                        return null;
+                    }
+                }
+            }
+        }
+
         self::$compiledNodeBindPlanCache ??= new WeakMap();
         $plan = self::$compiledNodeBindPlanCache[$typeNode] ?? null;
 
@@ -1701,6 +1875,7 @@ final class TemplateManager
 
                 if ($defaultsApplied) {
                     self::$instanceTemplateBindings[$instance] = $currentInstBindings;
+                    self::invalidateInstanceCaches($instance);
                 }
             }
         }
@@ -1710,10 +1885,24 @@ final class TemplateManager
             : null;
 
         if (
+            $existingBindings === null
+            && $plan['staticBindings'] !== null
+            && ! $refineOnly
+            && isset(self::$noInheritedBindingsClasses[$actualClass])
+            && self::$generatorInferredCallFrames === []
+        ) {
+            self::$instanceTemplateBindings ??= new WeakMap();
+            self::$instanceTemplateBindings[$instance] = $plan['staticBindings'];
+            self::invalidateInstanceCaches($instance);
+            self::ensurePropagatedFast($instance, $plan['staticBindings']);
+
+            return null;
+        }
+
+        if (
             $existingBindings !== null
             && $plan['allStaticValid']
             && ! $forceBind
-            && ! $refineOnly
             && (self::$fallbackBoundTemplates === null || ! isset(self::$fallbackBoundTemplates[$instance]))
         ) {
             $allFastMatched = true;
@@ -1776,9 +1965,7 @@ final class TemplateManager
                     }
                 }
 
-                if ($plan['hasPropagation']) {
-                    self::propagateBindingsIfNeeded($instance, $existingBindings);
-                }
+                self::ensurePropagatedFast($instance, $existingBindings);
 
                 return null;
             }
@@ -1832,10 +2019,8 @@ final class TemplateManager
             // Silently ignore reflection or parsing errors
         }
 
-        if ($plan['hasPropagation']) {
-            $currentBindings = self::$instanceTemplateBindings[$instance] ?? [];
-            self::propagateBindingsIfNeeded($instance, $currentBindings);
-        }
+        $currentBindings = self::$instanceTemplateBindings[$instance] ?? [];
+        self::ensurePropagatedFast($instance, $currentBindings);
 
         return null;
     }
@@ -1854,6 +2039,12 @@ final class TemplateManager
      *     normalizedTypeArgs: array<TypeNode>,
      *     hasPropagation: bool,
      *     allStaticValid: bool,
+     *     staticBindings: ?array<string, TypeNode>,
+     *     fastKind: int,
+     *     k0: string,
+     *     e0: string,
+     *     k1: string,
+     *     e1: string,
      *     items: list<array{
      *         index: int,
      *         name: string,
@@ -1885,6 +2076,12 @@ final class TemplateManager
                 'normalizedTypeArgs' => [],
                 'hasPropagation' => false,
                 'allStaticValid' => false,
+                'staticBindings' => null,
+                'fastKind' => 0,
+                'k0' => '',
+                'e0' => '',
+                'k1' => '',
+                'e1' => '',
                 'items' => [],
             ];
         }
@@ -1964,6 +2161,46 @@ final class TemplateManager
                 ];
             }
 
+            $staticBindings = null;
+            if ($allStaticValid && $items !== []) {
+                $allConcrete = true;
+                $sb = [];
+                foreach ($items as $item) {
+                    if ($item['isWildcardOrMixed'] || $item['usageVariance'] === GenericTypeNode::VARIANCE_CONTRAVARIANT) {
+                        $allConcrete = false;
+
+                        break;
+                    }
+                    $sb[$item['name']] = $item['expected'];
+                }
+                if ($allConcrete) {
+                    $staticBindings = $sb;
+                }
+            }
+
+            $fastKind = 0;
+            $k0 = '';
+            $e0 = '';
+            $k1 = '';
+            $e1 = '';
+            $itemCount = \count($items);
+            if ($allStaticValid && $itemCount === 1 && ! $items[0]['isWildcardOrMixed'] && $items[0]['identName'] !== null) {
+                $fastKind = 1;
+                $k0 = $items[0]['name'];
+                $e0 = $items[0]['identName'];
+            } elseif (
+                $allStaticValid
+                && $itemCount === 2
+                && ! $items[0]['isWildcardOrMixed'] && $items[0]['identName'] !== null
+                && ! $items[1]['isWildcardOrMixed'] && $items[1]['identName'] !== null
+            ) {
+                $fastKind = 2;
+                $k0 = $items[0]['name'];
+                $e0 = $items[0]['identName'];
+                $k1 = $items[1]['name'];
+                $e1 = $items[1]['identName'];
+            }
+
             return self::$compiledBindPlanBySigCache[$className][$sigKey] = [
                 'isRelative' => false,
                 'skip' => false,
@@ -1974,6 +2211,12 @@ final class TemplateManager
                 'normalizedTypeArgs' => $normalizedTypeArgs,
                 'hasPropagation' => $hasPropagation,
                 'allStaticValid' => $allStaticValid,
+                'staticBindings' => $staticBindings,
+                'fastKind' => $fastKind,
+                'k0' => $k0,
+                'e0' => $e0,
+                'k1' => $k1,
+                'e1' => $e1,
                 'items' => $items,
             ];
         } catch (\Throwable $e) {
@@ -1989,6 +2232,12 @@ final class TemplateManager
                 'normalizedTypeArgs' => [],
                 'hasPropagation' => false,
                 'allStaticValid' => false,
+                'staticBindings' => null,
+                'fastKind' => 0,
+                'k0' => '',
+                'e0' => '',
+                'k1' => '',
+                'e1' => '',
                 'items' => [],
             ];
         }
@@ -2042,6 +2291,7 @@ final class TemplateManager
 
         if ($changed) {
             self::$instanceTemplateBindings[$instance] = $bindings;
+            self::invalidateInstanceCaches($instance);
         }
     }
 
@@ -2049,7 +2299,7 @@ final class TemplateManager
      * Builds the per-class propagation plan: non-static properties whose declared type is generic.
      * ReflectionProperty descriptors are reusable across instances, so propagation allocates nothing per instance.
      *
-     * @return list<array{prop: \ReflectionProperty, type: GenericTypeNode}>
+     * @return list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool}>
      */
     private static function propagationPlan(string $className): array
     {
@@ -2063,15 +2313,22 @@ final class TemplateManager
         if ($classTemplates !== []) {
             try {
                 /** @var class-string<object> $className */
-                $ref = new \ReflectionClass($className);
+                $ref = self::$refClassCache[$className] ??= new \ReflectionClass($className);
                 foreach ($ref->getProperties() as $prop) {
                     if ($prop->isStatic()) {
+                        continue;
+                    }
+                    if (\PHP_VERSION_ID >= 80400 && $prop->isVirtual()) {
                         continue;
                     }
 
                     $propType = DocblockParser::parseProperty($className, $prop->getName());
                     if ($propType instanceof GenericTypeNode && DocblockParser::typeReferencesTemplate($propType, $classTemplates)) {
-                        $plan[] = ['prop' => $prop, 'type' => $propType];
+                        $plan[] = [
+                            'prop' => $prop,
+                            'type' => $propType,
+                            'hasHooks' => \PHP_VERSION_ID >= 80400 && $prop->hasHooks(),
+                        ];
                     }
                 }
             } catch (\Throwable $e) {
@@ -2079,7 +2336,33 @@ final class TemplateManager
             }
         }
 
+        if ($plan === []) {
+            self::$noPropagationClasses[$className] = true;
+        }
+
         return self::$propagationPlanCache[$className] = $plan;
+    }
+
+    /**
+     * O(1) guard ensuring an instance has propagated its current bindings to generic properties.
+     *
+     * @param array<string, TypeNode> $bindings
+     */
+    public static function ensurePropagatedFast(object $instance, array $bindings): void
+    {
+        if ($bindings === [] || isset(self::$noPropagationClasses[$instance::class])) {
+            return;
+        }
+
+        if (
+            \TypePHP\Internal\RuntimeTypeChecker::$inlinePropertiesEnabled
+            && self::$propagatedBindingsCache !== null
+            && (self::$propagatedBindingsCache[$instance]['bindings'] ?? null) === $bindings
+        ) {
+            return;
+        }
+
+        self::propagateBindingsIfNeeded($instance, $bindings);
     }
 
     /**
@@ -2087,7 +2370,17 @@ final class TemplateManager
      */
     private static function propagateBindingsIfNeeded(object $instance, array $instanceBindings): void
     {
-        if ($instanceBindings === []) {
+        if ($instanceBindings === [] || isset(self::$noPropagationClasses[$instance::class])) {
+            return;
+        }
+
+        self::$propagatedBindingsCache ??= new WeakMap();
+        $cached = self::$propagatedBindingsCache[$instance] ?? null;
+        if (
+            $cached !== null
+            && $cached['bindings'] === $instanceBindings
+            && \TypePHP\Internal\RuntimeTypeChecker::$inlinePropertiesEnabled
+        ) {
             return;
         }
 
@@ -2096,16 +2389,13 @@ final class TemplateManager
             return;
         }
 
-        if (\PHP_VERSION_ID >= 80400) {
+        if ($cached === null && \PHP_VERSION_ID >= 80400) {
             $className = $instance::class;
             $refClass = self::$refClassCache[$className] ??= new \ReflectionClass($className);
             if ($refClass->isUninitializedLazyObject($instance)) {
                 return;
             }
         }
-
-        self::$propagatedBindingsCache ??= new WeakMap();
-        $cached = self::$propagatedBindingsCache[$instance] ?? null;
 
         if ($cached !== null && $cached['bindings'] === $instanceBindings) {
             $allSameProps = true;
@@ -2114,7 +2404,7 @@ final class TemplateManager
                 if ((\PHP_VERSION_ID >= 80400 && $prop->isLazy($instance)) || ! $prop->isInitialized($instance)) {
                     $propId = -1;
                 } else {
-                    $val = $prop->getValue($instance);
+                    $val = $entry['hasHooks'] ? $prop->getRawValue($instance) : $prop->getValue($instance);
                     $propId = \is_object($val) ? spl_object_id($val) : 0;
                 }
 
@@ -2135,7 +2425,7 @@ final class TemplateManager
 
     /**
      * @param array<string, TypeNode>|null $instanceBindings
-     * @param list<array{prop: \ReflectionProperty, type: GenericTypeNode}>|null $plan
+     * @param list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool}>|null $plan
      */
     private static function propagateBindingsToInstanceProperties(
         object $instance,
@@ -2193,7 +2483,7 @@ final class TemplateManager
                     continue;
                 }
 
-                $propVal = $prop->getValue($instance);
+                $propVal = $entry['hasHooks'] ? $prop->getRawValue($instance) : $prop->getValue($instance);
                 if (! \is_object($propVal)) {
                     $propIds[] = 0;
 
@@ -2550,6 +2840,7 @@ final class TemplateManager
                     $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                     $bindings[$templateName] = $expectedTypeNode;
                     self::$instanceTemplateBindings[$instance] = $bindings;
+                    self::invalidateInstanceCaches($instance);
                     self::clearFallbackBound($instance, $templateName);
                 }
             } else {
@@ -2569,6 +2860,7 @@ final class TemplateManager
 
                     self::$instanceTemplateBindings ??= new WeakMap();
                     self::$instanceTemplateBindings[$instance] = $bindings;
+                    self::invalidateInstanceCaches($instance);
                     self::clearFallbackBound($instance, $templateName);
 
                     if ($isReturnContext && self::isGeneratorInferred($instance)) {
@@ -2604,6 +2896,7 @@ final class TemplateManager
 
                         self::$instanceTemplateBindings ??= new WeakMap();
                         self::$instanceTemplateBindings[$instance] = $bindings;
+                        self::invalidateInstanceCaches($instance);
                         self::clearFallbackBound($instance, $templateName);
 
                         return null;
@@ -2621,6 +2914,7 @@ final class TemplateManager
                         $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                         $bindings[$templateName] = $expectedTypeNode;
                         self::$instanceTemplateBindings[$instance] = $bindings;
+                        self::invalidateInstanceCaches($instance);
                         self::clearFallbackBound($instance, $templateName);
 
                         return null;
@@ -2677,6 +2971,7 @@ final class TemplateManager
             }
 
             $map[$instance] = $bindings;
+            self::invalidateInstanceCaches($instance);
         }
 
         return null;
@@ -2695,13 +2990,14 @@ final class TemplateManager
         $map = self::$instanceTemplateBindings;
 
         try {
-            $ref = new \ReflectionObject($instance);
+            $className = $instance::class;
+            $ref = self::$refClassCache[$className] ??= new \ReflectionClass($className);
             foreach ($ref->getProperties() as $prop) {
-                if ($prop->isStatic() || ! $prop->isInitialized($instance)) {
+                if ($prop->isStatic() || (\PHP_VERSION_ID >= 80400 && $prop->isVirtual()) || ! $prop->isInitialized($instance)) {
                     continue;
                 }
 
-                $propVal = $prop->getValue($instance);
+                $propVal = (\PHP_VERSION_ID >= 80400 && $prop->hasHooks()) ? $prop->getRawValue($instance) : $prop->getValue($instance);
                 if (! \is_object($propVal) || ! self::isGeneratorInferred($propVal)) {
                     continue;
                 }
@@ -2716,6 +3012,7 @@ final class TemplateManager
                         }
                     }
                     $map[$propVal] = $propBindings;
+                    self::invalidateInstanceCaches($propVal);
                 }
             }
         } catch (\Throwable $e) {
@@ -2829,6 +3126,10 @@ final class TemplateManager
      */
     public static function resolveInheritedTemplates(object $instance, string $targetClassName): void
     {
+        if (self::$inheritedResolvedForInstance !== null && isset(self::$inheritedResolvedForInstance[$instance])) {
+            return;
+        }
+
         $actualClassName = $instance::class;
         self::$instanceTemplateBindings ??= new WeakMap();
 
@@ -2859,10 +3160,14 @@ final class TemplateManager
         if ($existing === []) {
             if ($cachedBindings !== []) {
                 self::$instanceTemplateBindings[$instance] = $cachedBindings;
+                self::invalidateInstanceCaches($instance);
                 foreach ($inheritedFallbackKeys as $fbName => $_) {
                     self::markFallbackBound($instance, $fbName);
                 }
             }
+
+            self::$inheritedResolvedForInstance ??= new WeakMap();
+            self::$inheritedResolvedForInstance[$instance] = true;
 
             return;
         }
@@ -2901,10 +3206,14 @@ final class TemplateManager
         $merged = [...$existing, ...$specializedBindings];
         if ($merged !== [] && $merged !== $existing) {
             self::$instanceTemplateBindings[$instance] = $merged;
+            self::invalidateInstanceCaches($instance);
             foreach ($newFallbackKeys as $fbName => $_) {
                 self::markFallbackBound($instance, $fbName);
             }
         }
+
+        self::$inheritedResolvedForInstance ??= new WeakMap();
+        self::$inheritedResolvedForInstance[$instance] = true;
     }
 
     /**
@@ -4526,31 +4835,46 @@ final class TemplateManager
      */
     public static function bindInstance(object $instance, string $typeString, string $file = ''): object
     {
+        $cached = self::$parsedBindInstanceTypeCache[$file][$typeString] ?? null;
+
+        if ($cached === null) {
+            try {
+                [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
+                $tokens = new TokenIterator($lexer->tokenize($typeString));
+                $typeNode = $typeParser->parse($tokens);
+
+                if ($file !== '') {
+                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file);
+                }
+
+                while ($typeNode instanceof NullableTypeNode) {
+                    $typeNode = $typeNode->type;
+                }
+
+                $cached = self::$parsedBindInstanceTypeCache[$file][$typeString] = $typeNode;
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+                self::$parsedBindInstanceTypeCache[$file][$typeString] = false;
+
+                return $instance;
+            }
+        }
+
+        if ($cached === false) {
+            return $instance;
+        }
+
         try {
-            [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
-
-            $tokens = new TokenIterator($lexer->tokenize($typeString));
-            $typeNode = $typeParser->parse($tokens);
-
-            if ($file !== '') {
-                $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file);
-            }
-
-            while ($typeNode instanceof NullableTypeNode) {
-                $typeNode = $typeNode->type;
-            }
-
-            if ($typeNode instanceof GenericTypeNode) {
-                self::bindInstanceFromNode($instance, $typeNode, '', false, false, true);
-            } elseif ($typeNode instanceof UnionTypeNode || $typeNode instanceof IntersectionTypeNode) {
-                $matching = self::collectMatchingObjectGenericNodes($instance, $typeNode);
+            if ($cached instanceof GenericTypeNode) {
+                self::bindInstanceFromNode($instance, $cached, '', false, false, true);
+            } elseif ($cached instanceof UnionTypeNode || $cached instanceof IntersectionTypeNode) {
+                $matching = self::collectMatchingObjectGenericNodes($instance, $cached);
                 if (\count($matching) === 1) {
                     self::bindInstanceFromNode($instance, $matching[0], '', false, false, true);
                 }
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
-            // Silently ignore malformed docblock strings
         }
 
         return $instance;
@@ -4613,6 +4937,12 @@ final class TemplateManager
      */
     private static function extractSingleGenericTypeString(string $typeString): ?array
     {
+        if (isset(self::$singleGenericExtractCache[$typeString])) {
+            $cached = self::$singleGenericExtractCache[$typeString];
+
+            return $cached !== false ? $cached : null;
+        }
+
         try {
             [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
             $tokens = new TokenIterator($lexer->tokenize($typeString));
@@ -4622,11 +4952,13 @@ final class TemplateManager
             if (\count($candidates) === 1) {
                 $node = $candidates[0];
 
-                return [(string) $node, (string) $node->type];
+                return self::$singleGenericExtractCache[$typeString] = [(string) $node, (string) $node->type];
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
         }
+
+        self::$singleGenericExtractCache[$typeString] = false;
 
         return null;
     }
@@ -4692,7 +5024,10 @@ final class TemplateManager
         if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$instance])) {
             if (self::$pendingCloneSource !== null && is_a($instance, self::$pendingCloneSource::class)) {
                 self::copyInstanceBindings(self::$pendingCloneSource, $instance);
-            } else {
+            } elseif (
+                ! isset(self::$noInheritedBindingsClasses[$instance::class])
+                && (self::$inheritedResolvedForInstance === null || ! isset(self::$inheritedResolvedForInstance[$instance]))
+            ) {
                 self::resolveInheritedTemplates($instance, $instance::class);
             }
         }

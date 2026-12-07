@@ -241,6 +241,13 @@ final class SpecialTypeResolver
     }
 
     /**
+     * In-memory cache for symbol existence lookups (negative entries cached only after autoload=true).
+     *
+     * @var array<string, bool>
+     */
+    private static array $symbolExistsCache = [];
+
+    /**
      * Resets reflection context and dynamic caches. Preserves static file imports.
      */
     public static function reset(): void
@@ -253,6 +260,7 @@ final class SpecialTypeResolver
         self::$anonymousTraitUseDocs = [];
         self::$closureContexts = [];
         self::$fileCallableRanges = [];
+        self::$symbolExistsCache = [];
     }
 
     /**
@@ -1973,24 +1981,28 @@ final class SpecialTypeResolver
      */
     private static function symbolExists(string $symbol, bool $autoload = true): bool
     {
+        if (isset(self::$symbolExistsCache[$symbol])) {
+            return self::$symbolExistsCache[$symbol];
+        }
+
         if (
             class_exists($symbol, false)
             || interface_exists($symbol, false)
             || enum_exists($symbol, false)
             || trait_exists($symbol, false)
         ) {
-            return true;
+            return self::$symbolExistsCache[$symbol] = true;
         }
 
         if (! $autoload) {
             return false;
         }
 
-        if (class_exists($symbol, true)) {
-            return true;
+        if (class_exists($symbol, true) || self::nonClassSymbolExistsNoAutoload($symbol)) {
+            return self::$symbolExistsCache[$symbol] = true;
         }
 
-        return self::nonClassSymbolExistsNoAutoload($symbol);
+        return self::$symbolExistsCache[$symbol] = false;
     }
 
     private static function nonClassSymbolExistsNoAutoload(string $symbol): bool

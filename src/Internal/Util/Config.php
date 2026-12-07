@@ -111,7 +111,7 @@ final class Config
 
     private static ?string $processEnvEnabled = null;
 
-    private static bool $hasProcessEnvOverride = false;
+    private static bool $processEnvDisabled = false;
 
     private static function getEnvValue(string $key): ?string
     {
@@ -146,14 +146,13 @@ final class Config
         }
 
         if (
-            ! self::$hasProcessEnvOverride
-            && ! isset($_ENV['TYPEPHP_DISABLE'])
+            ! isset($_ENV['TYPEPHP_DISABLE'])
             && ! isset($_SERVER['TYPEPHP_DISABLE'])
             && ! isset($_ENV['TYPEPHP_ENABLED'])
             && ! isset($_SERVER['TYPEPHP_ENABLED'])
             && ! \defined('TYPEPHP_DISABLE')
         ) {
-            return false;
+            return self::$processEnvDisabled;
         }
 
         $envDisable = self::resolveEnabledOverride('TYPEPHP_DISABLE', self::$processEnvDisable);
@@ -176,12 +175,16 @@ final class Config
     public static function isEnabled(): bool
     {
         if (self::isDisabledByEnvOrConst()) {
+            RuntimeTypeChecker::$fastPropertyDimHybrid = false;
+
             return RuntimeTypeChecker::$isEnabled = false;
         }
 
         if (self::$cachedConfig === null) {
             self::get();
         }
+
+        RuntimeTypeChecker::$fastPropertyDimHybrid = self::$enabled && self::$inlineProperties && (self::$arrayValidation === 'hybrid');
 
         return RuntimeTypeChecker::$isEnabled = self::$enabled;
     }
@@ -890,7 +893,7 @@ final class Config
         self::$processEnvProbed = false;
         self::$processEnvDisable = null;
         self::$processEnvEnabled = null;
-        self::$hasProcessEnvOverride = false;
+        self::$processEnvDisabled = false;
 
         RuntimeTypeChecker::$isEnabled = true;
         RuntimeTypeChecker::$paramsEnabled = true;
@@ -900,6 +903,8 @@ final class Config
         RuntimeTypeChecker::$inlinePropertiesEnabled = true;
         RuntimeTypeChecker::$vendorBoundaryOnly = true;
         RuntimeTypeChecker::$arrayValidationHybrid = false;
+        RuntimeTypeChecker::$fastPropertyDimHybrid = false;
+        RuntimeTypeChecker::$eliminateStaticallyProvenChecks = true;
 
         DocblockParser::reset();
         ContractVisitor::reset();
@@ -986,6 +991,11 @@ final class Config
         RuntimeTypeChecker::$inlinePropertiesEnabled = self::$inlineProperties;
         RuntimeTypeChecker::$vendorBoundaryOnly = self::$vendorBoundaryOnly;
         RuntimeTypeChecker::$arrayValidationHybrid = (self::$arrayValidation === 'hybrid');
+        RuntimeTypeChecker::$fastPropertyDimHybrid = RuntimeTypeChecker::$isEnabled && self::$inlineProperties && RuntimeTypeChecker::$arrayValidationHybrid;
+        $envEliminate = self::getEnvValue('TYPEPHP_ELIMINATE_STATICALLY_PROVEN_CHECKS');
+        RuntimeTypeChecker::$eliminateStaticallyProvenChecks = ($envEliminate !== null && trim($envEliminate) !== '')
+            ? filter_var($envEliminate, FILTER_VALIDATE_BOOLEAN)
+            : self::$eliminateStaticallyProvenChecks;
     }
 
     private static function probeProcessEnvOverrides(): void
@@ -995,7 +1005,14 @@ final class Config
 
         self::$processEnvDisable = $disable !== false ? $disable : null;
         self::$processEnvEnabled = $enabled !== false ? $enabled : null;
-        self::$hasProcessEnvOverride = self::$processEnvDisable !== null || self::$processEnvEnabled !== null;
+
+        $disabled = false;
+        if (self::$processEnvDisable !== null && trim(self::$processEnvDisable) !== '' && filter_var(self::$processEnvDisable, FILTER_VALIDATE_BOOLEAN)) {
+            $disabled = true;
+        } elseif (self::$processEnvEnabled !== null && trim(self::$processEnvEnabled) !== '' && ! filter_var(self::$processEnvEnabled, FILTER_VALIDATE_BOOLEAN)) {
+            $disabled = true;
+        }
+        self::$processEnvDisabled = $disabled;
         self::$processEnvProbed = true;
     }
 

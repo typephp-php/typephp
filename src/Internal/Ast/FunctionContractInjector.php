@@ -1378,11 +1378,18 @@ final class FunctionContractInjector
                         new Node\Expr\Variable($paramName),
                         new Node\Name\FullyQualified('Traversable')
                     );
-                } elseif ($wrapperMethod === 'wrapCallable' && self::paramMayBeNull($param)) {
-                    $guardCond = new Node\Expr\BinaryOp\NotIdentical(
-                        new Node\Expr\Variable($paramName),
-                        new Node\Expr\ConstFetch(new Node\Name('null'))
-                    );
+                } elseif ($wrapperMethod === 'wrapCallable') {
+                    if (self::paramCallableMustBeClosure($param, $paramTypeNode)) {
+                        $guardCond = new Node\Expr\Instanceof_(
+                            new Node\Expr\Variable($paramName),
+                            new Node\Name\FullyQualified('Closure')
+                        );
+                    } elseif (self::paramMayBeNull($param)) {
+                        $guardCond = new Node\Expr\BinaryOp\NotIdentical(
+                            new Node\Expr\Variable($paramName),
+                            new Node\Expr\ConstFetch(new Node\Name('null'))
+                        );
+                    }
                 }
 
                 if ($guardCond !== null) {
@@ -1638,6 +1645,101 @@ final class FunctionContractInjector
         $paramDoc = $param->getDocComment()?->getText() ?? '';
         if ($paramDoc !== '') {
             return (bool) preg_match('/\b(?:iterable|Traversable|Generator|Iterator|IteratorAggregate)\b/i', $paramDoc);
+        }
+
+        return false;
+    }
+
+    /**
+     * Checks whether a parameter's native type and PHPDoc guarantee that only \Closure
+     * instances (never callable strings/arrays/invokable objects or list<callable>) require wrapCallable().
+     */
+    private static function paramCallableMustBeClosure(Node\Param $param, ?TypeNode $paramTypeNode): bool
+    {
+        $type = $param->type;
+        if ($type === null) {
+            return false;
+        }
+
+        $hasClosure = false;
+        $hasArrayOrIterable = false;
+        $members = $type instanceof Node\UnionType
+            ? $type->types
+            : ($type instanceof Node\NullableType ? [$type->type] : [$type]);
+
+        foreach ($members as $member) {
+            if ($member instanceof Node\Name) {
+                if (strtolower($member->getLast()) === 'closure') {
+                    $hasClosure = true;
+
+                    continue;
+                }
+
+                return false;
+            }
+
+            if ($member instanceof Node\Identifier) {
+                $lower = strtolower($member->name);
+                if ($lower === 'array' || $lower === 'iterable') {
+                    $hasArrayOrIterable = true;
+
+                    continue;
+                }
+                if ($lower === 'null' || $lower === 'int' || $lower === 'float' || $lower === 'bool' || $lower === 'true' || $lower === 'false') {
+                    continue;
+                }
+
+                return false;
+            }
+
+            return false;
+        }
+
+        if (! $hasClosure) {
+            return false;
+        }
+
+        if (! $hasArrayOrIterable) {
+            return true;
+        }
+
+        if ($paramTypeNode === null) {
+            return false;
+        }
+
+        // Only guard with instanceof \Closure when the PHPDoc is not a collection of callables (e.g. list<callable>)
+        return ! self::typeNodeContainsCollectionOfCallables($paramTypeNode);
+    }
+
+    private static function typeNodeContainsCollectionOfCallables(TypeNode $node): bool
+    {
+        while ($node instanceof NullableTypeNode) {
+            $node = $node->type;
+        }
+
+        if ($node instanceof ArrayTypeNode) {
+            return self::typeNodeContainsCallable($node->type, []);
+        }
+
+        if ($node instanceof GenericTypeNode) {
+            $base = strtolower((string) $node->type);
+            if (\in_array($base, ['array', 'list', 'iterable', 'non-empty-array', 'non-empty-list'], true)) {
+                foreach ($node->genericTypes as $gt) {
+                    if (self::typeNodeContainsCallable($gt, [])) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        if ($node instanceof UnionTypeNode || $node instanceof IntersectionTypeNode) {
+            foreach ($node->types as $member) {
+                if (self::typeNodeContainsCollectionOfCallables($member)) {
+                    return true;
+                }
+            }
         }
 
         return false;

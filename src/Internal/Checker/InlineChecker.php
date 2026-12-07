@@ -126,6 +126,65 @@ final class InlineChecker
     private static ?\WeakMap $containsCallableSignatureCache = null;
 
     /**
+     * @var array<class-string<object>, \ReflectionClass<object>>
+     */
+    private static array $refClassCache = [];
+
+    /**
+     * Pre-substitution resolved base AST cache for class/method contexts:
+     * [$className][$methodKey][$file][$typeString] => array{
+     *     baseNode: TypeNode,
+     *     declaredTemplates: array<string, \PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode>,
+     *     targetFunc: string,
+     *     hasMethodTemplates: bool,
+     *     hasClassTemplates: bool,
+     *     isDynamic: bool
+     * }
+     *
+     * @var array<string, array<string, array<string, array<string, array{
+     *     baseNode: TypeNode,
+     *     declaredTemplates: array<string, \PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode>,
+     *     targetFunc: string,
+     *     hasMethodTemplates: bool,
+     *     hasClassTemplates: bool,
+     *     isDynamic: bool
+     * }>>>>
+     */
+    private static array $resolvedBaseClassContextCache = [];
+
+    /**
+     * Substituted generic variable AST cache keyed by template binding signature:
+     * [$cacheKey][$sig] => array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}
+     *
+     * @var array<string, array<string, array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}>>
+     */
+    private static array $substitutedClassContextCache = [];
+
+    /**
+     * Per-property template metadata cache:
+     * [$className][$propName] => array{
+     *     allTemplates: array<string, \PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode>,
+     *     isDynamic: bool,
+     *     context: string
+     * }
+     *
+     * @var array<string, array<string, array{
+     *     allTemplates: array<string, \PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode>,
+     *     isDynamic: bool,
+     *     context: string
+     * }>>
+     */
+    private static array $propertyTemplateMetaCache = [];
+
+    /**
+     * Cross-instance substituted property generic type cache:
+     * [$className][$propName][$sig] => array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}
+     *
+     * @var array<string, array<string, array<string, array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}>>>
+     */
+    private static array $substitutedPropertyTypeCache = [];
+
+    /**
      * Resets internal type node and function caches. Useful for test isolation.
      */
     public static function reset(): void
@@ -133,6 +192,11 @@ final class InlineChecker
         self::$resolvedFileTypeCache = [];
         self::$parsedTypeNodeCache = [];
         self::$resolvedClassContextCache = [];
+        self::$refClassCache = [];
+        self::$resolvedBaseClassContextCache = [];
+        self::$substitutedClassContextCache = [];
+        self::$propertyTemplateMetaCache = [];
+        self::$substitutedPropertyTypeCache = [];
         self::$nullPropertyCache = [];
         self::$propertyUsesTemplatesCache = [];
         self::$classHasSelfOutCache = [];
@@ -242,11 +306,7 @@ final class InlineChecker
 
             $fallbackMeta = [0, []];
             if ($needsContext && $caller !== null && $caller !== '') {
-                [$typeNode, $fallbackMeta] = self::resolveCallerContextWithFallback($typeNode, $caller, $thisOrClass);
-                if ($file !== '') {
-                    $callerNamespace = self::extractNamespaceFromCaller($caller);
-                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
-                }
+                [$typeNode, $fallbackMeta] = self::resolveCallerContextWithFallback($typeNode, $caller, $thisOrClass, $file, $normalized);
             } elseif ($file !== '') {
                 $callerNamespace = self::extractNamespaceFromCaller($caller);
                 $nsKey = $callerNamespace ?? "\0";
@@ -281,9 +341,23 @@ final class InlineChecker
                 }
             }
 
-            $preExistingBindings = null;
+            $needsFallbackMark = false;
+            $preRawBindings = null;
+            $preFallbacks = null;
+            $preExistingBindings = [];
             if ($isObjectGeneric && ($fallbackMeta[0] === -1 || $fallbackMeta[1] !== []) && \is_object($value) && $typeNode instanceof GenericTypeNode) {
-                $preExistingBindings = TemplateManager::getConcreteInstanceBindings($value);
+                $needsFallbackMark = true;
+                $preRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                    ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                    : null;
+                if ($preRawBindings !== null) {
+                    $preFallbacks = TemplateManager::$fallbackBoundTemplates !== null
+                        ? (TemplateManager::$fallbackBoundTemplates[$value] ?? null)
+                        : null;
+                    $preExistingBindings = $preFallbacks !== null
+                        ? array_diff_key($preRawBindings, $preFallbacks)
+                        : $preRawBindings;
+                }
             }
 
             if ($isObjectGeneric && Config::isInlineGenericsEnabled() && \is_object($value) && $typeNode instanceof GenericTypeNode) {
@@ -298,8 +372,13 @@ final class InlineChecker
                 return $err;
             }
 
-            if ($preExistingBindings !== null && \is_object($value) && $typeNode instanceof GenericTypeNode) {
-                TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+            if ($needsFallbackMark && \is_object($value) && $typeNode instanceof GenericTypeNode) {
+                $postRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                    ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                    : null;
+                if ($preFallbacks !== null || $postRawBindings !== $preRawBindings) {
+                    TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+                }
             }
 
             if ($wrapCallables && Config::isInlineCallablesEnabled()) {
@@ -339,11 +418,7 @@ final class InlineChecker
             [$typeNode, $needsContext] = self::parseTypeString($normalized);
 
             if ($needsContext && $caller !== null && $caller !== '') {
-                $typeNode = self::resolveCallerContext($typeNode, $caller, $thisOrClass);
-                if ($file !== '') {
-                    $callerNamespace = self::extractNamespaceFromCaller($caller);
-                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
-                }
+                $typeNode = self::resolveCallerContext($typeNode, $caller, $thisOrClass, $file, $normalized);
             } elseif ($file !== '') {
                 $callerNamespace = self::extractNamespaceFromCaller($caller);
                 $nsKey = $callerNamespace ?? "\0";
@@ -760,11 +835,7 @@ final class InlineChecker
             [$typeNode, $needsContext] = self::parseTypeString($normalized);
 
             if ($needsContext && $caller !== null && $caller !== '') {
-                $typeNode = self::resolveCallerContext($typeNode, $caller, $thisOrClass);
-                if ($file !== '') {
-                    $callerNamespace = self::extractNamespaceFromCaller($caller);
-                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
-                }
+                $typeNode = self::resolveCallerContext($typeNode, $caller, $thisOrClass, $file, $normalized);
             } elseif ($file !== '') {
                 $callerNamespace = self::extractNamespaceFromCaller($caller);
                 $nsKey = $callerNamespace ?? "\0";
@@ -1142,9 +1213,23 @@ final class InlineChecker
             }
         }
 
-        $preExistingBindings = null;
+        $needsFallbackMark = false;
+        $preRawBindings = null;
+        $preFallbacks = null;
+        $preExistingBindings = [];
         if (($fallbackMeta[0] === -1 || $fallbackMeta[1] !== []) && \is_object($value) && $typeNode instanceof GenericTypeNode) {
-            $preExistingBindings = TemplateManager::getConcreteInstanceBindings($value);
+            $needsFallbackMark = true;
+            $preRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                : null;
+            if ($preRawBindings !== null) {
+                $preFallbacks = TemplateManager::$fallbackBoundTemplates !== null
+                    ? (TemplateManager::$fallbackBoundTemplates[$value] ?? null)
+                    : null;
+                $preExistingBindings = $preFallbacks !== null
+                    ? array_diff_key($preRawBindings, $preFallbacks)
+                    : $preRawBindings;
+            }
         }
 
         try {
@@ -1162,8 +1247,13 @@ final class InlineChecker
                 return $err;
             }
 
-            if ($preExistingBindings !== null && \is_object($value) && $typeNode instanceof GenericTypeNode) {
-                TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+            if ($needsFallbackMark && \is_object($value) && $typeNode instanceof GenericTypeNode) {
+                $postRawBindings = TemplateManager::$instanceTemplateBindings !== null
+                    ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+                    : null;
+                if ($preFallbacks !== null || $postRawBindings !== $preRawBindings) {
+                    TemplateManager::markFallbackReturnBindings($value, $typeNode, $fallbackMeta[1], $fallbackMeta[0], $preExistingBindings);
+                }
             }
 
             if ($wrapCallables && Config::isInlineCallablesEnabled()) {
@@ -1317,21 +1407,27 @@ final class InlineChecker
     /**
      * Resolves caller class or function context and applies templates & type aliases to the AST.
      */
-    private static function resolveCallerContext(TypeNode $typeNode, ?string $caller = null, mixed $thisOrClass = null): TypeNode
-    {
-        return self::resolveCallerContextWithFallback($typeNode, $caller, $thisOrClass)[0];
+    private static function resolveCallerContext(
+        TypeNode $typeNode,
+        ?string $caller = null,
+        mixed $thisOrClass = null,
+        string $file = '',
+        string $normalized = ''
+    ): TypeNode {
+        return self::resolveCallerContextWithFallback($typeNode, $caller, $thisOrClass, $file, $normalized)[0];
     }
 
     /**
      * @return array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}
      */
-    private static function resolveCallerContextWithFallback(TypeNode $typeNode, ?string $caller = null, mixed $thisOrClass = null): array
-    {
-        if ($caller !== null) {
-            if ($caller === '') {
-                return [$typeNode, [0, []]];
-            }
-
+    private static function resolveCallerContextWithFallback(
+        TypeNode $typeNode,
+        ?string $caller = null,
+        mixed $thisOrClass = null,
+        string $file = '',
+        string $normalized = ''
+    ): array {
+        if ($caller !== null && $caller !== '') {
             if (str_contains($caller, '::')) {
                 [$className, $methodName] = explode('::', $caller, 2);
                 $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
@@ -1340,11 +1436,17 @@ final class InlineChecker
                     $typeNode,
                     $className,
                     $methodName,
-                    $thisObj
+                    $thisObj,
+                    $file,
+                    $normalized
                 );
             }
 
-            return self::resolveFunctionContextWithFallback($typeNode, $caller);
+            return self::resolveFunctionContextWithFallback($typeNode, $caller, $file);
+        }
+
+        if ($file !== '') {
+            $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file);
         }
 
         return [$typeNode, [0, []]];
@@ -1355,9 +1457,13 @@ final class InlineChecker
      *
      * @return array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}
      */
-    private static function resolveFunctionContextWithFallback(TypeNode $typeNode, string $functionName): array
+    private static function resolveFunctionContextWithFallback(TypeNode $typeNode, string $functionName, string $file = ''): array
     {
         if (! \function_exists($functionName)) {
+            if ($file !== '') {
+                $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file, self::extractNamespaceFromCaller($functionName));
+            }
+
             return [$typeNode, [0, []]];
         }
 
@@ -1369,29 +1475,40 @@ final class InlineChecker
             $contract = DocblockParser::parse($functionName);
             $declaredTemplates = $contract['templates'] ?? [];
             $aliases = $contract['aliases'] ?? [];
+            /** @var array<string, true> $ignoredTemplates */
+            $ignoredTemplates = $declaredTemplates !== [] ? array_fill_keys(array_keys($declaredTemplates), true) : [];
 
             if ($aliases !== []) {
                 $typeNode = DocblockParser::substituteAliases($typeNode, $aliases, [], $refFunc);
             }
 
-            $typeNode = SpecialTypeResolver::resolve($typeNode, $refFunc);
+            $typeNode = SpecialTypeResolver::resolve($typeNode, $refFunc, null, $ignoredTemplates);
+
+            if ($file !== '') {
+                $refFile = $refFunc->getFileName();
+                if ($refFile === false || str_replace('\\', '/', $refFile) !== str_replace('\\', '/', $file)) {
+                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file, self::extractNamespaceFromCaller($functionName), true, $ignoredTemplates);
+                }
+            }
+
             $boundTemplates = TemplateManager::getBoundTemplates($functionName, null, $declaredTemplates);
 
             if (\count($boundTemplates) > 0 || \count($declaredTemplates) > 0) {
                 $fallbackMeta = TemplateManager::collectUnboundGenericArgIndices($typeNode, $boundTemplates, $declaredTemplates);
-                $typeNode = TemplateSubstitutor::substitute($typeNode, $boundTemplates, $declaredTemplates);
-                $typeNode = SpecialTypeResolver::resolve($typeNode, $refFunc);
+                $subNode = TemplateSubstitutor::substitute($typeNode, $boundTemplates, $declaredTemplates);
+                $typeNode = ($subNode instanceof OffsetAccessTypeNode)
+                    ? SpecialTypeResolver::resolve($subNode, $refFunc)
+                    : $subNode;
             }
         } catch (\ReflectionException $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
-            // Silently continue if reflection fails
         }
 
         return [$typeNode, $fallbackMeta];
     }
 
     /**
-     * Resolves templates, aliases, and class context within class methods using zero-allocation nested caching.
+     * Resolves templates, aliases, and class context within class methods using multi-tier memoization.
      *
      * @return array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}
      */
@@ -1399,79 +1516,151 @@ final class InlineChecker
         TypeNode $typeNode,
         string $className,
         ?string $methodName,
-        ?object $thisObj
+        ?object $thisObj,
+        string $file = '',
+        string $normalized = ''
     ): array {
-        if (
-            ! class_exists($className, false)
-            && ! interface_exists($className, false)
-            && ! trait_exists($className, false)
-            && ! class_exists($className)
-            && ! interface_exists($className)
-            && ! trait_exists($className)
-        ) {
-            return [$typeNode, [0, []]];
-        }
-
-        $targetFunc = ($methodName !== '{closure}' && $methodName !== null && ! str_starts_with($methodName, '{closure'))
-            ? $className . '::' . $methodName
-            : $className . '::__construct';
-
-        $contract = DocblockParser::parse($targetFunc);
-        $hasMethodTemplates = ($contract['templates'] ?? []) !== [];
-
         $methodKey = $methodName ?? '';
-        $typeString = null;
-        $canCache = ($thisObj === null && ! $hasMethodTemplates);
+        $typeKey = $normalized !== '' ? $normalized : (string) $typeNode;
+        $basePlan = self::$resolvedBaseClassContextCache[$className][$methodKey][$file][$typeKey] ?? null;
 
-        if ($canCache) {
-            $typeString = (string) $typeNode;
-            if (isset(self::$resolvedClassContextCache[$className][$methodKey][$typeString])) {
-                return self::$resolvedClassContextCache[$className][$methodKey][$typeString];
-            }
-        }
-
-        $fallbackMeta = [0, []];
-
-        try {
-            /** @var class-string<object> $className */
-            $refClass = new \ReflectionClass($className);
-            $classAliases = ($contract['aliases'] ?? []) !== []
-                ? $contract['aliases']
-                : DocblockParser::parseClassAliases($className);
-            $allTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
-            $declaredTemplates = $allTemplates;
-
-            if ($classAliases !== []) {
-                $typeNode = DocblockParser::substituteAliases($typeNode, $classAliases, [], $refClass);
-            }
-
-            $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
-
-            if ($declaredTemplates === []) {
-                $result = [$typeNode, [0, []]];
-                if ($canCache && $typeString !== null) {
-                    return self::$resolvedClassContextCache[$className][$methodKey][$typeString] = $result;
+        if ($basePlan === null) {
+            if (
+                ! class_exists($className, false)
+                && ! interface_exists($className, false)
+                && ! trait_exists($className, false)
+                && ! class_exists($className)
+                && ! interface_exists($className)
+                && ! trait_exists($className)
+            ) {
+                if ($file !== '') {
+                    $callerNamespace = self::extractNamespaceFromCaller($className . '::' . $methodKey);
+                    $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $file, $callerNamespace);
                 }
 
-                return $result;
+                return [$typeNode, [0, []]];
             }
 
-            $boundTemplates = TemplateManager::getBoundTemplates($targetFunc, $thisObj, $declaredTemplates);
-            $thisFallbackKeys = $thisObj !== null ? TemplateManager::getFallbackBoundTemplates($thisObj) : [];
-            $concreteBindings = $thisFallbackKeys !== []
-                ? array_diff_key($boundTemplates, $thisFallbackKeys)
-                : $boundTemplates;
-            $fallbackMeta = TemplateManager::collectUnboundGenericArgIndices($typeNode, $concreteBindings, $declaredTemplates);
-            $typeNode = TemplateSubstitutor::substitute($typeNode, $boundTemplates, $declaredTemplates);
-            $typeNode = SpecialTypeResolver::resolve($typeNode, $refClass);
-        } catch (\ReflectionException $e) {
-            DebugLog::swallowed($e); // @codeCoverageIgnore
-            // Silently continue if reflection fails
+            $targetFunc = ($methodName !== '{closure}' && $methodName !== null && ! str_starts_with($methodName, '{closure'))
+                ? $className . '::' . $methodName
+                : $className . '::__construct';
+
+            $contract = DocblockParser::parse($targetFunc);
+            $hasMethodTemplates = ($contract['templates'] ?? []) !== [];
+            $hasClassTemplates = ($contract['classTemplates'] ?? []) !== [];
+            $declaredTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
+
+            try {
+                /** @var class-string<object> $className */
+                $refClass = self::$refClassCache[$className] ??= new \ReflectionClass($className);
+                $classAliases = ($contract['aliases'] ?? []) !== []
+                    ? $contract['aliases']
+                    : DocblockParser::parseClassAliases($className);
+
+                $baseNode = $typeNode;
+                if ($classAliases !== []) {
+                    $baseNode = DocblockParser::substituteAliases($baseNode, $classAliases, [], $refClass);
+                }
+
+                /** @var array<string, true> $ignoredTemplates */
+                $ignoredTemplates = $declaredTemplates !== [] ? array_fill_keys(array_keys($declaredTemplates), true) : [];
+                $baseStr = (string) $baseNode;
+                $isDynamic = str_contains($baseStr, 'static') || str_contains($baseStr, '$this');
+
+                $baseNode = SpecialTypeResolver::resolve($baseNode, $refClass, null, $ignoredTemplates);
+
+                if ($file !== '') {
+                    $refFile = $refClass->getFileName();
+                    if ($refFile === false || str_replace('\\', '/', $refFile) !== str_replace('\\', '/', $file)) {
+                        $callerNamespace = self::extractNamespaceFromCaller($className . '::' . $methodKey);
+                        $baseNode = SpecialTypeResolver::resolveForFile($baseNode, $file, $callerNamespace, true, $ignoredTemplates);
+                    }
+                }
+
+                $basePlan = self::$resolvedBaseClassContextCache[$className][$methodKey][$file][$typeKey] = [
+                    'baseNode' => $baseNode,
+                    'declaredTemplates' => $declaredTemplates,
+                    'targetFunc' => $targetFunc,
+                    'hasMethodTemplates' => $hasMethodTemplates,
+                    'hasClassTemplates' => $hasClassTemplates,
+                    'isDynamic' => $isDynamic,
+                ];
+            } catch (\ReflectionException $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+
+                return [$typeNode, [0, []]];
+            }
         }
 
-        $result = [$typeNode, $fallbackMeta];
-        if ($canCache && $typeString !== null) {
-            return self::$resolvedClassContextCache[$className][$methodKey][$typeString] = $result;
+        $baseNode = $basePlan['baseNode'];
+        $declaredTemplates = $basePlan['declaredTemplates'];
+
+        if ($declaredTemplates === []) {
+            if ($basePlan['isDynamic'] && $thisObj !== null) {
+                /** @var class-string<object> $className */
+                $refClass = self::$refClassCache[$className] ??= new \ReflectionClass($className);
+                $baseNode = SpecialTypeResolver::resolve($baseNode, $refClass, $thisObj);
+            }
+
+            return [$baseNode, [0, []]];
+        }
+
+        $targetFunc = $basePlan['targetFunc'];
+        if ($thisObj !== null && ! $basePlan['hasMethodTemplates']) {
+            $boundTemplates = TemplateManager::getInstanceBindingsFast($thisObj);
+        } elseif ($thisObj === null && ! $basePlan['hasClassTemplates']) {
+            $boundTemplates = TemplateManager::$topCallFrame[$targetFunc] ?? [];
+        } else {
+            $boundTemplates = TemplateManager::getBoundTemplates($targetFunc, $thisObj, $declaredTemplates);
+        }
+
+        $thisFallbackKeys = $thisObj !== null ? TemplateManager::getFallbackBoundTemplates($thisObj) : [];
+        $boundCount = \count($boundTemplates);
+        $sig = null;
+        $subCacheKey = null;
+
+        if (! $basePlan['isDynamic'] && $boundCount <= 4) {
+            $subCacheKey = $className . '::' . $methodKey . '@' . $file . '@' . $typeKey;
+            if ($boundCount === 0) {
+                $sig = '';
+            } elseif ($boundCount === 1) {
+                $firstKey = (string) array_key_first($boundTemplates);
+                $first = $boundTemplates[$firstKey];
+                $sig = $firstKey . '=' . ($first instanceof IdentifierTypeNode ? $first->name : (string) $first);
+            } else {
+                $sig = '';
+                foreach ($boundTemplates as $k => $v) {
+                    $sig .= $k . '=' . ($v instanceof IdentifierTypeNode ? $v->name : (string) $v) . '|';
+                }
+            }
+
+            if (str_contains($sig, 'static') || str_contains($sig, '$this')) {
+                $sig = null;
+            } elseif ($thisFallbackKeys !== []) {
+                $sig .= '!fb:' . implode(',', array_keys($thisFallbackKeys));
+            }
+
+            if ($sig !== null && isset(self::$substitutedClassContextCache[$subCacheKey][$sig])) {
+                return self::$substitutedClassContextCache[$subCacheKey][$sig];
+            }
+        }
+
+        $concreteBindings = $thisFallbackKeys !== []
+            ? array_diff_key($boundTemplates, $thisFallbackKeys)
+            : $boundTemplates;
+        $fallbackMeta = TemplateManager::collectUnboundGenericArgIndices($baseNode, $concreteBindings, $declaredTemplates);
+        $resolvedNode = TemplateSubstitutor::substitute($baseNode, $boundTemplates, $declaredTemplates);
+
+        if ($basePlan['isDynamic'] || $resolvedNode instanceof OffsetAccessTypeNode) {
+            /** @var class-string<object> $className */
+            $refClass = self::$refClassCache[$className] ??= new \ReflectionClass($className);
+            $resolvedNode = SpecialTypeResolver::resolve($resolvedNode, $refClass, $thisObj);
+        }
+
+        $result = [$resolvedNode, $fallbackMeta];
+
+        if ($sig !== null && $subCacheKey !== null) {
+            self::$substitutedClassContextCache[$subCacheKey][$sig] = $result;
         }
 
         return $result;
@@ -1501,12 +1690,57 @@ final class InlineChecker
             }
         }
 
-        $allTemplates = DocblockParser::parseClassTemplates($className);
+        $meta = $propName !== '' ? (self::$propertyTemplateMetaCache[$className][$propName] ?? null) : null;
+        if ($meta === null) {
+            $allTemplates = DocblockParser::parseClassTemplates($className);
+            if ($allTemplates === []) {
+                $contract = DocblockParser::parse($className . '::__construct');
+                $allTemplates = $contract['allTemplates'] ?? [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
+            }
 
-        if ($allTemplates === []) {
-            $constructorTarget = $className . '::__construct';
-            $contract = DocblockParser::parse($constructorTarget);
-            $allTemplates = [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
+            $rawStr = (string) $typeNode;
+            $meta = [
+                'allTemplates' => $allTemplates,
+                'isDynamic' => str_contains($rawStr, 'static') || str_contains($rawStr, '$this'),
+                'context' => 'Property ' . $className . '::$' . $propName,
+            ];
+
+            if ($propName !== '') {
+                self::$propertyTemplateMetaCache[$className][$propName] = $meta;
+            }
+        }
+
+        $allTemplates = $meta['allTemplates'];
+        $isDynamic = $meta['isDynamic'];
+
+        $sig = null;
+        if ($propName !== '' && ! $isDynamic && \count($boundTemplates) <= 4) {
+            $boundCount = \count($boundTemplates);
+            if ($boundCount === 0) {
+                $sig = '';
+            } elseif ($boundCount === 1) {
+                $firstKey = (string) array_key_first($boundTemplates);
+                $first = $boundTemplates[$firstKey];
+                $sig = $firstKey . '=' . ($first instanceof IdentifierTypeNode ? $first->name : (string) $first);
+            } else {
+                $sig = '';
+                foreach ($boundTemplates as $k => $v) {
+                    $sig .= $k . '=' . ($v instanceof IdentifierTypeNode ? $v->name : (string) $v) . '|';
+                }
+            }
+
+            if (str_contains($sig, 'static') || str_contains($sig, '$this')) {
+                $sig = null;
+            } elseif ($fallbackKeys !== []) {
+                $sig .= '!fb:' . implode(',', array_keys($fallbackKeys));
+            }
+
+            if ($sig !== null && isset(self::$substitutedPropertyTypeCache[$className][$propName][$sig])) {
+                [$resolvedType, $fallbackMeta] = self::$substitutedPropertyTypeCache[$className][$propName][$sig];
+                self::storeInstancePropertyCache($object, $boundTemplates, $fallbackKeys, $propName, $resolvedType, $fallbackMeta);
+
+                return [$resolvedType, $fallbackMeta];
+            }
         }
 
         $fallbackMeta = [0, []];
@@ -1517,11 +1751,11 @@ final class InlineChecker
             $fallbackMeta = TemplateManager::collectUnboundGenericArgIndices($typeNode, $concreteBindings, $allTemplates);
             $subNode = TemplateSubstitutor::substitute($typeNode, $boundTemplates, $allTemplates);
 
-            if ($subNode !== $typeNode && (class_exists($className, false) || interface_exists($className, false) || trait_exists($className, false) || class_exists($className))) {
+            if (($isDynamic || $subNode instanceof OffsetAccessTypeNode) && (class_exists($className, false) || interface_exists($className, false) || trait_exists($className, false) || class_exists($className))) {
                 try {
                     /** @var class-string<object> $className */
-                    $refClass = new \ReflectionClass($className);
-                    $typeNode = SpecialTypeResolver::resolve($subNode, $refClass);
+                    $refClass = self::$refClassCache[$className] ??= new \ReflectionClass($className);
+                    $typeNode = SpecialTypeResolver::resolve($subNode, $refClass, $object);
                 } catch (\ReflectionException $e) {
                     DebugLog::swallowed($e); // @codeCoverageIgnore
                     $typeNode = $subNode;
@@ -1531,24 +1765,44 @@ final class InlineChecker
             }
         }
 
+        if ($sig !== null && $propName !== '') {
+            self::$substitutedPropertyTypeCache[$className][$propName][$sig] = [$typeNode, $fallbackMeta];
+        }
+
         if ($propName !== '') {
-            self::$instancePropertyTypeCache ??= new \WeakMap();
-            $entry = self::$instancePropertyTypeCache[$object] ?? null;
-            if ($entry === null || $entry['bindings'] !== $boundTemplates || $entry['fallbackKeys'] !== $fallbackKeys) {
-                self::$instancePropertyTypeCache[$object] = [
-                    'bindings' => $boundTemplates,
-                    'fallbackKeys' => $fallbackKeys,
-                    'props' => [$propName => $typeNode],
-                    'fallbacks' => [$propName => $fallbackMeta],
-                ];
-            } else {
-                $entry['props'][$propName] = $typeNode;
-                $entry['fallbacks'][$propName] = $fallbackMeta;
-                self::$instancePropertyTypeCache[$object] = $entry;
-            }
+            self::storeInstancePropertyCache($object, $boundTemplates, $fallbackKeys, $propName, $typeNode, $fallbackMeta);
         }
 
         return [$typeNode, $fallbackMeta];
+    }
+
+    /**
+     * @param array<string, TypeNode> $boundTemplates
+     * @param array<string, true> $fallbackKeys
+     * @param array{0: int, 1: array<int, true>} $fallbackMeta
+     */
+    private static function storeInstancePropertyCache(
+        object $object,
+        array $boundTemplates,
+        array $fallbackKeys,
+        string $propName,
+        TypeNode $typeNode,
+        array $fallbackMeta
+    ): void {
+        self::$instancePropertyTypeCache ??= new \WeakMap();
+        $entry = self::$instancePropertyTypeCache[$object] ?? null;
+        if ($entry === null || $entry['bindings'] !== $boundTemplates || $entry['fallbackKeys'] !== $fallbackKeys) {
+            self::$instancePropertyTypeCache[$object] = [
+                'bindings' => $boundTemplates,
+                'fallbackKeys' => $fallbackKeys,
+                'props' => [$propName => $typeNode],
+                'fallbacks' => [$propName => $fallbackMeta],
+            ];
+        } else {
+            $entry['props'][$propName] = $typeNode;
+            $entry['fallbacks'][$propName] = $fallbackMeta;
+            self::$instancePropertyTypeCache[$object] = $entry;
+        }
     }
 
     /**
