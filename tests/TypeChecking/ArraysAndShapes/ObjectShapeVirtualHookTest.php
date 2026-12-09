@@ -13,6 +13,8 @@ use TypePHP\Tests\Fixtures\Properties\VirtualHookUserFixture;
 
 if (\PHP_VERSION_ID >= 80400) {
     require_once __DIR__ . '/../../Fixtures/Properties/VirtualHookShapeFixture.php';
+} else {
+    return;
 }
 
 /**
@@ -174,8 +176,7 @@ describe('PHP 8.4 Virtual Property Hooks in Validators', function () {
             $box = new VirtualHookGenericCollectionFixture([1, 2, 3]);
 
             expect(fn () => virtualHookAcceptGenericListBox($box))
-                ->toThrow(TypeError::class)
-            ;
+                ->toThrow(TypeError::class);
         });
     });
 });
