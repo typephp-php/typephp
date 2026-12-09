@@ -17,7 +17,7 @@ final class CacheManager
     /**
      * Cache version prefix string. Bump this whenever AST printer/transformation rules change.
      */
-    public const VERSION_PREFIX = 'v0.15.0_';
+    public const VERSION_PREFIX = 'v0.15.1_';
 
     /**
      * Config keys that only steer runtime behaviour and never change the transformed source.
