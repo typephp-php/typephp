@@ -1508,4 +1508,253 @@ PHP;
             }
         });
     });
+
+    describe('Hoisted Return Expression Line Number & Heredoc Preservation', function () {
+        test('preserves exact line numbers when multi-line return expressions are hoisted for @param-out, by-ref @param, @self-out, and by-ref returns', function () {
+            $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+class HoistedReturnDriftFixture
+{
+    /**
+     * @param positive-int &$count
+     * @return array<string, list<string>>
+     */
+    public function multiLineReturnWithByRefParam(int &$count): array
+    {
+        $count += 1;
+
+        return [
+            'title' => ['required', 'string'],
+            'body' => ['required'],
+            'footer' => ['optional'],
+        ];
+    }
+
+    /**
+     * @param mixed &$out
+     * @param-out positive-int $out
+     * @return non-empty-string
+     */
+    public function multiLineCallReturnWithParamOut(mixed &$out): string
+    {
+        $out = 10;
+
+        return implode(
+            '-',
+            [
+                'part1',
+                'part2',
+            ]
+        );
+    }
+
+    public function landmarkAfterMethods(): bool
+    {
+        return true;
+    }
+}
+
+/**
+ * @param positive-int &$counter
+ * @return array<string, positive-int>
+ */
+$closureWithHoistedReturn = function (int &$counter): array {
+    $counter += 1;
+
+    return [
+        'current' => $counter,
+        'next' => $counter + 1,
+    ];
+};
+
+$finalHoistedLandmark = 'exact_line_preserved';
+PHP;
+
+            $transformed = StreamWrapper::transformSource($source, 'test_hoisted_return_drift.php');
+
+            $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+            $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
+
+            expect(\count($transLines))->toBe(\count($origLines))
+                ->and($transformed)->toContain('RuntimeTypeChecker::checkParamOut')
+                ->and($transformed)->toContain('RuntimeTypeChecker::checkClosureParamOut')
+            ;
+
+            $findLineIndex = static function (string $needle, array $lines): int {
+                foreach ($lines as $idx => $line) {
+                    if (str_contains($line, $needle)) {
+                        return $idx;
+                    }
+                }
+
+                return -1;
+            };
+
+            $landmarks = [
+                "'title' => ['required', 'string'],",
+                "'footer' => ['optional'],",
+                'public function multiLineCallReturnWithParamOut(mixed &$out): string',
+                "'part1',",
+                "'part2',",
+                'public function landmarkAfterMethods(): bool',
+                '$closureWithHoistedReturn = function (int &$counter): array {',
+                "'current' => \$counter,",
+                "'next' => \$counter + 1,",
+                "\$finalHoistedLandmark = 'exact_line_preserved';",
+            ];
+
+            foreach ($landmarks as $landmark) {
+                $origIdx = $findLineIndex($landmark, $origLines);
+                $transIdx = $findLineIndex($landmark, $transLines);
+
+                expect($origIdx)->toBeGreaterThan(-1, "Missing original landmark: {$landmark}")
+                    ->and($transIdx)->toBe($origIdx, "Line drift detected on landmark: {$landmark}")
+                ;
+            }
+        });
+
+        test('preserves valid syntax and exact line numbers when heredoc and nowdoc return expressions are hoisted for exit checks', function () {
+            $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/**
+ * @param positive-int &$lines
+ * @return non-empty-string
+ */
+function buildNowdocWithByRef(int &$lines): string
+{
+    $lines = 2;
+
+    return <<<'NOWDOC'
+First line of nowdoc
+Second line of nowdoc
+NOWDOC;
+}
+
+/**
+ * @param non-empty-string $name
+ * @param mixed &$out
+ * @param-out positive-int $out
+ * @return non-empty-string
+ */
+function buildHeredocWithParamOut(string $name, mixed &$out): string
+{
+    $out = 5;
+
+    return <<<HEREDOC
+Hello {$name}
+Welcome aboard
+HEREDOC;
+}
+
+$afterHeredocLandmark = true;
+PHP;
+
+            $transformed = StreamWrapper::transformSource($source, 'test_hoisted_heredoc_drift.php');
+
+            $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+            $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
+
+            expect(\count($transLines))->toBe(\count($origLines))
+                ->and(PhpToken::tokenize($transformed))->toBeArray()
+            ;
+
+            $findLineIndex = static function (string $needle, array $lines): int {
+                foreach ($lines as $idx => $line) {
+                    if (str_contains($line, $needle)) {
+                        return $idx;
+                    }
+                }
+
+                return -1;
+            };
+
+            $landmarks = [
+                'First line of nowdoc',
+                'Second line of nowdoc',
+                'function buildHeredocWithParamOut(string $name, mixed &$out): string',
+                'Hello {$name}',
+                'Welcome aboard',
+                '$afterHeredocLandmark = true;',
+            ];
+
+            foreach ($landmarks as $landmark) {
+                $origIdx = $findLineIndex($landmark, $origLines);
+                $transIdx = $findLineIndex($landmark, $transLines);
+
+                expect($origIdx)->toBeGreaterThan(-1, "Missing original landmark: {$landmark}")
+                    ->and($transIdx)->toBe($origIdx, "Line drift detected on landmark: {$landmark}")
+                ;
+            }
+        });
+
+        test('points TypeError::getLine() to exact return statement start line when hoisted multi-line return fails @return contract', function () {
+            $sysTemp = realpath(sys_get_temp_dir());
+            $baseTemp = str_replace('\\', '/', $sysTemp !== false ? $sysTemp : sys_get_temp_dir());
+            $tempDir = $baseTemp . '/typephp_hoisted_return_' . uniqid();
+            mkdir($tempDir, 0777, true);
+
+            $canonicalDir = str_replace('\\', '/', realpath($tempDir) ?: $tempDir);
+            $scriptPath = $canonicalDir . '/hoisted_return_line_test.php';
+
+            $code = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+class HoistedReturnErrorLineFixture
+{
+    /**
+     * @param positive-int &$count
+     * @return array<string, list<int>>
+     */
+    public function badRules(int &$count): array
+    {
+        $count += 1;
+
+        return [
+            'title' => ['not-an-int'],
+        ];
+    }
+}
+
+$c = 1;
+(new HoistedReturnErrorLineFixture())->badRules($c);
+PHP;
+
+            file_put_contents($scriptPath, $code);
+
+            try {
+                Config::set([
+                    'include' => [
+                        $canonicalDir . '/**',
+                    ],
+                    'exclude' => [
+                        'vendor/**',
+                    ],
+                ]);
+                StreamWrapper::register();
+
+                require $scriptPath;
+                $caughtLine = null;
+            } catch (TypePHP\Exception\TypeError $e) {
+                $caughtLine = $e->getLine();
+            } finally {
+                Config::reset();
+                if (file_exists($scriptPath)) {
+                    @unlink($scriptPath);
+                }
+                if (is_dir($tempDir)) {
+                    @rmdir($tempDir);
+                }
+            }
+
+            expect($caughtLine)->toBe(15);
+        });
+    });
 });

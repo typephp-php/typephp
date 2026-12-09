@@ -10,11 +10,12 @@ use PhpParser\Node\Expr\ConstFetch;
 use PhpParser\Node\Expr\Yield_;
 use PhpParser\Node\Expr\YieldFrom;
 use PhpParser\Node\Name;
-use PhpParser\Node\Scalar\LNumber;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
+use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
 use TypePHP\Internal\Util\Config;
 
@@ -36,6 +37,27 @@ final class GeneratorEvaluator
         'iterable' => true,
         'traversable' => true,
         'iterator' => true,
+    ];
+
+    /**
+     * O(1) hash map of identifier key types satisfied by every auto-incremented integer key (0, 1, 2, ...).
+     *
+     * @var array<string, true>
+     */
+    private const OMITTED_KEY_COMPATIBLE_IDENTIFIERS = [
+        'int' => true,
+        'integer' => true,
+        'non-negative-int' => true,
+        'unsigned-int' => true,
+        'array-key' => true,
+        'scalar' => true,
+        'numeric' => true,
+        'number' => true,
+        'float' => true,
+        'double' => true,
+        'non-negative-float' => true,
+        'finite-float' => true,
+        'mixed' => true,
     ];
 
     /**
@@ -118,6 +140,58 @@ final class GeneratorEvaluator
     }
 
     /**
+     * Checks whether a generator key TypeNode is deterministically satisfied by every
+     * auto-incremented non-negative integer key (0, 1, 2, ...).
+     */
+    public static function isOmittedKeyStaticallySatisfied(?TypeNode $keyType): bool
+    {
+        if ($keyType === null) {
+            return true;
+        }
+
+        while ($keyType instanceof NullableTypeNode) {
+            $keyType = $keyType->type;
+        }
+
+        if ($keyType instanceof UnionTypeNode) {
+            foreach ($keyType->types as $member) {
+                if (self::isOmittedKeyStaticallySatisfied($member)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($keyType instanceof IdentifierTypeNode) {
+            return isset(self::OMITTED_KEY_COMPATIBLE_IDENTIFIERS[strtolower($keyType->name)]);
+        }
+
+        if ($keyType instanceof GenericTypeNode) {
+            if (\count($keyType->genericTypes) > 2) {
+                return false;
+            }
+
+            $base = strtolower((string) $keyType->type);
+            if ($base === 'int' || $base === 'integer') {
+                [$minResolvable, $min] = ScalarEvaluator::resolveRangeBound($keyType->genericTypes[0] ?? null, 'min');
+                [$maxResolvable, $max] = ScalarEvaluator::resolveRangeBound($keyType->genericTypes[1] ?? null, 'max');
+
+                return $minResolvable && $maxResolvable && ($min === null || $min <= 0) && $max === null;
+            }
+
+            if ($base === 'float' || $base === 'double') {
+                [$minResolvable, $min] = ScalarEvaluator::resolveFloatRangeBound($keyType->genericTypes[0] ?? null, 'min');
+                [$maxResolvable, $max] = ScalarEvaluator::resolveFloatRangeBound($keyType->genericTypes[1] ?? null, 'max');
+
+                return $minResolvable && $maxResolvable && ($min === null || (float) $min <= 0.0) && $max === null;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Determines whether `RuntimeTypeChecker::checkYield()` can be statically eliminated for a `yield` expression.
      */
     public static function canEliminateYield(
@@ -133,8 +207,11 @@ final class GeneratorEvaluator
         }
 
         if ($keyType !== null && ! self::isMixedType($keyType)) {
-            $keyExpr = $yieldNode->key ?? new LNumber(0);
-            if (! StaticTypeEvaluator::satisfies($keyExpr, $keyType, $currentFile, [], $currentNamespace)) {
+            if ($yieldNode->key === null) {
+                if (! self::isOmittedKeyStaticallySatisfied($keyType)) {
+                    return false;
+                }
+            } elseif (! StaticTypeEvaluator::satisfies($yieldNode->key, $keyType, $currentFile, [], $currentNamespace)) {
                 return false;
             }
         }

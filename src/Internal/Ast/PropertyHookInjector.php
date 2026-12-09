@@ -50,11 +50,32 @@ final class PropertyHookInjector
     private static function processGetHook(Node\PropertyHook $hook, string $propertyName): void
     {
         if ($hook->body instanceof Node\Expr) {
+            if ($hook->byRef) {
+                $hook->body = self::createByRefGetHookCheckCall($hook->body, $propertyName, $hook->getStartLine());
+
+                return;
+            }
+
             $checkCall = NodeBuilder::createPropertyCheckCall($hook->body, new Node\Expr\Variable('this'), $propertyName);
             $hook->body = NodeBuilder::createTernaryThrowExpr($checkCall);
         } elseif (\is_array($hook->body)) {
-            $hook->body = self::wrapHookReturnStatements($hook->body, $propertyName);
+            $hook->body = self::wrapHookReturnStatements($hook->body, $propertyName, $hook->byRef);
         }
+    }
+
+    private static function createByRefGetHookCheckCall(Node\Expr $valueExpr, string $propertyName, int $line): Node\Expr\StaticCall
+    {
+        return new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'checkPropertyHookGetByRef',
+            [
+                new Node\Arg($valueExpr),
+                new Node\Arg(new Node\Expr\Variable('this')),
+                new Node\Arg(new Node\Scalar\String_($propertyName)),
+                new Node\Arg(new Node\Scalar\MagicConst\File()),
+                new Node\Arg(new Node\Scalar\LNumber($line)),
+            ]
+        );
     }
 
     private static function processSetHook(Node\PropertyHook $hook, string $propertyName): void
@@ -117,12 +138,14 @@ final class PropertyHookInjector
      *
      * @return array<Node\Stmt>
      */
-    private static function wrapHookReturnStatements(array $stmts, string $propertyName): array
+    private static function wrapHookReturnStatements(array $stmts, string $propertyName, bool $byRef = false): array
     {
         $traverser = new NodeTraverser();
-        $traverser->addVisitor(new class ($propertyName) extends NodeVisitorAbstract {
-            public function __construct(private string $propertyName)
-            {
+        $traverser->addVisitor(new class ($propertyName, $byRef) extends NodeVisitorAbstract {
+            public function __construct(
+                private string $propertyName,
+                private bool $byRef
+            ) {
             }
 
             public function enterNode(Node $node): int|null
@@ -132,8 +155,22 @@ final class PropertyHookInjector
                 }
 
                 if ($node instanceof Node\Stmt\Return_ && $node->expr !== null) {
-                    $checkCall = NodeBuilder::createPropertyCheckCall($node->expr, new Node\Expr\Variable('this'), $this->propertyName);
-                    $node->expr = NodeBuilder::createTernaryThrowExpr($checkCall);
+                    if ($this->byRef) {
+                        $node->expr = new Node\Expr\StaticCall(
+                            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                            'checkPropertyHookGetByRef',
+                            [
+                                new Node\Arg($node->expr),
+                                new Node\Arg(new Node\Expr\Variable('this')),
+                                new Node\Arg(new Node\Scalar\String_($this->propertyName)),
+                                new Node\Arg(new Node\Scalar\MagicConst\File()),
+                                new Node\Arg(new Node\Scalar\LNumber($node->getStartLine())),
+                            ]
+                        );
+                    } else {
+                        $checkCall = NodeBuilder::createPropertyCheckCall($node->expr, new Node\Expr\Variable('this'), $this->propertyName);
+                        $node->expr = NodeBuilder::createTernaryThrowExpr($checkCall);
+                    }
                 }
 
                 return null;

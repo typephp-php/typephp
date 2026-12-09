@@ -388,7 +388,8 @@ final class ParamChecker
                 $registry,
                 $sensitiveParams,
                 $contract['paramConditionals'] ?? null,
-                ! isset($contract['constrainedTypes'])
+                ! isset($contract['constrainedTypes']),
+                $contract['byRefInvariantParams'] ?? []
             );
         }
 
@@ -445,7 +446,8 @@ final class ParamChecker
             $hasMethodTemplates,
             $functionKind === self::KIND_CONSTRUCT,
             $contract['hasCrossReferencedBounds'] ?? true,
-            $selfVerifiedParams
+            $selfVerifiedParams,
+            $contract['byRefInvariantParams'] ?? []
         );
     }
 
@@ -536,6 +538,7 @@ final class ParamChecker
      * @param array<string, mixed> $vars
      * @param array<string, bool> $sensitiveParams
      * @param array<string, true>|null $paramConditionals
+     * @param array<string, true> $byRefInvariantParams
      */
     public static function validateSimpleParams(
         array $types,
@@ -544,7 +547,8 @@ final class ParamChecker
         TypeValidatorRegistry $registry,
         array $sensitiveParams = [],
         ?array $paramConditionals = null,
-        bool $filterUnconstrained = false
+        bool $filterUnconstrained = false,
+        array $byRefInvariantParams = []
     ): ?ErrorMessage {
         $hasSensitive = $sensitiveParams !== [];
         $hasConditionals = $paramConditionals !== null && $paramConditionals !== [];
@@ -606,7 +610,18 @@ final class ParamChecker
             }
 
             $isSensitive = $hasSensitive && ($sensitiveParams[$paramName] ?? false);
-            $err = $registry->validate($val, $typeNode, '', $isSensitive);
+            if (isset($byRefInvariantParams[$paramName])) {
+                $prevInvariant = TemplateManager::$forceInvariantBinding;
+                TemplateManager::$forceInvariantBinding = true;
+
+                try {
+                    $err = $registry->validate($val, $typeNode, '', $isSensitive);
+                } finally {
+                    TemplateManager::$forceInvariantBinding = $prevInvariant;
+                }
+            } else {
+                $err = $registry->validate($val, $typeNode, '', $isSensitive);
+            }
             if ($err !== null) {
                 return ErrorFactory::createError($effectiveFunction . '(): Argument $' . $paramName . $err->getMessage());
             }
@@ -726,6 +741,7 @@ final class ParamChecker
      * @param array<string, TemplateTagValueNode> $classTemplates
      * @param array<string, bool> $sensitiveParams
      * @param array<string, true> $selfVerifiedParams
+     * @param array<string, true> $byRefInvariantParams
      */
     private static function validateAllParameters(
         array $contractTypes,
@@ -744,7 +760,8 @@ final class ParamChecker
         bool $hasMethodTemplates = false,
         bool $isConstructor = false,
         bool $hasCrossReferencedBounds = true,
-        array $selfVerifiedParams = []
+        array $selfVerifiedParams = [],
+        array $byRefInvariantParams = []
     ): ?ErrorMessage {
         $templateCount = \count($allTemplates);
         $hasClassTemplates = \count($classTemplates) > 0;
@@ -790,7 +807,8 @@ final class ParamChecker
                 $classTemplates,
                 $vars,
                 $thisOrClass,
-                $isSensitive
+                $isSensitive,
+                isset($byRefInvariantParams[$paramName])
             );
 
             if ($err !== null) {
@@ -2900,7 +2918,8 @@ final class ParamChecker
         array $classTemplates = [],
         array $vars = [],
         object|string|null $thisOrClass = null,
-        bool $isSensitive = false
+        bool $isSensitive = false,
+        bool $isByRefInvariant = false
     ): ?ErrorMessage {
         if ($typeNode instanceof IdentifierTypeNode && isset($templates[$typeNode->name])) {
             return self::resolveTemplateParam($typeNode, $val, $paramName, $effectiveFunction, $thisObj, $templates, $registry, $classTemplates, $thisOrClass);
@@ -3001,7 +3020,18 @@ final class ParamChecker
             }
         }
 
-        $err = $registry->validate($val, $typeNode, $effectiveFunction . '(): Argument $' . $paramName, $isSensitive);
+        if ($isByRefInvariant) {
+            $prevInvariant = TemplateManager::$forceInvariantBinding;
+            TemplateManager::$forceInvariantBinding = true;
+
+            try {
+                $err = $registry->validate($val, $typeNode, $effectiveFunction . '(): Argument $' . $paramName, $isSensitive);
+            } finally {
+                TemplateManager::$forceInvariantBinding = $prevInvariant;
+            }
+        } else {
+            $err = $registry->validate($val, $typeNode, $effectiveFunction . '(): Argument $' . $paramName, $isSensitive);
+        }
         if ($err !== null) {
             return $err;
         }

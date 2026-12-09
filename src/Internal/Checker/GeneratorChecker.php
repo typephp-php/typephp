@@ -230,7 +230,7 @@ final class GeneratorChecker
         }
 
         $keyOp = $types[4];
-        if ($key !== null && $keyOp !== self::OP_NONE) {
+        if ($keyOp !== self::OP_NONE) {
             $keyExtra = $types[5];
             $keyOk = match ($keyOp) {
                 self::OP_INT => \is_int($key),
@@ -249,6 +249,7 @@ final class GeneratorChecker
                     || (\is_object($key) && ($keyExtra & self::BIT_OBJECT) !== 0)
                     || (\is_bool($key) && ($keyExtra & self::BIT_BOOL) !== 0)
                     || (\is_float($key) && ($keyExtra & self::BIT_FLOAT) !== 0)
+                    || ($key === null && ($keyExtra & self::BIT_NULL) !== 0)
                     || (\is_array($key) && ($keyExtra & self::BIT_ARRAY) !== 0)
                 ),
                 self::OP_GENERIC_1 => \is_object($key)

@@ -1352,6 +1352,10 @@ final class MemberAssignChecker
                 }
 
                 if (\is_object($objectOrClass)) {
+                    if (\PHP_VERSION_ID >= 80400 && $refProp->isVirtual()) {
+                        return $refProp->hasHook(\PropertyHookType::Get) ? $refProp->getValue($objectOrClass) : [];
+                    }
+
                     return $refProp->isInitialized($objectOrClass) ? $refProp->getValue($objectOrClass) : [];
                 }
             } elseif (\is_object($objectOrClass)) {

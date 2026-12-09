@@ -20,6 +20,7 @@ use TypePHP\Internal\Checker\ConditionalChecker;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
@@ -100,6 +101,15 @@ final class ArrayShapeValidator implements TypeValidatorInterface
 
     public function validate(mixed $value, TypeNode $node, string $context, TypeValidatorRegistry $registry, bool $isSensitive = false): ?ErrorMessage
     {
+        if (TemplateManager::$forceInvariantBinding) {
+            TemplateManager::$forceInvariantBinding = false;
+
+            try {
+                return $this->validate($value, $node, $context, $registry, $isSensitive);
+            } finally {
+                TemplateManager::$forceInvariantBinding = true;
+            }
+        }
         if (! \is_array($value)) {
             return ErrorFactory::createError($context . ' must be of type array, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
         }

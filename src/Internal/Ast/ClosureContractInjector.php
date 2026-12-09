@@ -114,7 +114,19 @@ final class ClosureContractInjector
         }
 
         $hasParamOutDoc = $paramOutTags !== [];
-        $hasParamOut = $byRefParams !== [] && $hasParamOutDoc;
+        $checkedByRefParams = [];
+        foreach ($byRefParams as $pName) {
+            if (
+                isset($paramOutTags[$pName])
+                || isset($paramOutTags[''])
+                || (isset($resolvedParamTypes[$pName]) && ! FunctionContractInjector::isUnconstrainedDocType($resolvedParamTypes[$pName]))
+                || (isset($resolvedParamTypes['']) && ! FunctionContractInjector::isUnconstrainedDocType($resolvedParamTypes['']))
+            ) {
+                $checkedByRefParams[] = $pName;
+            }
+        }
+
+        $hasParamOut = $checkedByRefParams !== [];
 
         $hasParam = $paramCount > 0 && (
             $hasParamOutDoc
@@ -171,7 +183,7 @@ final class ClosureContractInjector
                 $thisArg,
                 $hasParam,
                 $hasReturn,
-                $hasParamOut ? $byRefParams : [],
+                $checkedByRefParams,
                 $needsReturnVars,
                 $isNativeVoid,
                 $returnTypeNode,
@@ -191,7 +203,7 @@ final class ClosureContractInjector
             $thisArg,
             $hasParam,
             $hasReturn,
-            $hasParamOut ? $byRefParams : [],
+            $checkedByRefParams,
             $needsReturnVars,
             $isNativeVoid,
             $hasMethodTemplates,
@@ -708,77 +720,128 @@ final class ClosureContractInjector
                 }
 
                 if ($n instanceof Node\Stmt\Return_) {
-                    $exitStmts = $this->byRefParams !== []
-                        ? ClosureContractInjector::buildClosureParamOutCheckStmts(
+                    $hasExitGuards = $this->byRefParams !== [];
+
+                    if ($this->isNativeVoid || $this->isByRefReturn || ($n->expr === null && ! $this->hasReturn)) {
+                        $exitStmts = $hasExitGuards
+                            ? ClosureContractInjector::buildClosureParamOutCheckStmts(
+                                $this->closureKey,
+                                $this->descVar,
+                                $this->byRefParams,
+                                $this->thisArg,
+                                $this->needsReturnVars
+                            )
+                            : [];
+
+                        if ($exitStmts !== []) {
+                            $this->emitted = true;
+                        }
+
+                        $preEvalStmts = ($exitStmts !== [] || ($this->isByRefReturn && $this->hasReturn))
+                            ? FunctionContractInjector::hoistReturnExprForExitChecks($n, $this->isByRefReturn)
+                            : [];
+
+                        if (! $this->hasReturn) {
+                            return $exitStmts !== [] ? [...$preEvalStmts, ...$exitStmts, $n] : null;
+                        }
+
+                        $this->emitted = true;
+                        $exprToWrap = $n->expr ?? new Node\Expr\ConstFetch(new Node\Name('null'));
+                        $checkCall = ClosureContractInjector::buildClosureReturnCheckCall(
                             $this->closureKey,
                             $this->descVar,
-                            $this->byRefParams,
+                            $exprToWrap,
                             $this->thisArg,
                             $this->needsReturnVars
-                        )
-                        : [];
+                        );
 
-                    if ($exitStmts !== []) {
-                        $this->emitted = true;
+                        if ($this->isNativeVoid) {
+                            return [...$preEvalStmts, ...$exitStmts, ...FunctionContractInjector::buildVoidReturnGuard($checkCall)];
+                        }
+
+                        return [...$preEvalStmts, ...$exitStmts, ...FunctionContractInjector::buildByRefReturnGuard($checkCall, $n, $n->getStartLine())];
                     }
 
                     $originalExpr = $n->expr;
-                    $preEvalStmts = ($exitStmts !== [] || ($this->isByRefReturn && $this->hasReturn))
-                        ? FunctionContractInjector::hoistReturnExprForExitChecks($n, $this->isByRefReturn)
-                        : [];
-
-                    if (! $this->hasReturn) {
-                        return $exitStmts !== [] ? [...$preEvalStmts, ...$exitStmts, $n] : null;
-                    }
-
-                    $isReturnElimSafe = ! $this->isByRefReturn
-                        && ! $this->isNativeVoid
-                        && $this->returnTypeNode !== null
-                        && EliminationSafetyPolicy::isReturnEliminationSafe($this->closureNode, null, $this->returnTypeNode);
-
-                    if (FunctionContractInjector::inlineVarSubsumesReturn(
-                        $n,
-                        $this->returnTypeNode,
-                        $isReturnElimSafe,
-                        $this->effectiveAliases,
-                        $this->currentFile,
-                        $this->currentNamespace
-                    )) {
-                        return $exitStmts !== [] ? [...$preEvalStmts, ...$exitStmts, $n] : null;
-                    }
-
+                    $needsHoist = $hasExitGuards && $originalExpr !== null && ! FunctionContractInjector::isTrivialPureReturnExpr($originalExpr);
                     $origExprOrNull = $originalExpr ?? new Node\Expr\ConstFetch(new Node\Name('null'));
-                    $assignedExpr = $n->getAttribute('typephp_preceding_assign_expr');
-                    $candidateExpr = ($assignedExpr instanceof Node\Expr) ? $assignedExpr : $origExprOrNull;
+                    $valueExpr = $needsHoist ? new Node\Expr\Variable('__typephpRetVal') : $origExprOrNull;
 
-                    if (
-                        $isReturnElimSafe
-                        && StaticTypeEvaluator::satisfies($candidateExpr, $this->returnTypeNode, $this->currentFile, [], $this->currentNamespace)
-                    ) {
-                        return $exitStmts !== [] ? [...$preEvalStmts, ...$exitStmts, $n] : null;
+                    $skipReturnCheck = ! $this->hasReturn;
+
+                    if (! $skipReturnCheck) {
+                        $isReturnElimSafe = $this->returnTypeNode !== null
+                            && EliminationSafetyPolicy::isReturnEliminationSafe($this->closureNode, null, $this->returnTypeNode);
+
+                        $skipReturnCheck = FunctionContractInjector::inlineVarSubsumesReturn(
+                            $n,
+                            $this->returnTypeNode,
+                            $isReturnElimSafe,
+                            $this->effectiveAliases,
+                            $this->currentFile,
+                            $this->currentNamespace
+                        );
+
+                        if (! $skipReturnCheck && $isReturnElimSafe && $this->returnTypeNode !== null) {
+                            $assignedExpr = $n->getAttribute('typephp_preceding_assign_expr');
+                            $candidateExpr = ($assignedExpr instanceof Node\Expr) ? $assignedExpr : $origExprOrNull;
+                            $skipReturnCheck = StaticTypeEvaluator::satisfies(
+                                $candidateExpr,
+                                $this->returnTypeNode,
+                                $this->currentFile,
+                                [],
+                                $this->currentNamespace
+                            );
+                        }
+                    }
+
+                    if ($skipReturnCheck) {
+                        if (! $hasExitGuards) {
+                            return null;
+                        }
+
+                        $this->emitted = true;
+                        $n->expr = ClosureContractInjector::wrapClosureReturnExprWithExitGuards(
+                            $this->closureKey,
+                            $this->descVar,
+                            $originalExpr,
+                            $valueExpr,
+                            $needsHoist,
+                            $this->byRefParams,
+                            $this->thisArg,
+                            $n->getStartLine(),
+                            $this->needsReturnVars
+                        );
+
+                        return null;
                     }
 
                     $this->emitted = true;
-                    $exprToWrap = $n->expr ?? new Node\Expr\ConstFetch(new Node\Name('null'));
                     $checkCall = ClosureContractInjector::buildClosureReturnCheckCall(
                         $this->closureKey,
                         $this->descVar,
-                        $exprToWrap,
+                        $valueExpr,
                         $this->thisArg,
                         $this->needsReturnVars
                     );
 
-                    if ($this->isNativeVoid) {
-                        return [...$preEvalStmts, ...$exitStmts, ...FunctionContractInjector::buildVoidReturnGuard($checkCall)];
-                    }
+                    $resultExpr = FunctionContractInjector::buildTernaryReturnExpr($checkCall, $n->getStartLine());
 
-                    if ($this->isByRefReturn) {
-                        return [...$preEvalStmts, ...$exitStmts, ...FunctionContractInjector::buildByRefReturnGuard($checkCall, $n, $n->getStartLine())];
-                    }
+                    $n->expr = $hasExitGuards
+                        ? ClosureContractInjector::wrapClosureReturnExprWithExitGuards(
+                            $this->closureKey,
+                            $this->descVar,
+                            $originalExpr,
+                            $resultExpr,
+                            $needsHoist,
+                            $this->byRefParams,
+                            $this->thisArg,
+                            $n->getStartLine(),
+                            $this->needsReturnVars
+                        )
+                        : $resultExpr;
 
-                    $n->expr = FunctionContractInjector::buildTernaryReturnExpr($checkCall, $n->getStartLine());
-
-                    return $exitStmts !== [] ? [...$preEvalStmts, ...$exitStmts, $n] : null;
+                    return null;
                 }
 
                 return null;
@@ -877,6 +940,8 @@ final class ClosureContractInjector
             FunctionContractInjector::tagPrecedingAssignments($stmts, $refTaintedVars);
         }
 
+        $needsGenKeyTracker = FunctionContractInjector::needsGeneratorKeyTracker($stmts, $genContract);
+
         $traverser = new NodeTraverser();
         $visitor = new class (
             $closureKey,
@@ -889,9 +954,12 @@ final class ClosureContractInjector
             $byRefParams,
             $currentNamespace,
             $effectiveAliases,
-            $refTaintedVars
+            $refTaintedVars,
+            $needsGenKeyTracker
         ) extends NodeVisitorAbstract {
             public bool $emitted = false;
+
+            private int $yieldKeyCounter = 0;
 
             /**
              * @param array{key: ?TypeNode, value: ?TypeNode, send: ?TypeNode, return: ?TypeNode}|null $genContract
@@ -911,7 +979,8 @@ final class ClosureContractInjector
                 private array $byRefParams,
                 private ?string $currentNamespace,
                 private array $effectiveAliases,
-                private array $refTaintedVars
+                private array $refTaintedVars,
+                private bool $needsGenKeyTracker
             ) {
             }
 
@@ -965,7 +1034,7 @@ final class ClosureContractInjector
                     $wrapSend = $sendContract === null
                         || ! GeneratorEvaluator::canEliminateSend($sendContract['send']);
 
-                    if (! $wrapYield && ! $wrapSend && $this->byRefParams === []) {
+                    if (! $wrapYield && ! $wrapSend && $this->byRefParams === [] && ! $this->needsGenKeyTracker) {
                         return null;
                     }
 
@@ -979,7 +1048,9 @@ final class ClosureContractInjector
                         $wrapYield,
                         $wrapSend,
                         $this->byRefParams,
-                        $this->needsReturnVars
+                        $this->needsReturnVars,
+                        $this->needsGenKeyTracker,
+                        $this->yieldKeyCounter++
                     );
                 }
 
@@ -1034,42 +1105,26 @@ final class ClosureContractInjector
                     }
                     $n->setAttribute('typephp_generator_return_wrapped', true);
 
-                    $exitStmts = $this->byRefParams !== []
-                        ? ClosureContractInjector::buildClosureParamOutCheckStmts(
-                            $this->closureKey,
-                            $this->descVar,
-                            $this->byRefParams,
-                            $this->thisArg,
-                            $this->needsReturnVars
-                        )
-                        : [];
-
-                    if ($exitStmts !== []) {
-                        $this->emitted = true;
-                    }
-
+                    $hasExitGuards = $this->byRefParams !== [];
                     $originalExpr = $n->expr;
-                    $preEvalStmts = $exitStmts !== []
-                        ? FunctionContractInjector::hoistReturnExprForExitChecks($n, false)
-                        : [];
+                    $needsHoist = $hasExitGuards && $originalExpr !== null && ! FunctionContractInjector::isTrivialPureReturnExpr($originalExpr);
+                    $origExprOrNull = $originalExpr ?? new Node\Expr\ConstFetch(new Node\Name('null'));
+                    $valueExpr = $needsHoist ? new Node\Expr\Variable('__typephpRetVal') : $origExprOrNull;
 
-                    if (FunctionContractInjector::inlineVarSubsumesReturn(
+                    $skipGenReturnCheck = FunctionContractInjector::inlineVarSubsumesReturn(
                         $n,
                         $this->genContract['return'] ?? null,
                         $this->genContract !== null,
                         $this->effectiveAliases,
                         $this->currentFile,
                         $this->currentNamespace
-                    )) {
-                        return $exitStmts !== [] ? [...$preEvalStmts, ...$exitStmts, $n] : null;
-                    }
+                    );
 
-                    $origExprOrNull = $originalExpr ?? new Node\Expr\ConstFetch(new Node\Name('null'));
-                    $assignedExpr = $n->getAttribute('typephp_preceding_assign_expr');
-                    $candidateExpr = ($assignedExpr instanceof Node\Expr) ? $assignedExpr : $origExprOrNull;
+                    if (! $skipGenReturnCheck) {
+                        $assignedExpr = $n->getAttribute('typephp_preceding_assign_expr');
+                        $candidateExpr = ($assignedExpr instanceof Node\Expr) ? $assignedExpr : $origExprOrNull;
 
-                    if (
-                        ($this->genContract !== null
+                        $skipGenReturnCheck = ($this->genContract !== null
                             && GeneratorEvaluator::canEliminateGeneratorReturn(
                                 $candidateExpr,
                                 $this->genContract['return'],
@@ -1077,13 +1132,43 @@ final class ClosureContractInjector
                                 [],
                                 $this->currentNamespace
                             ))
-                        || ($this->explicitGenContract !== null && $this->explicitGenContract['return'] === null)
-                    ) {
-                        return $exitStmts !== [] ? [...$preEvalStmts, ...$exitStmts, $n] : $n;
+                            || ($this->explicitGenContract !== null && $this->explicitGenContract['return'] === null);
+                    }
+
+                    if ($skipGenReturnCheck) {
+                        if (! $hasExitGuards) {
+                            return $n;
+                        }
+
+                        $this->emitted = true;
+                        if ($originalExpr === null) {
+                            $exitStmts = ClosureContractInjector::buildClosureParamOutCheckStmts(
+                                $this->closureKey,
+                                $this->descVar,
+                                $this->byRefParams,
+                                $this->thisArg,
+                                $this->needsReturnVars
+                            );
+
+                            return [...$exitStmts, $n];
+                        }
+
+                        $n->expr = ClosureContractInjector::wrapClosureReturnExprWithExitGuards(
+                            $this->closureKey,
+                            $this->descVar,
+                            $originalExpr,
+                            $valueExpr,
+                            $needsHoist,
+                            $this->byRefParams,
+                            $this->thisArg,
+                            $n->getStartLine(),
+                            $this->needsReturnVars
+                        );
+
+                        return $n;
                     }
 
                     $this->emitted = true;
-                    $exprToWrap = $n->expr ?? new Node\Expr\ConstFetch(new Node\Name('null'));
                     $scopeArg = new Node\Expr\BinaryOp\Coalesce(
                         new Node\Expr\Variable('__typephpScope'),
                         new Node\Expr\ConstFetch(new Node\Name('null'))
@@ -1094,15 +1179,29 @@ final class ClosureContractInjector
                         [
                             new Node\Arg(new Node\Scalar\String_($this->closureKey)),
                             new Node\Arg(clone $this->descVar),
-                            new Node\Arg($exprToWrap),
+                            new Node\Arg($valueExpr),
                             new Node\Arg(clone $this->thisArg),
                             new Node\Arg($scopeArg),
                         ]
                     );
 
-                    $n->expr = FunctionContractInjector::buildTernaryReturnExpr($checkCall, $n->getStartLine());
+                    $resultExpr = FunctionContractInjector::buildTernaryReturnExpr($checkCall, $n->getStartLine());
 
-                    return $exitStmts !== [] ? [...$preEvalStmts, ...$exitStmts, $n] : $n;
+                    $n->expr = $hasExitGuards
+                        ? ClosureContractInjector::wrapClosureReturnExprWithExitGuards(
+                            $this->closureKey,
+                            $this->descVar,
+                            $originalExpr,
+                            $resultExpr,
+                            $needsHoist,
+                            $this->byRefParams,
+                            $this->thisArg,
+                            $n->getStartLine(),
+                            $this->needsReturnVars
+                        )
+                        : $resultExpr;
+
+                    return $n;
                 }
 
                 return null;
@@ -1113,6 +1212,18 @@ final class ClosureContractInjector
         /** @var array<Node\Stmt> $newStmts */
         $newStmts = $traverser->traverse($stmts);
         $emitted = $visitor->emitted;
+
+        if ($needsGenKeyTracker) {
+            $emitted = true;
+            $genKeyInitStmt = new Node\Stmt\Expression(
+                new Node\Expr\Assign(
+                    new Node\Expr\Variable('__typephpGenKey'),
+                    new Node\Scalar\LNumber(-1)
+                )
+            );
+            $genKeyInitStmt->setAttribute('typephp_injected', true);
+            $newStmts = [$genKeyInitStmt, ...$newStmts];
+        }
 
         $lastStmt = FunctionContractInjector::getLastEffectiveStatement($newStmts);
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
@@ -1271,6 +1382,38 @@ final class ClosureContractInjector
     }
 
     /**
+     * @param array<string> $byRefParamNames
+     */
+    public static function wrapClosureReturnExprWithExitGuards(
+        string $closureKey,
+        Node\Expr $descExpr,
+        ?Node\Expr $originalExpr,
+        Node\Expr $resultExpr,
+        bool $needsHoist,
+        array $byRefParamNames,
+        Node\Expr $thisArg,
+        ?int $line = null,
+        bool $needsReturnVars = false
+    ): Node\Expr {
+        $guarded = $byRefParamNames !== []
+            ? self::buildClosureParamOutGuardExpr($closureKey, $descExpr, $byRefParamNames, $resultExpr, $thisArg, $line, $needsReturnVars)
+            : $resultExpr;
+
+        if ($needsHoist && $originalExpr !== null) {
+            $guarded = new Node\Expr\Ternary(
+                new Node\Expr\BinaryOp\BooleanAnd(
+                    new Node\Expr\Assign(new Node\Expr\Variable('__typephpRetVal'), $originalExpr),
+                    new Node\Expr\ConstFetch(new Node\Name('false'))
+                ),
+                new Node\Expr\ConstFetch(new Node\Name('null')),
+                $guarded
+            );
+        }
+
+        return $guarded;
+    }
+
+    /**
      * @param array<string> $byRefParams
      */
     public static function buildWrappedClosureYieldNode(
@@ -1281,27 +1424,82 @@ final class ClosureContractInjector
         bool $wrapYield = true,
         bool $wrapSend = true,
         array $byRefParams = [],
-        bool $needsReturnVars = false
+        bool $needsReturnVars = false,
+        bool $needsGenKeyTracker = false,
+        int $yieldKeyIndex = 0
     ): Node\Expr {
         $scopeArg = new Node\Expr\BinaryOp\Coalesce(
             new Node\Expr\Variable('__typephpScope'),
             new Node\Expr\ConstFetch(new Node\Name('null'))
         );
 
+        $preEvalHoistedValue = null;
+
+        if ($needsGenKeyTracker) {
+            if ($n->key !== null) {
+                $keyTemp = new Node\Expr\Variable('__typephpYldKey' . $yieldKeyIndex);
+                $trackCall = new Node\Expr\FuncCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::trackYieldKey'),
+                    [
+                        new Node\Arg($n->key),
+                        new Node\Arg(new Node\Expr\Variable('__typephpGenKey')),
+                    ]
+                );
+                $keyAssign = new Node\Expr\Assign($keyTemp, $trackCall);
+                $keyAssign->setAttribute('typephp_needs_parens', true);
+                $n->key = $keyAssign;
+                $checkKeyExpr = clone $keyTemp;
+            } else {
+                $checkKeyExpr = new Node\Expr\PreInc(new Node\Expr\Variable('__typephpGenKey'));
+                if (! $wrapYield) {
+                    $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                    $incFirst = new Node\Expr\Ternary(clone $checkKeyExpr, $falseNode, clone $falseNode);
+                    $n->value = new Node\Expr\Ternary(
+                        $incFirst,
+                        new Node\Expr\ConstFetch(new Node\Name('null')),
+                        $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))
+                    );
+                } elseif (FunctionContractInjector::exprContainsYield($n->value)) {
+                    $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                    $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                    $preEvalHoistedValue = [
+                        new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))), $falseNode, clone $falseNode),
+                        clone $valTemp,
+                    ];
+                }
+            }
+        } elseif ($n->key !== null) {
+            if ($wrapYield && FunctionContractInjector::exprMayMutateVar($n->key)) {
+                $keyTemp = new Node\Expr\Variable('__typephpYldKey' . $yieldKeyIndex);
+                $keyAssign = new Node\Expr\Assign($keyTemp, $n->key);
+                $keyAssign->setAttribute('typephp_needs_parens', true);
+                $n->key = $keyAssign;
+                $checkKeyExpr = clone $keyTemp;
+            } else {
+                $checkKeyExpr = clone $n->key;
+            }
+        } else {
+            $checkKeyExpr = new Node\Scalar\LNumber(0);
+        }
+
         if ($wrapYield) {
+            $valArgExpr = $preEvalHoistedValue !== null
+                ? $preEvalHoistedValue[1]
+                : ($n->value ?? new Node\Expr\ConstFetch(new Node\Name('null')));
+
             $checkYieldCall = new Node\Expr\FuncCall(
                 new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkClosureYield'),
                 [
                     new Node\Arg(new Node\Scalar\String_($closureKey)),
                     new Node\Arg(clone $descExpr),
-                    new Node\Arg($n->key ?? new Node\Expr\ConstFetch(new Node\Name('null'))),
-                    new Node\Arg($n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))),
+                    new Node\Arg($checkKeyExpr),
+                    new Node\Arg($valArgExpr),
                     new Node\Arg(clone $thisArg),
                     new Node\Arg(clone $scopeArg),
                 ]
             );
 
-            $n->value = new Node\Expr\Ternary(
+            $wrappedVal = new Node\Expr\Ternary(
                 new Node\Expr\Instanceof_(
                     new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
                     new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
@@ -1309,6 +1507,10 @@ final class ClosureContractInjector
                 FunctionContractInjector::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
                 new Node\Expr\Variable('__typephpYld')
             );
+
+            $n->value = $preEvalHoistedValue !== null
+                ? new Node\Expr\Ternary($preEvalHoistedValue[0], new Node\Expr\ConstFetch(new Node\Name('null')), $wrappedVal)
+                : $wrappedVal;
         }
 
         if ($byRefParams !== []) {
@@ -1446,6 +1648,7 @@ final class ClosureContractInjector
                     new Node\ArrayItem(self::boolAst(self::astParamIsSensitive($param))),
                     new Node\ArrayItem(self::boolAst(! $param->variadic && self::isAstNonNullArrayType($param->type))),
                     new Node\ArrayItem(self::boolAst(self::isAstArrayOrIterableType($param->type))),
+                    new Node\ArrayItem(self::boolAst($param->byRef)),
                 ])
             );
         }

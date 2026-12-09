@@ -263,7 +263,7 @@ final class ScalarEvaluator
      *
      * @return array{0: bool, 1: ?int}
      */
-    private static function resolveRangeBound(?TypeNode $boundNode, string $unboundedKeyword): array
+    public static function resolveRangeBound(?TypeNode $boundNode, string $unboundedKeyword): array
     {
         if ($boundNode === null) {
             return [true, null];
@@ -363,7 +363,7 @@ final class ScalarEvaluator
      *
      * @return array{0: bool, 1: int|float|null}
      */
-    private static function resolveFloatRangeBound(?TypeNode $boundNode, string $unboundedKeyword): array
+    public static function resolveFloatRangeBound(?TypeNode $boundNode, string $unboundedKeyword): array
     {
         if ($boundNode === null) {
             return [true, null];

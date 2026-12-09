@@ -134,6 +134,16 @@ final class GenericValidator implements TypeValidatorInterface
 
         $kind = $compiled[0];
 
+        if (TemplateManager::$forceInvariantBinding && $kind !== self::KIND_OBJECT_GENERIC && $kind !== self::KIND_NEW_OBJECT) {
+            TemplateManager::$forceInvariantBinding = false;
+
+            try {
+                return $this->validate($value, $node, $context, $registry, $isSensitive);
+            } finally {
+                TemplateManager::$forceInvariantBinding = true;
+            }
+        }
+
         if ($kind === self::KIND_LIST) {
             if (! \is_array($value) || ($value !== [] && ! array_is_list($value))) {
                 return ErrorFactory::createError($context . ' must be a list, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');

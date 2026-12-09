@@ -12,6 +12,7 @@ use ReflectionProperty;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Generics\TemplateManager;
 
 /**
  * @internal Validates stdClass dynamic properties and custom class instances against PHPDoc object shape structures.
@@ -46,6 +47,15 @@ final class ObjectShapeValidator implements TypeValidatorInterface
         TypeValidatorRegistry $registry,
         bool $isSensitive = false
     ): ?ErrorMessage {
+        if (TemplateManager::$forceInvariantBinding) {
+            TemplateManager::$forceInvariantBinding = false;
+
+            try {
+                return $this->validate($value, $node, $context, $registry, $isSensitive);
+            } finally {
+                TemplateManager::$forceInvariantBinding = true;
+            }
+        }
         if (! \is_object($value)) {
             return ErrorFactory::createError($context . ' must be of type object, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
         }
@@ -106,15 +116,27 @@ final class ObjectShapeValidator implements TypeValidatorInterface
             $refProp = self::$propertyCache[$className][$propName];
 
             if ($refProp instanceof ReflectionProperty) {
-                if (! $refProp->isInitialized($value)) {
-                    if (! $item->optional) {
-                        return ErrorFactory::createError($context . " property '$propName' is uninitialized");
+                if (\PHP_VERSION_ID >= 80400 && $refProp->isVirtual()) {
+                    if (! $refProp->hasHook(\PropertyHookType::Get)) {
+                        if (! $item->optional) {
+                            return ErrorFactory::createError($context . " property '$propName' is write-only");
+                        }
+
+                        continue;
                     }
 
-                    continue;
-                }
+                    $propValue = $refProp->getValue($value);
+                } else {
+                    if (! $refProp->isInitialized($value)) {
+                        if (! $item->optional) {
+                            return ErrorFactory::createError($context . " property '$propName' is uninitialized");
+                        }
 
-                $propValue = $refProp->getValue($value);
+                        continue;
+                    }
+
+                    $propValue = $refProp->getValue($value);
+                }
             } else {
                 // @phpstan-ignore property.dynamicName
                 if (! isset($value->$propName) && ! property_exists($value, $propName)) {

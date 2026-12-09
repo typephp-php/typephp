@@ -45,13 +45,12 @@ final class ParamOutChecker
             return null;
         }
 
-        if (isset(self::$noParamOutContractCache[$function])) {
-            return null;
-        }
-
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
 
         if ($effectiveFunction === '') {
+            if ($thisOrClass === null && isset(self::$noParamOutContractCache[$function])) {
+                return null;
+            }
             $effectiveFunction = ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObj);
         }
 
@@ -76,7 +75,7 @@ final class ParamOutChecker
         $typeNode = $paramOuts[$paramName];
         $allTemplates = [...($contract['classTemplates'] ?? []), ...($contract['templates'] ?? [])];
         $boundTemplates = (\count($allTemplates) > 0)
-            ? TemplateManager::getBoundTemplates($effectiveFunction, $thisObj, $allTemplates)
+            ? TemplateManager::getBoundTemplates($effectiveFunction, $thisOrClass, $allTemplates)
             : [];
 
         if (ConditionalChecker::containsConditional($typeNode)) {

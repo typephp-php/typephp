@@ -477,7 +477,7 @@ final class IterableWrapper
         if ($typeNode instanceof IdentifierTypeNode) {
             $name = $typeNode->name;
             $lower = strtolower($name);
-            if ($lower === 'mixed' || ($isKey && $lower === 'array-key')) {
+            if ($lower === 'mixed') {
                 return [self::OP_NONE, null];
             }
 
@@ -503,7 +503,7 @@ final class IterableWrapper
         if ($typeNode instanceof UnionTypeNode) {
             $mask = self::compilePrimitiveUnionMask($typeNode);
             if ($mask === (self::BIT_INT | self::BIT_STRING)) {
-                return $isKey ? [self::OP_NONE, null] : [self::OP_ARRAY_KEY, null];
+                return [self::OP_ARRAY_KEY, null];
             }
 
             return $mask !== 0 ? [self::OP_MASK, $mask] : [self::OP_FALLBACK, null];
@@ -593,7 +593,7 @@ final class IterableWrapper
         }
 
         $keyName = $keyTypeNode instanceof IdentifierTypeNode ? strtolower($keyTypeNode->name) : null;
-        if ($keyName === 'mixed' || $keyName === 'array-key') {
+        if ($keyName === 'mixed') {
             $keyTypeNode = null;
         }
         $valName = $itemTypeNode instanceof IdentifierTypeNode ? strtolower($itemTypeNode->name) : null;
@@ -616,7 +616,7 @@ final class IterableWrapper
         ) ? $itemTypeNode->name : null;
 
         return function (mixed $key, mixed $value) use ($registry, $keyTypeNode, $itemTypeNode, $keyName, $valName, $keyMask, $valMask, $valGenericSpec, $valClass, $prefix, $function): void {
-            if ($keyTypeNode !== null && $key !== null) {
+            if ($keyTypeNode !== null) {
                 $keyOk = $keyMask !== 0
                     ? (
                         (\is_string($key) && ($keyMask & self::BIT_STRING) !== 0)
@@ -624,11 +624,13 @@ final class IterableWrapper
                         || (\is_object($key) && ($keyMask & self::BIT_OBJECT) !== 0)
                         || (\is_bool($key) && ($keyMask & self::BIT_BOOL) !== 0)
                         || (\is_float($key) && ($keyMask & self::BIT_FLOAT) !== 0)
+                        || ($key === null && ($keyMask & self::BIT_NULL) !== 0)
                         || (\is_array($key) && ($keyMask & self::BIT_ARRAY) !== 0)
                     )
                     : match ($keyName) {
                         'int', 'integer' => \is_int($key),
                         'string' => \is_string($key),
+                        'array-key' => \is_int($key) || \is_string($key),
                         'non-negative-int', 'unsigned-int' => \is_int($key) && $key >= 0,
                         'positive-int' => \is_int($key) && $key > 0,
                         'non-empty-string' => \is_string($key) && $key !== '',
@@ -733,7 +735,7 @@ final class IterableWrapper
             while ($iterable->valid()) {
                 $key = $iterable->key();
                 $value = $iterable->current();
-                $keyOk = ($keyOp === self::OP_NONE) || ($key === null && $keyOp !== self::OP_FALLBACK) || match ($keyOp) {
+                $keyOk = ($keyOp === self::OP_NONE) || match ($keyOp) {
                     self::OP_INT => \is_int($key),
                     self::OP_STRING => \is_string($key),
                     self::OP_NON_NEGATIVE_INT => \is_int($key) && $key >= 0,
@@ -750,6 +752,7 @@ final class IterableWrapper
                         || (\is_object($key) && ($keyExtra & self::BIT_OBJECT) !== 0)
                         || (\is_bool($key) && ($keyExtra & self::BIT_BOOL) !== 0)
                         || (\is_float($key) && ($keyExtra & self::BIT_FLOAT) !== 0)
+                        || ($key === null && ($keyExtra & self::BIT_NULL) !== 0)
                         || (\is_array($key) && ($keyExtra & self::BIT_ARRAY) !== 0)
                     ),
                     self::OP_GENERIC_1 => \is_object($key)

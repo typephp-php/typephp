@@ -139,50 +139,47 @@ final class IteratorProxy implements OuterIterator, Countable
 
         if (! $keyOk) {
             $key = $inner->key();
-            if ($key === null && $keyOp !== self::OP_FALLBACK) {
-                $keyOk = true;
-            } else {
-                $kExtra = $this->keyExtra;
-                $keyOk = match ($keyOp) {
-                    self::OP_INT => \is_int($key),
-                    self::OP_STRING => \is_string($key),
-                    self::OP_NON_NEGATIVE_INT => \is_int($key) && $key >= 0,
-                    self::OP_POSITIVE_INT => \is_int($key) && $key > 0,
-                    self::OP_NON_EMPTY_STRING => \is_string($key) && $key !== '',
-                    self::OP_ARRAY_KEY => \is_int($key) || \is_string($key),
-                    self::OP_BOOL => \is_bool($key),
-                    self::OP_FLOAT => \is_float($key) || \is_int($key),
-                    self::OP_OBJECT => \is_object($key),
-                    self::OP_CLASS => \is_object($key) && \is_string($kExtra) && ($key instanceof $kExtra),
-                    self::OP_MASK => \is_int($kExtra) && (
-                        (\is_string($key) && ($kExtra & self::BIT_STRING) !== 0)
-                        || (\is_int($key) && ($kExtra & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
-                        || (\is_object($key) && ($kExtra & self::BIT_OBJECT) !== 0)
-                        || (\is_bool($key) && ($kExtra & self::BIT_BOOL) !== 0)
-                        || (\is_float($key) && ($kExtra & self::BIT_FLOAT) !== 0)
-                        || (\is_array($key) && ($kExtra & self::BIT_ARRAY) !== 0)
-                    ),
-                    self::OP_GENERIC_1 => \is_object($key)
-                        && \is_array($kExtra)
-                        && ($key instanceof $kExtra[0])
-                        && TemplateManager::$instanceTemplateBindings !== null
-                        && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
-                        && ($b0 = $b[$kExtra[1]] ?? null) instanceof IdentifierTypeNode
-                        && $b0->name === $kExtra[2]
-                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
-                    self::OP_GENERIC_2 => \is_object($key)
-                        && \is_array($kExtra)
-                        && ($key instanceof $kExtra[0])
-                        && TemplateManager::$instanceTemplateBindings !== null
-                        && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
-                        && ($b0 = $b[$kExtra[1]] ?? null) instanceof IdentifierTypeNode
-                        && $b0->name === $kExtra[2]
-                        && ($b1 = $b[$kExtra[3]] ?? null) instanceof IdentifierTypeNode
-                        && $b1->name === $kExtra[4]
-                        && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
-                    default => false,
-                };
-            }
+            $kExtra = $this->keyExtra;
+            $keyOk = match ($keyOp) {
+                self::OP_INT => \is_int($key),
+                self::OP_STRING => \is_string($key),
+                self::OP_NON_NEGATIVE_INT => \is_int($key) && $key >= 0,
+                self::OP_POSITIVE_INT => \is_int($key) && $key > 0,
+                self::OP_NON_EMPTY_STRING => \is_string($key) && $key !== '',
+                self::OP_ARRAY_KEY => \is_int($key) || \is_string($key),
+                self::OP_BOOL => \is_bool($key),
+                self::OP_FLOAT => \is_float($key) || \is_int($key),
+                self::OP_OBJECT => \is_object($key),
+                self::OP_CLASS => \is_object($key) && \is_string($kExtra) && ($key instanceof $kExtra),
+                self::OP_MASK => \is_int($kExtra) && (
+                    (\is_string($key) && ($kExtra & self::BIT_STRING) !== 0)
+                    || (\is_int($key) && ($kExtra & (self::BIT_INT | self::BIT_FLOAT)) !== 0)
+                    || (\is_object($key) && ($kExtra & self::BIT_OBJECT) !== 0)
+                    || (\is_bool($key) && ($kExtra & self::BIT_BOOL) !== 0)
+                    || (\is_float($key) && ($kExtra & self::BIT_FLOAT) !== 0)
+                    || ($key === null && ($kExtra & self::BIT_NULL) !== 0)
+                    || (\is_array($key) && ($kExtra & self::BIT_ARRAY) !== 0)
+                ),
+                self::OP_GENERIC_1 => \is_object($key)
+                    && \is_array($kExtra)
+                    && ($key instanceof $kExtra[0])
+                    && TemplateManager::$instanceTemplateBindings !== null
+                    && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                    && ($b0 = $b[$kExtra[1]] ?? null) instanceof IdentifierTypeNode
+                    && $b0->name === $kExtra[2]
+                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                self::OP_GENERIC_2 => \is_object($key)
+                    && \is_array($kExtra)
+                    && ($key instanceof $kExtra[0])
+                    && TemplateManager::$instanceTemplateBindings !== null
+                    && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
+                    && ($b0 = $b[$kExtra[1]] ?? null) instanceof IdentifierTypeNode
+                    && $b0->name === $kExtra[2]
+                    && ($b1 = $b[$kExtra[3]] ?? null) instanceof IdentifierTypeNode
+                    && $b1->name === $kExtra[4]
+                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                default => false,
+            };
         }
 
         if ($keyOk) {

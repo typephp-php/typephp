@@ -233,7 +233,7 @@ final class RuntimeTypeChecker
     private static ?TypeValidatorRegistry $registry = null;
 
     /**
-     * @var array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>}>
+     * @var array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool, 6: bool}>}>
      */
     private static array $simpleScopePlanCache = [];
 
@@ -258,6 +258,13 @@ final class RuntimeTypeChecker
      * @var array<string, array<string, true>>
      */
     private static array $checkedStaticProperties = [];
+
+    /**
+     * 2D Cache for ReflectionProperty descriptors of static properties: [$className][$propName] => ReflectionProperty.
+     *
+     * @var array<string, array<string, \ReflectionProperty>>
+     */
+    private static array $staticRefPropertyCache = [];
 
     /**
      * Compiled fast-path for non-constructor methods with bare class-template params (e.g. get(K), put(K,V), add(E)).
@@ -311,7 +318,7 @@ final class RuntimeTypeChecker
     private static array $genericReturnCheckedCache = [];
 
     /**
-     * @var array<string, array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>}>>
+     * @var array<string, array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool, 6: bool}>}>>
      */
     private static array $traitScopePlanCache = [];
 
@@ -400,6 +407,7 @@ final class RuntimeTypeChecker
         self::$genericReturnCheckedCache = [];
         self::$hasMethodTemplatesCache = [];
         self::$checkedStaticProperties = [];
+        self::$staticRefPropertyCache = [];
         IgnoreManager::reset();
         CallerBoundaryResolver::reset();
         ParamOutChecker::reset();
@@ -1047,6 +1055,86 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * Validates static property reads in CallLike argument positions while preserving
+     * full PHP by-reference pass-through and skipping uninitialized out-parameters.
+     */
+    public static function &checkStaticPropertyByRef(
+        mixed $objectOrClass,
+        string $propName,
+        mixed &$value,
+        string $file = '',
+        ?int $line = null
+    ): mixed {
+        if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
+            return $value;
+        }
+
+        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+
+        if ($className !== '' && ! self::isStaticPropertyInitialized($className, $propName)) {
+            return $value;
+        }
+
+        $res = self::checkProperty($value, $objectOrClass, $propName, $file);
+        if ($res instanceof ErrorMessage) {
+            $typeError = new \TypePHP\Exception\TypeError($res->getMessage());
+
+            throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
+        }
+
+        if ($res !== $value && ! (\is_float($value) && \is_float($res) && is_nan($value) && is_nan($res))) {
+            $wrapped = $res;
+
+            return $wrapped;
+        }
+
+        return $value;
+    }
+
+    /**
+     * Validates a PHP 8.4 by-reference &get property hook return value while preserving
+     * the underlying variable/property reference for indirect modifications (e.g. $obj->arr[0] = $v, unset($obj->arr[0])).
+     */
+    public static function &checkPropertyHookGetByRef(
+        mixed &$value,
+        mixed $objectOrClass,
+        string $propName,
+        string $file = '',
+        ?int $line = null
+    ): mixed {
+        if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
+            return $value;
+        }
+
+        $res = self::checkProperty($value, $objectOrClass, $propName, $file);
+        if ($res instanceof ErrorMessage) {
+            $typeError = new \TypePHP\Exception\TypeError($res->getMessage());
+
+            throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
+        }
+
+        return $value;
+    }
+
+    private static function isStaticPropertyInitialized(string $className, string $propName): bool
+    {
+        if ($className === '' || ! property_exists($className, $propName)) {
+            return true;
+        }
+
+        try {
+            /** @var class-string<object> $className */
+            $refProp = self::$staticRefPropertyCache[$className][$propName] ??= new \ReflectionProperty($className, $propName);
+
+            return ! $refProp->isStatic() || $refProp->isInitialized();
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return true;
+        }
+    }
+
+    /**
      * Delegates generic template binding for class instances.
      */
     public static function bindInstanceFromNode(object $instance, GenericTypeNode $typeNode, string $context = '', bool $forceBind = false): ?ErrorMessage
@@ -1648,7 +1736,7 @@ final class RuntimeTypeChecker
 
             if ($hasNoConditionals && $functionKind !== ParamChecker::KIND_CONSTRUCT && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])) {
                 $typesToValidate = $contract['constrainedTypes'] ?? $contract['types'];
-                $compiledItems = self::compileSimpleScopePlanItems($typesToValidate, $contract['sensitiveParams']);
+                $compiledItems = self::compileSimpleScopePlanItems($typesToValidate, $contract['sensitiveParams'], $contract['byRefInvariantParams'] ?? []);
                 $declaringClass = str_contains($effectiveFunction, '::')
                     ? explode('::', $effectiveFunction, 2)[0]
                     : (DocblockParser::isClosureKey($effectiveFunction)
@@ -1678,7 +1766,8 @@ final class RuntimeTypeChecker
                     $registry,
                     $contract['sensitiveParams'],
                     $contract['paramConditionals'] ?? null,
-                    ! isset($contract['constrainedTypes'])
+                    ! isset($contract['constrainedTypes']),
+                    $contract['byRefInvariantParams'] ?? []
                 );
 
                 if ($err !== null) {
@@ -2362,7 +2451,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>} $plan
+     * @param array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool, 6: bool}>} $plan
      * @param array<string, mixed> $vars
      */
     private static function executeSimpleScopePlan(array $plan, array $vars): ?ErrorMessage
@@ -2416,7 +2505,18 @@ final class RuntimeTypeChecker
             }
 
             $registry = self::$registry ??= new TypeValidatorRegistry();
-            $err = $registry->validate($val, $item[2], '', $item[3]);
+            if ($item[6]) {
+                $prevInvariant = TemplateManager::$forceInvariantBinding;
+                TemplateManager::$forceInvariantBinding = true;
+
+                try {
+                    $err = $registry->validate($val, $item[2], '', $item[3]);
+                } finally {
+                    TemplateManager::$forceInvariantBinding = $prevInvariant;
+                }
+            } else {
+                $err = $registry->validate($val, $item[2], '', $item[3]);
+            }
             if ($err !== null) {
                 $formattedErr = ErrorFactory::createError($effectiveFunc . '(): Argument $' . $paramName . $err->getMessage());
 
@@ -2437,10 +2537,11 @@ final class RuntimeTypeChecker
     /**
      * @param array<string, TypeNode> $types
      * @param array<string, bool> $sensitiveParams
+     * @param array<string, true> $byRefInvariantParams
      *
-     * @return list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>
+     * @return list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool, 6: bool}>
      */
-    private static function compileSimpleScopePlanItems(array $types, array $sensitiveParams): array
+    private static function compileSimpleScopePlanItems(array $types, array $sensitiveParams, array $byRefInvariantParams = []): array
     {
         $items = [];
         foreach ($types as $paramName => $typeNode) {
@@ -2514,7 +2615,7 @@ final class RuntimeTypeChecker
                 }
             }
 
-            $items[] = [$paramName, $checkKind, $typeNode, $isSensitive, $extra, $allowsNull];
+            $items[] = [$paramName, $checkKind, $typeNode, $isSensitive, $extra, $allowsNull, isset($byRefInvariantParams[$paramName])];
         }
 
         return $items;
@@ -3550,6 +3651,19 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * Tracks the largest explicit integer yield key in a generator matching Zend VM semantics
+     * without duplicating side effects when evaluating complex key expressions.
+     */
+    public static function trackYieldKey(mixed $key, int &$largestIntKey): mixed
+    {
+        if (\is_int($key) && $key > $largestIntKey) {
+            $largestIntKey = $key;
+        }
+
+        return $key;
+    }
+
+    /**
      * Validates yielded keys and values from a generator function against TKey and TValue.
      */
     public static function checkYield(
@@ -3605,7 +3719,7 @@ final class RuntimeTypeChecker
         }
 
         if ($fastKeyOp !== -1) {
-            $keyOk = ($key === null || $fastKeyOp === self::YIELD_OP_NONE);
+            $keyOk = ($fastKeyOp === self::YIELD_OP_NONE);
             if (! $keyOk) {
                 $keyOk = match ($fastKeyOp) {
                     self::YIELD_OP_STRING => \is_string($key),
@@ -3624,6 +3738,7 @@ final class RuntimeTypeChecker
                         || (\is_object($key) && ($fastKeyExtra & self::PROP_BIT_OBJECT) !== 0)
                         || (\is_bool($key) && ($fastKeyExtra & self::PROP_BIT_BOOL) !== 0)
                         || (\is_float($key) && ($fastKeyExtra & self::PROP_BIT_FLOAT) !== 0)
+                        || ($key === null && ($fastKeyExtra & self::PROP_BIT_NULL) !== 0)
                         || (\is_array($key) && ($fastKeyExtra & self::PROP_BIT_ARRAY) !== 0)
                     ),
                     self::YIELD_OP_GENERIC_1 => \is_object($key)
@@ -3899,7 +4014,7 @@ final class RuntimeTypeChecker
      *     2: int,
      *     3: string,
      *     4: ?string,
-     *     5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>,
+     *     5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>,
      *     6: bool,
      *     7: bool,
      *     8?: ?string
@@ -3924,7 +4039,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      * @param array<string, mixed> $vars
      */
     public static function setupClosureScope(string $closureKey, array $descriptor, array $vars, object|string|null $thisOrClass = null): ErrorMessage|ScopeCleaner|null
@@ -3939,7 +4054,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      * @param array<string, mixed>|null $vars
      */
     public static function checkClosureReturn(string $closureKey, array $descriptor, mixed $value, object|string|null $thisOrClass = null, ?array $vars = []): mixed
@@ -3954,7 +4069,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      * @param array<string, mixed>|null $vars
      */
     public static function checkClosureParamOut(string $closureKey, array $descriptor, string $paramName, mixed $value, object|string|null $thisOrClass = null, ?array $vars = []): ?ErrorMessage
@@ -3969,7 +4084,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function wrapClosureCallable(string $closureKey, array $descriptor, string $paramName, mixed $callable, object|string|null $thisOrClass = null): mixed
     {
@@ -3983,7 +4098,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function wrapClosureIterable(string $closureKey, array $descriptor, string $paramName, mixed $iterable, object|string|null $thisOrClass = null): mixed
     {
@@ -3997,7 +4112,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function checkClosureYield(string $closureKey, array $descriptor, mixed $key, mixed $value, object|string|null $thisOrClass = null, ?ScopeCleaner $scopeCleaner = null): mixed
     {
@@ -4011,7 +4126,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function checkClosureSend(string $closureKey, array $descriptor, mixed $sendValue, object|string|null $thisOrClass = null, ?ScopeCleaner $scopeCleaner = null): mixed
     {
@@ -4025,7 +4140,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function checkClosureGeneratorReturn(string $closureKey, array $descriptor, mixed $value, object|string|null $thisOrClass = null, ?ScopeCleaner $scopeCleaner = null): mixed
     {

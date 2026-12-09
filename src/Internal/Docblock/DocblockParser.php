@@ -43,6 +43,7 @@ use TypePHP\Internal\Validator\TypeValidatorRegistry;
  *     constrainedTypes?: array<string, TypeNode>,
  *     paramConditionals?: array<string, true>,
  *     paramOuts: array<string, TypeNode>,
+ *     byRefInvariantParams?: array<string, true>,
  *     selfOut: ?TypeNode,
  *     templates: array<string, TemplateTagValueNode>,
  *     classTemplates: array<string, TemplateTagValueNode>,
@@ -499,6 +500,7 @@ final class DocblockParser
                             'constrainedTypes' => [],
                             'paramConditionals' => [],
                             'paramOuts' => [],
+                            'byRefInvariantParams' => [],
                             'selfOut' => null,
                             'templates' => [],
                             'classTemplates' => $classTemplates,
@@ -527,6 +529,7 @@ final class DocblockParser
                         'constrainedTypes' => [],
                         'paramConditionals' => [],
                         'paramOuts' => [],
+                        'byRefInvariantParams' => [],
                         'selfOut' => null,
                         'templates' => [],
                         'classTemplates' => [],
@@ -560,6 +563,7 @@ final class DocblockParser
                 'constrainedTypes' => [],
                 'paramConditionals' => [],
                 'paramOuts' => [],
+                'byRefInvariantParams' => [],
                 'selfOut' => null,
                 'templates' => [],
                 'classTemplates' => [],
@@ -1107,6 +1111,8 @@ final class DocblockParser
         $types = [];
         /** @var array<string, TypeNode> $paramOuts */
         $paramOuts = [];
+        /** @var array<string, true> $byRefInvariantParams */
+        $byRefInvariantParams = [];
         /** @var array<string, TemplateTagValueNode> $methodTemplates */
         $methodTemplates = [];
         /** @var array<string, TemplateTagValueNode> $classTemplates */
@@ -1127,7 +1133,7 @@ final class DocblockParser
             self::parseClassLevelDocs($ref->getDeclaringClass(), $classTemplates, $aliases);
         }
 
-        self::parseMethodHierarchyDocs($ref, $types, $methodTemplates, $returnType, $aliases, $paramOuts, $selfOut, $classTemplates, $sensitiveParams, $targetClass->getName());
+        self::parseMethodHierarchyDocs($ref, $types, $methodTemplates, $returnType, $aliases, $paramOuts, $selfOut, $classTemplates, $sensitiveParams, $targetClass->getName(), $byRefInvariantParams);
 
         if ($ref->getName() === '__construct') {
             self::applyConstructorPromotionFallback($ref, $types, $classTemplates, $aliases);
@@ -1226,6 +1232,7 @@ final class DocblockParser
             'constrainedTypes' => $flags['constrainedTypes'],
             'paramConditionals' => $flags['paramConditionals'],
             'paramOuts' => $paramOuts,
+            'byRefInvariantParams' => $byRefInvariantParams,
             'selfOut' => $selfOut,
             'templates' => $methodTemplates,
             'classTemplates' => $classTemplates,
@@ -1275,6 +1282,7 @@ final class DocblockParser
         $baseParams = $ref->getParameters();
         $baseParamNames = [];
         $baseParamVariadic = [];
+        $baseParamByRef = [];
         $baseParamObjects = [];
         /** @var array<string, true> $nativeArrayParams */
         $nativeArrayParams = [];
@@ -1282,6 +1290,7 @@ final class DocblockParser
             $pName = $p->getName();
             $baseParamNames[$idx] = $pName;
             $baseParamVariadic[$pName] = $p->isVariadic();
+            $baseParamByRef[$pName] = $p->isPassedByReference();
             $baseParamObjects[$pName] = $p;
             if (! $p->isVariadic() && self::isNativeNonNullArrayType($p->getType())) {
                 $nativeArrayParams[$pName] = true;
@@ -1298,6 +1307,7 @@ final class DocblockParser
                 'constrainedTypes' => [],
                 'paramConditionals' => [],
                 'paramOuts' => [],
+                'byRefInvariantParams' => [],
                 'selfOut' => null,
                 'templates' => [],
                 'classTemplates' => [],
@@ -1381,6 +1391,15 @@ final class DocblockParser
             $paramOuts[$paramName] = $resolvedType;
         }
 
+        /** @var array<string, true> $byRefInvariantParams */
+        $byRefInvariantParams = [];
+        foreach ($baseParamByRef as $pName => $isByRef) {
+            if ($isByRef && ! isset($paramOuts[$pName]) && isset($types[$pName])) {
+                $paramOuts[$pName] = $types[$pName];
+                $byRefInvariantParams[$pName] = true;
+            }
+        }
+
         $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
         if ($returnTag !== null) {
             $substitutedReturn = self::substituteAliases($returnTag->type, $aliases, [], $ref);
@@ -1448,6 +1467,7 @@ final class DocblockParser
             'constrainedTypes' => $flags['constrainedTypes'],
             'paramConditionals' => $flags['paramConditionals'],
             'paramOuts' => $paramOuts,
+            'byRefInvariantParams' => $byRefInvariantParams,
             'selfOut' => null,
             'templates' => $templates,
             'classTemplates' => [],
@@ -1578,6 +1598,7 @@ final class DocblockParser
      * @param TypeNode|null $selfOut
      * @param array<string, TemplateTagValueNode> $classTemplates
      * @param array<string, bool> $sensitiveParams
+     * @param array<string, true> $byRefInvariantParams
      */
     private static function parseMethodHierarchyDocs(
         \ReflectionMethod $ref,
@@ -1589,13 +1610,15 @@ final class DocblockParser
         ?TypeNode &$selfOut = null,
         array &$classTemplates = [],
         array &$sensitiveParams = [],
-        ?string $targetClassName = null
+        ?string $targetClassName = null,
+        array &$byRefInvariantParams = []
     ): void {
         $hierarchy = HierarchyResolver::getMethodHierarchy($ref, $targetClassName);
         $baseParams = $ref->getParameters();
         $baseParamNames = [];
         $baseParamSet = [];
         $baseParamVariadic = [];
+        $baseParamByRef = [];
         $baseParamObjects = [];
         $isConstructor = ($ref->getName() === '__construct');
         /** @var array<string, TypeNode|GenericTypeAlias> $methodAliases */
@@ -1605,6 +1628,7 @@ final class DocblockParser
             $baseParamNames[$idx] = $p->getName();
             $baseParamSet[$p->getName()] = $idx;
             $baseParamVariadic[$p->getName()] = $p->isVariadic();
+            $baseParamByRef[$p->getName()] = $p->isPassedByReference();
             $baseParamObjects[$p->getName()] = $p;
             if (self::hasSensitiveAttribute($p)) {
                 $sensitiveParams[$p->getName()] = true;
@@ -1771,6 +1795,13 @@ final class DocblockParser
                         $returnType = new NullableTypeNode($returnType);
                     }
                 }
+            }
+        }
+
+        foreach ($baseParamByRef as $pName => $isByRef) {
+            if ($isByRef && ! isset($paramOuts[$pName]) && isset($types[$pName])) {
+                $paramOuts[$pName] = $types[$pName];
+                $byRefInvariantParams[$pName] = true;
             }
         }
 
@@ -2704,7 +2735,7 @@ final class DocblockParser
     /**
      * Parses and caches a FunctionContract for an instrumented Closure or ArrowFunction.
      *
-     * @param list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}> $paramsMeta
+     * @param list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}> $paramsMeta
      */
     public static function registerClosureContract(
         string $closureKey,
@@ -2735,6 +2766,8 @@ final class DocblockParser
         $types = [];
         /** @var array<string, TypeNode> $paramOuts */
         $paramOuts = [];
+        /** @var array<string, true> $byRefInvariantParams */
+        $byRefInvariantParams = [];
         /** @var array<string, TemplateTagValueNode> $templates */
         $templates = [];
         /** @var array<string, TemplateTagValueNode> $classTemplates */
@@ -2747,6 +2780,7 @@ final class DocblockParser
         $nativeArrayParams = [];
         $baseParamNames = [];
         $baseParamVariadic = [];
+        $baseParamByRef = [];
         $baseParamAllowsNull = [];
         $baseParamNativeArrayOrIterable = [];
         $returnType = null;
@@ -2755,6 +2789,7 @@ final class DocblockParser
             [$pName, $isVariadic, $allowsNull, $isSensitive, $isNativeArray, $isNativeArrayOrIterable] = $meta;
             $baseParamNames[$idx] = $pName;
             $baseParamVariadic[$pName] = $isVariadic;
+            $baseParamByRef[$pName] = $meta[6] ?? false;
             $baseParamAllowsNull[$pName] = $allowsNull;
             $baseParamNativeArrayOrIterable[$pName] = $isNativeArrayOrIterable;
             if ($isNativeArray) {
@@ -2875,6 +2910,13 @@ final class DocblockParser
                     $paramOuts[$paramName] = SpecialTypeResolver::resolve($substitutedType, $closureKey, null, $ignoredTemplateNames);
                 }
 
+                foreach ($baseParamByRef as $pName => $isByRef) {
+                    if ($isByRef && ! isset($paramOuts[$pName]) && isset($types[$pName])) {
+                        $paramOuts[$pName] = $types[$pName];
+                        $byRefInvariantParams[$pName] = true;
+                    }
+                }
+
                 $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
                 if ($returnTag !== null) {
                     $substitutedReturn = self::substituteAliases($returnTag->type, $aliases, [], $refClass);
@@ -2965,6 +3007,7 @@ final class DocblockParser
             'constrainedTypes' => $flags['constrainedTypes'],
             'paramConditionals' => $flags['paramConditionals'],
             'paramOuts' => $paramOuts,
+            'byRefInvariantParams' => $byRefInvariantParams,
             'selfOut' => null,
             'templates' => $templates,
             'classTemplates' => $classTemplates,
