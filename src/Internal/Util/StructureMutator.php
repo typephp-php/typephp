@@ -48,13 +48,20 @@ final class StructureMutator
                     }
 
                     if ($isLast) {
-                        $current[$arrayKey] = $value;
+                        // Detach any shared PHP zend_reference at $arrayKey without altering key order
+                        $isolated = $value;
+                        $current[$arrayKey] = &$isolated;
+                        unset($isolated);
                     } else {
                         if (! isset($current[$arrayKey]) || (! \is_array($current[$arrayKey]) && ! \is_object($current[$arrayKey]))) {
-                            $current[$arrayKey] = [];
+                            $isolated = [];
                         } elseif (\is_object($current[$arrayKey])) {
-                            $current[$arrayKey] = clone $current[$arrayKey];
+                            $isolated = clone $current[$arrayKey];
+                        } else {
+                            $isolated = $current[$arrayKey];
                         }
+                        $current[$arrayKey] = &$isolated;
+                        unset($isolated);
                         $current = &$current[$arrayKey];
                     }
                 }
@@ -65,17 +72,31 @@ final class StructureMutator
                 }
 
                 if ($isLast) {
-                    // @phpstan-ignore property.dynamicName
-                    $current->$propName = $value;
+                    if ($current instanceof stdClass) {
+                        $isolated = $value;
+                        $current->$propName = &$isolated;
+                        unset($isolated);
+                    } else {
+                        // @phpstan-ignore property.dynamicName
+                        $current->$propName = $value;
+                    }
                 } else {
                     // @phpstan-ignore property.dynamicName
                     $propVal = $current->$propName ?? null;
                     if (! \is_object($propVal) && ! \is_array($propVal)) {
-                        // @phpstan-ignore property.dynamicName
-                        $current->$propName = new stdClass();
+                        $isolated = new stdClass();
                     } elseif (\is_object($propVal)) {
+                        $isolated = clone $propVal;
+                    } else {
+                        $isolated = $propVal;
+                    }
+
+                    if ($current instanceof stdClass) {
+                        $current->$propName = &$isolated;
+                        unset($isolated);
+                    } else {
                         // @phpstan-ignore property.dynamicName
-                        $current->$propName = clone $propVal;
+                        $current->$propName = $isolated;
                     }
                     // @phpstan-ignore property.dynamicName
                     $current = &$current->$propName;
@@ -133,9 +154,9 @@ final class StructureMutator
                             break;
                         }
 
-                        if (\is_object($next)) {
-                            $current[$arrayKey] = clone $next;
-                        }
+                        $isolated = \is_object($next) ? clone $next : $next;
+                        $current[$arrayKey] = &$isolated;
+                        unset($isolated);
 
                         $current = &$current[$arrayKey];
                     }
@@ -156,9 +177,13 @@ final class StructureMutator
                                 break;
                             }
 
-                            if (\is_object($propVal)) {
+                            $isolated = \is_object($propVal) ? clone $propVal : $propVal;
+                            if ($current instanceof stdClass) {
+                                $current->$propName = &$isolated;
+                                unset($isolated);
+                            } else {
                                 // @phpstan-ignore property.dynamicName
-                                $current->$propName = clone $propVal;
+                                $current->$propName = $isolated;
                             }
 
                             // @phpstan-ignore property.dynamicName

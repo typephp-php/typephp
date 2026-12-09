@@ -352,17 +352,18 @@ final class ContractVisitor extends NodeVisitorAbstract
             $this->scopeManager->pushScope(isIsolated: true);
             $this->registerParamInferredTypes($node->params, $node->getDocComment()?->getText());
         } elseif ($node instanceof Node\Expr\Closure) {
-            $capturedVars = [];
-            foreach ($node->uses as $u) {
-                if ($u->var instanceof Node\Expr\Variable && \is_string($u->var->name)) {
-                    $varName = $u->var->name;
-                    $outerType = $this->scopeManager->getVarTypeFromScope($varName);
-                    if ($outerType !== null) {
-                        $capturedVars[$varName] = $outerType;
-                    }
-                }
-            }
-            $this->scopeManager->pushScope(isIsolated: true, initialBindings: $capturedVars);
+            $stackCount = \count($this->thisAvailableStack);
+            $outerHasThis = $stackCount >= 2 ? $this->thisAvailableStack[$stackCount - 2] : false;
+            $closureHasThis = ! $node->static && $this->classStack !== [] && $outerHasThis;
+            $capture = $this->scopeManager->prepareClosureCapture($node->uses, $closureHasThis);
+
+            $this->scopeManager->pushScope(
+                isIsolated: true,
+                initialBindings: $capture['explicitBindings'],
+                initialVarRefGroups: $capture['varRefGroups'],
+                initialRefGroupConstraints: $capture['refGroupConstraints'],
+                initialSourceKeyGroups: $capture['sourceKeyGroups'],
+            );
             $closureDoc = $node->getDocComment();
             if ($closureDoc === null) {
                 $attrDoc = $node->getAttribute('typephp_closure_doc');
@@ -2371,14 +2372,11 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         foreach ($destructuredVars as $dVar) {
             $varName = $dVar['varName'];
-            $typeString = $this->scopeManager->getVarTypeFromScope($varName);
+            $wrapped = $this->wrapVariableConstraints($varName, $dVar['expr'], $dVar['expr']->getStartLine());
 
-            if ($typeString !== null) {
+            if ($wrapped !== null) {
                 $checkStmt = new Node\Stmt\Expression(
-                    new Node\Expr\Assign(
-                        $dVar['expr'],
-                        $this->wrapVariableCheck($dVar['expr'], $typeString, $varName, $dVar['expr']->getStartLine())
-                    )
+                    new Node\Expr\Assign($dVar['expr'], $wrapped)
                 );
                 $checkStmt->setAttribute('typephp_injected', true);
                 $checkStmts[] = $checkStmt;
@@ -2484,55 +2482,21 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $this->scopeManager->unregisterInferredVarType($varName);
             }
 
-            $propAlias = $this->scopeManager->getPropertyAlias($varName);
-            if ($propAlias !== null) {
-                $node->expr = $this->wrapPropertyCheck(
-                    $node->expr,
-                    clone $propAlias['targetExpr'],
-                    $propAlias['propName'],
-                    $node->var->getStartLine()
-                );
+            $this->scopeManager->onTargetVarMutated($varName);
 
-                return null;
+            $wrapped = $this->wrapVariableConstraints(
+                $varName,
+                $node->expr,
+                $node->var->getStartLine(),
+                allowStaticElimination: true,
+                handlePendingGenericNew: true,
+            );
+
+            if ($wrapped !== null) {
+                $node->expr = $wrapped;
             }
 
-            $typeString = $this->scopeManager->getVarTypeFromScope($varName);
-
-            if ($typeString !== null) {
-                $expr = $node->expr;
-                $parsedType = null;
-
-                try {
-                    [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
-                    $tokens = new TokenIterator($lexer->tokenize(DocblockNormalizer::normalize($typeString)));
-                    $parsedType = $typeParser->parse($tokens);
-                    $activeAliases = $this->getActiveAliases();
-                    if ($activeAliases !== []) {
-                        $parsedType = DocblockParser::substituteAliases($parsedType, $activeAliases);
-                    }
-                } catch (\Throwable $e) {
-                    DebugLog::swallowed($e); // @codeCoverageIgnore
-                }
-
-                if ($expr instanceof Node\Expr\New_ && $parsedType !== null) {
-                    $pendingGenericTypeString = $this->extractPendingGenericTypeString($parsedType, $expr);
-
-                    if ($pendingGenericTypeString !== null) {
-                        $wrappedNew = $this->wrapPendingGenericNew($expr, $pendingGenericTypeString);
-                        $node->expr = $this->wrapVariableCheck($wrappedNew, $typeString, $varName, $node->var->getStartLine());
-
-                        return null;
-                    }
-                }
-
-                if ($parsedType !== null && StaticTypeEvaluator::satisfies($expr, $parsedType, $this->currentFile, [], $this->currentNamespace)) {
-                    return null;
-                }
-
-                $node->expr = $this->wrapVariableCheck($expr, $typeString, $varName, $node->var->getStartLine());
-
-                return null;
-            }
+            return null;
         }
 
         if ($this->targetHasSideEffects($node->var)) {
@@ -2785,8 +2749,8 @@ final class ContractVisitor extends NodeVisitorAbstract
         $cleanRhs = $node->expr;
 
         $isVarTarget = $cleanTarget instanceof Node\Expr\Variable && \is_string($cleanTarget->name);
-        $explicitVarType = ($isVarTarget && ! $this->scopeManager->isAliasDeducedVar($cleanTarget->name))
-            ? $this->scopeManager->getVarTypeFromScope($cleanTarget->name)
+        $explicitVarType = $isVarTarget
+            ? $this->scopeManager->getExplicitVarType($cleanTarget->name)
             : null;
 
         $needsPreCheck = $isVarTarget ? ($explicitVarType !== null) : true;
@@ -2817,11 +2781,11 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $varName = $cleanTarget->name;
                 $wrappedCheck = $this->wrapVariableCheck(clone $cleanRhs, $explicitVarType, $varName, $line);
             } else {
-                $wrappedCheck = $this->wrapTargetMutation($cleanTarget, clone $cleanRhs, $line);
+                $wrappedCheck = $this->wrapTargetMutation($cleanTarget, clone $cleanRhs, $line, includePeerRefConstraints: false);
             }
         }
 
-        $this->updateAssignRefAliasScope($cleanTarget, $cleanRhs, $explicitVarType !== null);
+        $this->updateAssignRefAliasScope($cleanTarget, $cleanRhs);
 
         if ($wrappedCheck === null) {
             return null;
@@ -2841,37 +2805,131 @@ final class ContractVisitor extends NodeVisitorAbstract
         return $this->wrapWithPreEvaluations($preAssignments, $assignRef);
     }
 
-    private function updateAssignRefAliasScope(Node\Expr $target, Node\Expr $rhs, bool $hasExplicitTargetVarType): void
+    private function updateAssignRefAliasScope(Node\Expr $target, Node\Expr $rhs): void
     {
-        if (! ($target instanceof Node\Expr\Variable) || ! \is_string($target->name)) {
-            return;
-        }
+        $targetIsVar = $target instanceof Node\Expr\Variable && \is_string($target->name);
+        $rhsIsVar = $rhs instanceof Node\Expr\Variable && \is_string($rhs->name);
 
-        $aliasName = $target->name;
+        if ($targetIsVar && $rhsIsVar) {
+            /** @var string $targetName */
+            $targetName = $target->name;
+            /** @var string $rhsName */
+            $rhsName = $rhs->name;
 
-        if ($hasExplicitTargetVarType) {
-            $this->scopeManager->unregisterPropertyAlias($aliasName);
+            $this->scopeManager->onTargetVarMutated($targetName);
+            $this->scopeManager->joinVarRefGroups($targetName, $rhsName);
 
-            return;
-        }
-
-        if ($rhs instanceof Node\Expr\Variable && \is_string($rhs->name)) {
-            $rhsPropAlias = $this->scopeManager->getPropertyAlias($rhs->name);
-            if ($rhsPropAlias !== null) {
-                $this->scopeManager->unregisterVarType($aliasName);
-                $this->scopeManager->registerPropertyAlias($aliasName, clone $rhsPropAlias['targetExpr'], $rhsPropAlias['propName']);
-
-                return;
+            $rhsInferred = $this->scopeManager->getInferredVarType($rhsName);
+            if ($rhsInferred !== null) {
+                $this->scopeManager->registerInferredVarType($targetName, $rhsInferred);
+            } else {
+                $this->scopeManager->unregisterInferredVarType($targetName);
             }
+
+            return;
         }
 
+        if ($targetIsVar) {
+            /** @var string $targetName */
+            $targetName = $target->name;
+            $this->scopeManager->onTargetVarMutated($targetName);
+            $this->scopeManager->unregisterInferredVarType($targetName);
+
+            $rhsConstraint = $this->buildConstraintForExpr($rhs);
+            if ($rhsConstraint !== null) {
+                $this->scopeManager->bindVarToSourceExpr($targetName, $rhsConstraint);
+            } else {
+                $this->scopeManager->detachVarFromRefGroup($targetName);
+            }
+
+            return;
+        }
+
+        if ($rhsIsVar) {
+            /** @var string $rhsName */
+            $rhsName = $rhs->name;
+            $targetConstraint = $this->buildConstraintForExpr($target);
+
+            if ($targetConstraint !== null) {
+                $this->scopeManager->attachConstraintToVar($rhsName, $targetConstraint);
+            } else {
+                $targetKey = $this->computeSourceKey($target);
+                if ($targetKey !== null) {
+                    $this->scopeManager->detachSourceKey($targetKey);
+                }
+            }
+
+            return;
+        }
+
+        $targetKey = $this->computeSourceKey($target);
+        if ($targetKey !== null) {
+            $rhsKey = $this->computeSourceKey($rhs);
+            $targetConstraint = $this->buildConstraintForExpr($target);
+            $this->scopeManager->bindSourceToSourceExpr($targetKey, $targetConstraint, $rhsKey);
+        }
+    }
+
+    /**
+     * Builds a canonical reference-slot key for pure target expressions, or null if dynamic/append.
+     */
+    private function computeSourceKey(Node\Expr $expr): ?string
+    {
+        if ($expr instanceof Node\Expr\Variable && \is_string($expr->name)) {
+            return 'var:' . $expr->name;
+        }
+
+        if ($expr instanceof Node\Expr\PropertyFetch && $expr->name instanceof Node\Identifier) {
+            $varKey = $this->computeSourceKey($expr->var);
+
+            return $varKey !== null ? ($varKey . '->' . $expr->name->toString()) : null;
+        }
+
+        if ($expr instanceof Node\Expr\StaticPropertyFetch && $expr->name instanceof Node\VarLikeIdentifier) {
+            if ($expr->class instanceof Node\Name) {
+                $cls = $this->resolveClassNameFromNode($expr->class) ?? $expr->class->toString();
+
+                return 'static:' . $cls . '::$' . $expr->name->toString();
+            }
+
+            $clsKey = $this->computeSourceKey($expr->class);
+
+            return $clsKey !== null ? ('static:' . $clsKey . '::$' . $expr->name->toString()) : null;
+        }
+
+        if ($expr instanceof Node\Expr\ArrayDimFetch && $expr->dim !== null) {
+            $varKey = $this->computeSourceKey($expr->var);
+            if ($varKey === null) {
+                return null;
+            }
+
+            $dimKey = match (true) {
+                $expr->dim instanceof Node\Scalar\String_ => 's:' . $expr->dim->value,
+                $expr->dim instanceof Node\Scalar\LNumber => 'i:' . $expr->dim->value,
+                $expr->dim instanceof Node\Expr\Variable && \is_string($expr->dim->name) => 'v:' . $expr->dim->name,
+                default => null,
+            };
+
+            return $dimKey !== null ? ($varKey . '[' . $dimKey . ']') : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Builds a reference-alias constraint descriptor for a non-variable target or source expression.
+     *
+     * @return array{kind: 'type', typeString: string, sourceKey: ?string}|array{kind: 'property', targetExpr: Node\Expr, propName: string, deducedType: ?string, sourceKey: ?string}|array{kind: 'prop_dim', targetExpr: Node\Expr, propName: string, chain: list<array{0: 'dim'|'prop', 1: Node\Expr|string|null}>, deducedType: ?string, sourceKey: ?string}|array{kind: 'var_dim', rootExpr: Node\Expr\Variable, varName: string, rootType: string, chain: list<array{0: 'dim'|'prop', 1: Node\Expr|string|null}>, deducedType: ?string, sourceKey: ?string}|null
+     */
+    private function buildConstraintForExpr(Node\Expr $expr): ?array
+    {
+        $sourceKey = $this->computeSourceKey($expr);
         $deducedType = null;
         $ownerTypeForDeduction = null;
+        $rootTypeForShapeCheck = null;
+        $chainInfo = $this->extractMemberChain($expr);
 
-        if ($rhs instanceof Node\Expr\Variable && \is_string($rhs->name)) {
-            $deducedType = $this->scopeManager->getVarTypeFromScope($rhs->name)
-                ?? $this->scopeManager->getInferredVarType($rhs->name);
-        } elseif (($chainInfo = $this->extractMemberChain($rhs)) !== null) {
+        if ($chainInfo !== null) {
             $root = $chainInfo['root'];
             $chain = $chainInfo['chain'];
             $currType = null;
@@ -2884,6 +2942,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                     $currType = $this->scopeManager->getVarTypeFromScope($root->name)
                         ?? $this->scopeManager->getInferredVarType($root->name);
                 }
+                $rootTypeForShapeCheck = $currType;
             } elseif ($root instanceof Node\Name) {
                 $currType = $this->resolveClassNameFromNode($root);
             }
@@ -2896,46 +2955,198 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $hasUnresolvableTemplate = $deducedType !== null
             && $ownerTypeForDeduction !== null
-            && $this->hasUnresolvableOwnerTemplate($deducedType, $ownerTypeForDeduction, $rhs);
+            && $this->hasUnresolvableOwnerTemplate($deducedType, $ownerTypeForDeduction, $expr);
 
-        if ($hasUnresolvableTemplate || $deducedType === null) {
+        $usableDeducedType = (! $hasUnresolvableTemplate && \is_string($deducedType) && $deducedType !== '')
+            ? $deducedType
+            : null;
+
+        if ($expr instanceof Node\Expr\PropertyFetch && $expr->name instanceof Node\Identifier) {
+            $isObjectShape = $expr->var instanceof Node\Expr\Variable
+                && $rootTypeForShapeCheck !== null
+                && str_contains($rootTypeForShapeCheck, '{');
+
+            if ($isObjectShape) {
+                if ($usableDeducedType !== null) {
+                    return [
+                        'kind' => 'type',
+                        'typeString' => $usableDeducedType,
+                        'sourceKey' => $sourceKey,
+                    ];
+                }
+
+                if (\is_string($expr->var->name)) {
+                    $explicitRootType = $this->scopeManager->getVarTypeFromScope($expr->var->name);
+                    if ($explicitRootType !== null) {
+                        return [
+                            'kind' => 'var_dim',
+                            'rootExpr' => clone $expr->var,
+                            'varName' => $expr->var->name,
+                            'rootType' => $explicitRootType,
+                            'chain' => [['prop', $expr->name->toString()]],
+                            'deducedType' => null,
+                            'sourceKey' => $sourceKey,
+                        ];
+                    }
+                }
+
+                return null;
+            }
+
+            if (! $this->targetHasSideEffects($expr->var)) {
+                return [
+                    'kind' => 'property',
+                    'targetExpr' => clone $expr->var,
+                    'propName' => $expr->name->toString(),
+                    'deducedType' => $usableDeducedType,
+                    'sourceKey' => $sourceKey,
+                ];
+            }
+
+            if ($usableDeducedType !== null) {
+                return [
+                    'kind' => 'type',
+                    'typeString' => $usableDeducedType,
+                    'sourceKey' => $sourceKey,
+                ];
+            }
+
+            return null;
+        }
+
+        if ($expr instanceof Node\Expr\StaticPropertyFetch && $expr->name instanceof Node\VarLikeIdentifier) {
+            if (! $this->targetHasSideEffects($expr->class)) {
+                return [
+                    'kind' => 'property',
+                    'targetExpr' => $this->resolveStaticClassArg($expr->class),
+                    'propName' => $expr->name->toString(),
+                    'deducedType' => $usableDeducedType,
+                    'sourceKey' => $sourceKey,
+                ];
+            }
+
+            if ($usableDeducedType !== null) {
+                return [
+                    'kind' => 'type',
+                    'typeString' => $usableDeducedType,
+                    'sourceKey' => $sourceKey,
+                ];
+            }
+
+            return null;
+        }
+
+        if (($propDimInfo = $this->extractPropertyDimChain($expr)) !== null) {
+            $propOwnerType = null;
+            if ($chainInfo !== null && isset($chainInfo['chain'][0]) && $ownerTypeForDeduction !== null) {
+                $propOwnerType = $this->deduceMemberChainType($ownerTypeForDeduction, [$chainInfo['chain'][0]]);
+            }
+
+            $isShapeWithDynamicDim = $propOwnerType !== null
+                && str_contains($propOwnerType, '{')
+                && self::chainHasDynamicDim($propDimInfo['chain']);
+
+            if ($usableDeducedType !== null && ! $isShapeWithDynamicDim) {
+                return [
+                    'kind' => 'type',
+                    'typeString' => $usableDeducedType,
+                    'sourceKey' => $sourceKey,
+                ];
+            }
+
+            if (! $this->targetHasSideEffects($expr)) {
+                return [
+                    'kind' => 'prop_dim',
+                    'targetExpr' => clone $propDimInfo['targetExpr'],
+                    'propName' => $propDimInfo['propName'],
+                    'chain' => $propDimInfo['chain'],
+                    'deducedType' => $usableDeducedType,
+                    'sourceKey' => $sourceKey,
+                ];
+            }
+
+            if ($usableDeducedType !== null) {
+                return [
+                    'kind' => 'type',
+                    'typeString' => $usableDeducedType,
+                    'sourceKey' => $sourceKey,
+                ];
+            }
+
+            return null;
+        }
+
+        if ($chainInfo !== null) {
+            $root = $chainInfo['root'];
+            $chain = $chainInfo['chain'];
+            $rootVarType = ($root instanceof Node\Expr\Variable && \is_string($root->name))
+                ? $this->scopeManager->getVarTypeFromScope($root->name)
+                : null;
+
             if (
-                $rhs instanceof Node\Expr\PropertyFetch
-                && $rhs->name instanceof Node\Identifier
-                && ! $this->targetHasSideEffects($rhs->var)
+                $root instanceof Node\Expr\Variable
+                && \is_string($root->name)
+                && $rootVarType !== null
+                && str_contains($rootVarType, '{')
+                && self::chainHasDynamicDim($chain)
+                && ! $this->targetHasSideEffects($expr)
             ) {
-                $rootType = null;
-                if ($rhs->var instanceof Node\Expr\Variable && \is_string($rhs->var->name)) {
-                    $rootType = $this->scopeManager->getVarTypeFromScope($rhs->var->name)
-                        ?? $this->scopeManager->getInferredVarType($rhs->var->name);
-                }
+                return [
+                    'kind' => 'var_dim',
+                    'rootExpr' => clone $root,
+                    'varName' => $root->name,
+                    'rootType' => $rootVarType,
+                    'chain' => $chain,
+                    'deducedType' => $usableDeducedType,
+                    'sourceKey' => $sourceKey,
+                ];
+            }
 
-                if ($rootType === null || ! str_contains($rootType, '{')) {
-                    $this->scopeManager->unregisterVarType($aliasName);
-                    $this->scopeManager->registerPropertyAlias($aliasName, clone $rhs->var, $rhs->name->toString());
+            if ($usableDeducedType !== null) {
+                return [
+                    'kind' => 'type',
+                    'typeString' => $usableDeducedType,
+                    'sourceKey' => $sourceKey,
+                ];
+            }
 
-                    return;
-                }
-            } elseif (
-                $rhs instanceof Node\Expr\StaticPropertyFetch
-                && $rhs->name instanceof Node\VarLikeIdentifier
-                && ! $this->targetHasSideEffects($rhs->class)
+            if (
+                $root instanceof Node\Expr\Variable
+                && \is_string($root->name)
+                && $rootVarType !== null
+                && $this->shouldHandleMemberAssignCheck($rootVarType, $chain)
+                && ! $this->targetHasSideEffects($expr)
             ) {
-                $classArg = $this->resolveStaticClassArg($rhs->class);
-                $this->scopeManager->unregisterVarType($aliasName);
-                $this->scopeManager->registerPropertyAlias($aliasName, $classArg, $rhs->name->toString());
-
-                return;
+                return [
+                    'kind' => 'var_dim',
+                    'rootExpr' => clone $root,
+                    'varName' => $root->name,
+                    'rootType' => $rootVarType,
+                    'chain' => $chain,
+                    'deducedType' => null,
+                    'sourceKey' => $sourceKey,
+                ];
             }
         }
 
-        $this->scopeManager->unregisterPropertyAlias($aliasName);
+        return null;
+    }
 
-        if (\is_string($deducedType) && $deducedType !== '' && ! $hasUnresolvableTemplate) {
-            $this->scopeManager->registerVarType($aliasName, $deducedType, overwrite: true, isAlias: true);
-        } else {
-            $this->scopeManager->unregisterVarType($aliasName);
+    /**
+     * @param list<array{0: 'dim'|'prop', 1: Node\Expr|string|null}> $chain
+     */
+    private static function chainHasDynamicDim(array $chain): bool
+    {
+        foreach ($chain as $step) {
+            if ($step[0] === 'dim') {
+                $dim = $step[1];
+                if (! ($dim instanceof Node\Scalar\String_) && ! ($dim instanceof Node\Scalar\LNumber)) {
+                    return true;
+                }
+            }
         }
+
+        return false;
     }
 
     private function hasUnresolvableOwnerTemplate(string $deducedType, string $ownerType, Node\Expr $rhs): bool
@@ -3348,82 +3559,221 @@ final class ContractVisitor extends NodeVisitorAbstract
         );
     }
 
+    private function parseTypeWithActiveAliases(string $typeString): ?TypeNode
+    {
+        try {
+            [$typeParser, $lexer] = DocblockExtractor::getTypeParserComponents();
+            $tokens = new TokenIterator($lexer->tokenize(DocblockNormalizer::normalize($typeString)));
+            $parsedType = $typeParser->parse($tokens);
+            $activeAliases = $this->getActiveAliases();
+            if ($activeAliases !== []) {
+                $parsedType = DocblockParser::substituteAliases($parsedType, $activeAliases);
+            }
+
+            return $parsedType;
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return null;
+        }
+    }
+
+    /**
+     * Wraps a value expression with all active constraints (explicit @var + reference-group aliases) for $varName.
+     */
+    private function wrapVariableConstraints(
+        string $varName,
+        Node\Expr $valueExpr,
+        int $line,
+        bool $allowStaticElimination = false,
+        bool $handlePendingGenericNew = false
+    ): ?Node\Expr {
+        $explicitType = $this->scopeManager->getExplicitVarType($varName);
+        $aliasConstraints = $this->scopeManager->getRefAliasConstraints($varName);
+
+        if ($explicitType === null && $aliasConstraints === []) {
+            return null;
+        }
+
+        $origExpr = $valueExpr;
+        $currentExpr = $valueExpr;
+        $wasWrapped = false;
+        $pendingHandled = false;
+        /** @var array<string, true> $checkedTypes */
+        $checkedTypes = [];
+
+        if ($explicitType !== null) {
+            $checkedTypes[$explicitType] = true;
+            $parsedType = ($allowStaticElimination || ($handlePendingGenericNew && $origExpr instanceof Node\Expr\New_))
+                ? $this->parseTypeWithActiveAliases($explicitType)
+                : null;
+
+            if ($handlePendingGenericNew && $origExpr instanceof Node\Expr\New_ && $parsedType !== null) {
+                $pendingGenericTypeString = $this->extractPendingGenericTypeString($parsedType, $origExpr);
+                if ($pendingGenericTypeString !== null) {
+                    $currentExpr = $this->wrapPendingGenericNew($origExpr, $pendingGenericTypeString);
+                    $currentExpr = $this->wrapVariableCheck($currentExpr, $explicitType, $varName, $line);
+                    $wasWrapped = true;
+                    $pendingHandled = true;
+                }
+            }
+
+            if (! $pendingHandled) {
+                if (! $allowStaticElimination || $parsedType === null || ! StaticTypeEvaluator::satisfies($origExpr, $parsedType, $this->currentFile, [], $this->currentNamespace)) {
+                    $currentExpr = $this->wrapVariableCheck($currentExpr, $explicitType, $varName, $line);
+                    $wasWrapped = true;
+                }
+            }
+        }
+
+        foreach ($aliasConstraints as $constraint) {
+            if ($constraint['kind'] === 'type') {
+                $typeStr = $constraint['typeString'];
+                if (isset($checkedTypes[$typeStr])) {
+                    continue;
+                }
+                $checkedTypes[$typeStr] = true;
+
+                $parsedType = ($allowStaticElimination || ($handlePendingGenericNew && ! $pendingHandled && $origExpr instanceof Node\Expr\New_))
+                    ? $this->parseTypeWithActiveAliases($typeStr)
+                    : null;
+
+                if ($handlePendingGenericNew && ! $pendingHandled && ! $wasWrapped && $origExpr instanceof Node\Expr\New_ && $parsedType !== null) {
+                    $pendingGenericTypeString = $this->extractPendingGenericTypeString($parsedType, $origExpr);
+                    if ($pendingGenericTypeString !== null) {
+                        $currentExpr = $this->wrapPendingGenericNew($origExpr, $pendingGenericTypeString);
+                        $currentExpr = $this->wrapVariableCheck($currentExpr, $typeStr, $varName, $line);
+                        $wasWrapped = true;
+                        $pendingHandled = true;
+
+                        continue;
+                    }
+                }
+
+                if ($allowStaticElimination && $parsedType !== null && StaticTypeEvaluator::satisfies($origExpr, $parsedType, $this->currentFile, [], $this->currentNamespace)) {
+                    continue;
+                }
+
+                $currentExpr = $this->wrapVariableCheck($currentExpr, $typeStr, $varName, $line);
+                $wasWrapped = true;
+            } elseif ($constraint['kind'] === 'property') {
+                $currentExpr = $this->wrapPropertyCheck($currentExpr, clone $constraint['targetExpr'], $constraint['propName'], $line);
+                $wasWrapped = true;
+            } elseif ($constraint['kind'] === 'prop_dim') {
+                $currentExpr = $this->wrapPropertyMemberAssignCheck($currentExpr, clone $constraint['targetExpr'], $constraint['propName'], $constraint['chain'], $line);
+                $wasWrapped = true;
+            } elseif ($constraint['kind'] === 'var_dim') {
+                $currentExpr = $this->wrapMemberAssignCheck($currentExpr, clone $constraint['rootExpr'], $constraint['chain'], $constraint['rootType'], $constraint['varName'], $line);
+                $wasWrapped = true;
+            }
+        }
+
+        return $wasWrapped ? $currentExpr : null;
+    }
+
     /**
      * Unifies wrapping of mutations across assignments, compound assignments, and increments/decrements.
      */
-    private function wrapTargetMutation(Node\Expr $target, Node\Expr $valueExpr, int $line): ?Node\Expr
+    private function wrapTargetMutation(Node\Expr $target, Node\Expr $valueExpr, int $line, bool $includePeerRefConstraints = true): ?Node\Expr
     {
         if ($target instanceof Node\Expr\Variable && \is_string($target->name)) {
-            $varName = $target->name;
+            return $this->wrapVariableConstraints($target->name, $valueExpr, $line);
+        }
 
-            $propAlias = $this->scopeManager->getPropertyAlias($varName);
-            if ($propAlias !== null) {
-                return $this->wrapPropertyCheck(
-                    $valueExpr,
-                    clone $propAlias['targetExpr'],
-                    $propAlias['propName'],
-                    $line
-                );
-            }
+        $wrapped = null;
 
-            $typeString = $this->scopeManager->getVarTypeFromScope($varName);
-
-            if ($typeString !== null) {
-                return $this->wrapVariableCheck($valueExpr, $typeString, $varName, $line);
-            }
-        } elseif (($chainInfo = $this->extractMemberChain($target)) !== null) {
+        if (($chainInfo = $this->extractMemberChain($target)) !== null) {
             $root = $chainInfo['root'];
             $chain = $chainInfo['chain'];
 
             if ($root instanceof Node\Expr\Variable && \is_string($root->name)) {
                 $varName = $root->name;
+                $currentExpr = $valueExpr;
+                $didWrap = false;
+                $explicitType = $this->scopeManager->getExplicitVarType($varName);
+                /** @var array<string, true> $checkedTypes */
+                $checkedTypes = [];
 
-                $propAlias = $this->scopeManager->getPropertyAlias($varName);
-                if ($propAlias !== null) {
-                    return $this->wrapPropertyMemberAssignCheck(
+                if ($explicitType !== null && $this->shouldHandleMemberAssignCheck($explicitType, $chain)) {
+                    $checkedTypes[$explicitType] = true;
+                    $currentExpr = $this->wrapMemberAssignCheck($currentExpr, $root, $chain, $explicitType, $varName, $line);
+                    $didWrap = true;
+                }
+
+                foreach ($this->scopeManager->getRefAliasConstraints($varName) as $constraint) {
+                    if ($constraint['kind'] === 'property') {
+                        $currentExpr = $this->wrapPropertyMemberAssignCheck($currentExpr, clone $constraint['targetExpr'], $constraint['propName'], $chain, $line);
+                        $didWrap = true;
+                    } elseif ($constraint['kind'] === 'type') {
+                        $tStr = $constraint['typeString'];
+                        if (! isset($checkedTypes[$tStr]) && $this->shouldHandleMemberAssignCheck($tStr, $chain)) {
+                            $checkedTypes[$tStr] = true;
+                            $currentExpr = $this->wrapMemberAssignCheck($currentExpr, $root, $chain, $tStr, $varName, $line);
+                            $didWrap = true;
+                        }
+                    }
+                }
+
+                if ($didWrap) {
+                    $wrapped = $currentExpr;
+                }
+            }
+
+            if ($wrapped === null) {
+                if (($propDimInfo = $this->extractPropertyDimChain($target)) !== null) {
+                    $wrapped = $this->wrapPropertyMemberAssignCheck(
                         $valueExpr,
-                        clone $propAlias['targetExpr'],
-                        $propAlias['propName'],
-                        $chain,
+                        $propDimInfo['targetExpr'],
+                        $propDimInfo['propName'],
+                        $propDimInfo['chain'],
                         $line
                     );
+                } elseif ($target instanceof Node\Expr\PropertyFetch && $target->name instanceof Node\Identifier) {
+                    $wrapped = $this->wrapPropertyCheck($valueExpr, $target->var, $target->name->toString(), $line);
+                } elseif ($target instanceof Node\Expr\StaticPropertyFetch && $target->name instanceof Node\VarLikeIdentifier) {
+                    $classArg = $this->resolveStaticClassArg($target->class);
+                    $wrapped = $this->wrapPropertyCheck($valueExpr, $classArg, $target->name->toString(), $line);
                 }
-
-                $typeString = $this->scopeManager->getVarTypeFromScope($varName);
-
-                if ($typeString !== null && $this->shouldHandleMemberAssignCheck($typeString, $chain)) {
-                    return $this->wrapMemberAssignCheck($valueExpr, $root, $chain, $typeString, $varName, $line);
-                }
-            }
-
-            if (($propDimInfo = $this->extractPropertyDimChain($target)) !== null) {
-                return $this->wrapPropertyMemberAssignCheck(
-                    $valueExpr,
-                    $propDimInfo['targetExpr'],
-                    $propDimInfo['propName'],
-                    $propDimInfo['chain'],
-                    $line
-                );
-            }
-
-            if ($target instanceof Node\Expr\PropertyFetch && $target->name instanceof Node\Identifier) {
-                return $this->wrapPropertyCheck($valueExpr, $target->var, $target->name->toString(), $line);
-            }
-
-            if ($target instanceof Node\Expr\StaticPropertyFetch && $target->name instanceof Node\VarLikeIdentifier) {
-                $classArg = $this->resolveStaticClassArg($target->class);
-
-                return $this->wrapPropertyCheck($valueExpr, $classArg, $target->name->toString(), $line);
             }
         } elseif ($target instanceof Node\Expr\PropertyFetch && $target->name instanceof Node\Identifier) {
-            return $this->wrapPropertyCheck($valueExpr, $target->var, $target->name->toString(), $line);
+            $wrapped = $this->wrapPropertyCheck($valueExpr, $target->var, $target->name->toString(), $line);
         } elseif ($target instanceof Node\Expr\StaticPropertyFetch && $target->name instanceof Node\VarLikeIdentifier) {
             $classArg = $this->resolveStaticClassArg($target->class);
-
-            return $this->wrapPropertyCheck($valueExpr, $classArg, $target->name->toString(), $line);
+            $wrapped = $this->wrapPropertyCheck($valueExpr, $classArg, $target->name->toString(), $line);
         }
 
-        return null;
+        if ($includePeerRefConstraints) {
+            $sourceKey = $this->computeSourceKey($target);
+            if ($sourceKey !== null) {
+                $peers = $this->scopeManager->getPeerConstraintsForSourceKey($sourceKey);
+                if ($peers !== []) {
+                    $currentExpr = $wrapped ?? $valueExpr;
+                    /** @var array<string, true> $checkedTypes */
+                    $checkedTypes = [];
+                    foreach ($peers as $peer) {
+                        if ($peer['kind'] === 'type') {
+                            if (isset($checkedTypes[$peer['typeString']])) {
+                                continue;
+                            }
+                            $checkedTypes[$peer['typeString']] = true;
+                            $peerVar = ($peer['sourceKey'] !== null && str_starts_with($peer['sourceKey'], 'var:'))
+                                ? substr($peer['sourceKey'], 4)
+                                : 'ref';
+                            $currentExpr = $this->wrapVariableCheck($currentExpr, $peer['typeString'], $peerVar, $line);
+                        } elseif ($peer['kind'] === 'property') {
+                            $currentExpr = $this->wrapPropertyCheck($currentExpr, clone $peer['targetExpr'], $peer['propName'], $line);
+                        } elseif ($peer['kind'] === 'prop_dim') {
+                            $currentExpr = $this->wrapPropertyMemberAssignCheck($currentExpr, clone $peer['targetExpr'], $peer['propName'], $peer['chain'], $line);
+                        } elseif ($peer['kind'] === 'var_dim') {
+                            $currentExpr = $this->wrapMemberAssignCheck($currentExpr, clone $peer['rootExpr'], $peer['chain'], $peer['rootType'], $peer['varName'], $line);
+                        }
+                    }
+                    $wrapped = $currentExpr;
+                }
+            }
+        }
+
+        return $wrapped;
     }
 
     /**
@@ -3967,6 +4317,8 @@ final class ContractVisitor extends NodeVisitorAbstract
         $varUnsetGroups = [];
         /** @var array<string, array{targetExpr: Node\Expr, propName: string, chains: list<list<array{0: 'dim'|'prop', 1: Node\Expr|string|null}>>}> $propUnsetGroups */
         $propUnsetGroups = [];
+        /** @var list<string> $sourceKeysToDetach */
+        $sourceKeysToDetach = [];
 
         foreach ($node->vars as $idx => $v) {
             if ($v instanceof Node\Expr\Variable) {
@@ -3991,6 +4343,13 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
             }
 
+            if ($v instanceof Node\Expr\PropertyFetch) {
+                $sKey = $this->computeSourceKey($v);
+                if ($sKey !== null) {
+                    $sourceKeysToDetach[] = $sKey;
+                }
+            }
+
             $chainInfo = $this->extractMemberChain($v);
             if ($chainInfo !== null) {
                 $root = $chainInfo['root'];
@@ -3998,6 +4357,27 @@ final class ContractVisitor extends NodeVisitorAbstract
 
                 if ($root instanceof Node\Expr\Variable && \is_string($root->name)) {
                     $varName = $root->name;
+                    $matchedRefProp = false;
+                    foreach ($this->scopeManager->getRefAliasConstraints($varName) as $c) {
+                        if ($c['kind'] === 'property') {
+                            $tExpr = $c['targetExpr'];
+                            $pName = $c['propName'];
+                            $groupKey = 'ref:' . $varName . ':' . $pName . ':' . $idx;
+                            if (! isset($propUnsetGroups[$groupKey])) {
+                                $propUnsetGroups[$groupKey] = [
+                                    'targetExpr' => clone $tExpr,
+                                    'propName' => $pName,
+                                    'chains' => [],
+                                ];
+                            }
+                            $propUnsetGroups[$groupKey]['chains'][] = $chain;
+                            $matchedRefProp = true;
+                        }
+                    }
+                    if ($matchedRefProp) {
+                        continue;
+                    }
+
                     $typeString = $this->scopeManager->getVarTypeFromScope($varName);
 
                     if ($typeString !== null && $this->shouldHandleMemberUnsetCheck($typeString, $chain)) {
@@ -4069,6 +4449,10 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         foreach ($varsToUnregister as $varName) {
             $this->scopeManager->unregisterVarType($varName);
+        }
+
+        foreach ($sourceKeysToDetach as $sKey) {
+            $this->scopeManager->detachSourceKey($sKey);
         }
 
         if ($preStmts === [] && $checkStmts === []) {
