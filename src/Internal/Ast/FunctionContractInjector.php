@@ -12,6 +12,7 @@ use PHPStan\PhpDocParser\Ast\PhpDoc\PhpDocNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode;
+use PHPStan\PhpDocParser\Ast\Type\ArrayShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\CallableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\ConditionalTypeForParameterNode;
@@ -21,6 +22,9 @@ use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IntersectionTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\InvalidTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
+use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use PHPStan\PhpDocParser\Parser\TokenIterator;
@@ -266,7 +270,7 @@ final class FunctionContractInjector
             );
         }
 
-        $trustedParamTypes = self::collectTrustedParamTypes($node, $doc, $declaredTemplates, $currentFile, $currentNamespace);
+        $trustedParamTypes = self::collectTrustedParamTypes($node, $effectiveTemplates, $resolvedParamTypes, $currentFile, $currentNamespace);
 
         if ($hasReturn || $hasParamOut || $hasSelfOut) {
             $node->stmts = self::isGenerator($node)
@@ -539,14 +543,15 @@ final class FunctionContractInjector
     /**
      * Extracts concrete parameter contracts and verifies they are never mutated in the body.
      *
-     * @param array<string, TemplateTagValueNode> $declaredTemplates
+     * @param array<string, TemplateTagValueNode> $effectiveTemplates
+     * @param array<string, TypeNode> $resolvedParamTypes
      *
      * @return array<string, TypeNode>
      */
     private static function collectTrustedParamTypes(
         Node\Stmt\Function_|Node\Stmt\ClassMethod $node,
-        ?Doc $doc,
-        array $declaredTemplates,
+        array $effectiveTemplates,
+        array $resolvedParamTypes,
         string $currentFile,
         ?string $currentNamespace = null
     ): array {
@@ -564,7 +569,7 @@ final class FunctionContractInjector
 
         $candidateNames = [];
         foreach ($node->params as $p) {
-            if (! $p->byRef && $p->var instanceof Node\Expr\Variable && \is_string($p->var->name)) {
+            if (! $p->byRef && ! $p->variadic && $p->var instanceof Node\Expr\Variable && \is_string($p->var->name)) {
                 $candidateNames[$p->var->name] = true;
             }
         }
@@ -578,19 +583,9 @@ final class FunctionContractInjector
             return [];
         }
 
-        $paramTags = [];
-        if ($doc !== null) {
-            try {
-                $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
-                $paramTags = DocblockExtractor::getParamTags($phpDocNode);
-            } catch (\Throwable $e) {
-                DebugLog::swallowed($e); // @codeCoverageIgnore
-            }
-        }
-
         $trustedTypes = [];
         foreach ($node->params as $p) {
-            if (! ($p->var instanceof Node\Expr\Variable) || ! \is_string($p->var->name)) {
+            if ($p->variadic || ! ($p->var instanceof Node\Expr\Variable) || ! \is_string($p->var->name)) {
                 continue;
             }
 
@@ -600,13 +595,13 @@ final class FunctionContractInjector
             }
 
             $allowsNullNatively = self::parameterAllowsNullNatively($p);
-            if ($allowsNullNatively && (Config::isRespectNativeNullabilityEnabled() || ! isset($paramTags[$pName]))) {
+            if ($allowsNullNatively && (Config::isRespectNativeNullabilityEnabled() || ! isset($resolvedParamTypes[$pName]))) {
                 continue;
             }
 
             $typeNode = null;
-            if (isset($paramTags[$pName])) {
-                $typeNode = $paramTags[$pName]->type;
+            if (isset($resolvedParamTypes[$pName])) {
+                $typeNode = $resolvedParamTypes[$pName];
             } elseif ($p->type !== null) {
                 if ($p->type instanceof Node\Identifier) {
                     $typeNode = new IdentifierTypeNode($p->type->name);
@@ -619,11 +614,15 @@ final class FunctionContractInjector
                 continue;
             }
 
+            if ($effectiveTemplates !== [] && DocblockParser::typeReferencesTemplate($typeNode, $effectiveTemplates)) {
+                continue;
+            }
+
             if ($currentFile !== '') {
                 $typeNode = SpecialTypeResolver::resolveForFile($typeNode, $currentFile, $currentNamespace, false);
             }
 
-            if ($declaredTemplates !== [] && DocblockParser::typeReferencesTemplate($typeNode, $declaredTemplates)) {
+            if ($effectiveTemplates !== [] && DocblockParser::typeReferencesTemplate($typeNode, $effectiveTemplates)) {
                 continue;
             }
 
@@ -631,10 +630,105 @@ final class FunctionContractInjector
                 continue;
             }
 
+            if (self::containsObjectShape($typeNode)) {
+                continue;
+            }
+
             $trustedTypes[$pName] = $typeNode;
         }
 
         return $trustedTypes;
+    }
+
+    /**
+     * Checks whether a TypeNode contains any ObjectShapeNode whose property contracts
+     * can be mutated in-place through copied object handles or by-value loops.
+     *
+     * @param array<int, true> $visited
+     */
+    private static function containsObjectShape(TypeNode $typeNode, array $visited = []): bool
+    {
+        while ($typeNode instanceof NullableTypeNode || $typeNode instanceof ArrayTypeNode) {
+            $typeNode = $typeNode->type;
+        }
+
+        if ($typeNode instanceof ObjectShapeNode) {
+            return true;
+        }
+
+        if ($typeNode instanceof TemplateDeclarationTypeNode) {
+            return self::containsObjectShape($typeNode->bound, $visited);
+        }
+
+        if ($typeNode instanceof IdentifierTypeNode) {
+            $recursiveTarget = $typeNode->getAttribute('typephp_recursive_alias');
+            if ($recursiveTarget instanceof TypeNode) {
+                $id = spl_object_id($recursiveTarget);
+                if (! isset($visited[$id])) {
+                    $visited[$id] = true;
+
+                    return self::containsObjectShape($recursiveTarget, $visited);
+                }
+            }
+
+            return false;
+        }
+
+        if ($typeNode instanceof GenericTypeNode) {
+            if (self::containsObjectShape($typeNode->type, $visited)) {
+                return true;
+            }
+
+            foreach ($typeNode->genericTypes as $genericArg) {
+                if (self::containsObjectShape($genericArg, $visited)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($typeNode instanceof UnionTypeNode || $typeNode instanceof IntersectionTypeNode) {
+            foreach ($typeNode->types as $member) {
+                if (self::containsObjectShape($member, $visited)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($typeNode instanceof ArrayShapeNode) {
+            foreach ($typeNode->items as $item) {
+                if (self::containsObjectShape($item->valueType, $visited)) {
+                    return true;
+                }
+            }
+
+            if ($typeNode->unsealedType !== null) {
+                if (self::containsObjectShape($typeNode->unsealedType->valueType, $visited)) {
+                    return true;
+                }
+
+                if ($typeNode->unsealedType->keyType !== null && self::containsObjectShape($typeNode->unsealedType->keyType, $visited)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if ($typeNode instanceof ConditionalTypeNode || $typeNode instanceof ConditionalTypeForParameterNode) {
+            return self::containsObjectShape($typeNode->if, $visited)
+                || self::containsObjectShape($typeNode->else, $visited);
+        }
+
+        if ($typeNode instanceof OffsetAccessTypeNode) {
+            return self::containsObjectShape($typeNode->type, $visited)
+                || self::containsObjectShape($typeNode->offset, $visited);
+        }
+
+        return false;
     }
 
     private static function parameterAllowsNullNatively(Node\Param $param): bool
@@ -689,7 +783,11 @@ final class FunctionContractInjector
                     return NodeTraverser::STOP_TRAVERSAL;
                 }
 
-                if ($node instanceof Node\Expr\Assign || $node instanceof Node\Expr\AssignOp) {
+                if ($node instanceof Node\Expr\Eval_ || $node instanceof Node\Expr\Include_) {
+                    $this->unmutated = [];
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                } elseif ($node instanceof Node\Expr\Assign || $node instanceof Node\Expr\AssignOp) {
                     $this->disqualifyTarget($node->var);
                 } elseif ($node instanceof Node\Expr\AssignRef) {
                     $this->disqualifyTarget($node->var);
@@ -709,6 +807,9 @@ final class FunctionContractInjector
                     $this->disqualifyTarget($node->valueVar);
                     if ($node->keyVar !== null) {
                         $this->disqualifyTarget($node->keyVar);
+                    }
+                    if ($node->byRef) {
+                        $this->disqualifyTarget($node->expr);
                     }
                 } elseif ($node instanceof Node\Stmt\Catch_) {
                     if ($node->var !== null && \is_string($node->var->name)) {
@@ -759,10 +860,16 @@ final class FunctionContractInjector
                         return NodeTraverser::STOP_TRAVERSAL;
                     }
 
+                    if ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\NullsafeMethodCall) {
+                        $this->disqualifyTarget($node->var);
+                    } elseif ($node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Expr) {
+                        $this->disqualifyTarget($node->name);
+                    }
+
                     if (! $node->isFirstClassCallable()) {
                         foreach ($node->getArgs() as $arg) {
-                            if ($arg instanceof Node\Arg && $arg->value instanceof Node\Expr\Variable && \is_string($arg->value->name)) {
-                                unset($this->unmutated[$arg->value->name]);
+                            if ($arg instanceof Node\Arg) {
+                                $this->disqualifyTarget($arg->value);
                             }
                         }
                     }
@@ -773,7 +880,11 @@ final class FunctionContractInjector
 
             private function disqualifyTarget(Node $target): void
             {
-                while ($target instanceof Node\Expr\ArrayDimFetch || $target instanceof Node\Expr\PropertyFetch) {
+                while (
+                    $target instanceof Node\Expr\ArrayDimFetch
+                    || $target instanceof Node\Expr\PropertyFetch
+                    || $target instanceof Node\Expr\NullsafePropertyFetch
+                ) {
                     $target = $target->var;
                 }
 
