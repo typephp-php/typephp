@@ -4518,7 +4518,11 @@ final class TemplateManager
 
         if ($isCollection) {
             $lowerExisting = strtolower((string) $existing->type);
-            if (! isset(self::COLLECTION_SUBTYPES[$lowerExpected][$lowerExisting])) {
+            if ($variance === GenericTypeNode::VARIANCE_INVARIANT) {
+                if ($lowerExisting !== $lowerExpected) {
+                    return false;
+                }
+            } elseif (! isset(self::COLLECTION_SUBTYPES[$lowerExpected][$lowerExisting])) {
                 return false;
             }
 
@@ -4542,7 +4546,7 @@ final class TemplateManager
 
             foreach ($expectedArgs as $idx => $expectedInner) {
                 $existingInner = $existingArgs[$idx] ?? (self::$mixedNode ??= new IdentifierTypeNode('mixed'));
-                if (! self::checkVariance($existingInner, $expectedInner, GenericTypeNode::VARIANCE_COVARIANT)) {
+                if (! self::checkVariance($existingInner, $expectedInner, $variance)) {
                     return false;
                 }
             }
@@ -4550,7 +4554,14 @@ final class TemplateManager
             return true;
         }
 
-        if (! is_a((string) $existing->type, $expectedClassName, true)) {
+        $existingClassName = ltrim((string) $existing->type, '\\');
+        $normalizedExpectedClass = ltrim($expectedClassName, '\\');
+
+        if ($variance === GenericTypeNode::VARIANCE_INVARIANT && ! interface_exists($normalizedExpectedClass, false)) {
+            if (strcasecmp($existingClassName, $normalizedExpectedClass) !== 0) {
+                return false;
+            }
+        } elseif (! is_a($existingClassName, $normalizedExpectedClass, true)) {
             return false;
         }
 
@@ -4569,9 +4580,15 @@ final class TemplateManager
             $useSiteVariance = $expected->variances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
             $declaredVariance = $declaredVariances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
 
-            $innerVariance = ($useSiteVariance !== GenericTypeNode::VARIANCE_INVARIANT)
-                ? $useSiteVariance
-                : ($declaredVariance !== GenericTypeNode::VARIANCE_INVARIANT ? $declaredVariance : GenericTypeNode::VARIANCE_INVARIANT);
+            if ($variance === GenericTypeNode::VARIANCE_INVARIANT) {
+                $innerVariance = $useSiteVariance === GenericTypeNode::VARIANCE_BIVARIANT
+                    ? GenericTypeNode::VARIANCE_BIVARIANT
+                    : GenericTypeNode::VARIANCE_INVARIANT;
+            } else {
+                $innerVariance = ($useSiteVariance !== GenericTypeNode::VARIANCE_INVARIANT)
+                    ? $useSiteVariance
+                    : ($declaredVariance !== GenericTypeNode::VARIANCE_INVARIANT ? $declaredVariance : GenericTypeNode::VARIANCE_INVARIANT);
+            }
 
             if (! self::checkVariance($existingInner, $expectedInner, $innerVariance)) {
                 return false;
