@@ -114,7 +114,19 @@ final class ClosureContractInjector
         }
 
         $hasParamOutDoc = $paramOutTags !== [];
-        $hasParamOut = $byRefParams !== [] && $hasParamOutDoc;
+        $checkedByRefParams = [];
+        foreach ($byRefParams as $pName) {
+            if (
+                isset($paramOutTags[$pName])
+                || isset($paramOutTags[''])
+                || (isset($resolvedParamTypes[$pName]) && ! FunctionContractInjector::isUnconstrainedDocType($resolvedParamTypes[$pName]))
+                || (isset($resolvedParamTypes['']) && ! FunctionContractInjector::isUnconstrainedDocType($resolvedParamTypes['']))
+            ) {
+                $checkedByRefParams[] = $pName;
+            }
+        }
+
+        $hasParamOut = $checkedByRefParams !== [];
 
         $hasParam = $paramCount > 0 && (
             $hasParamOutDoc
@@ -171,7 +183,7 @@ final class ClosureContractInjector
                 $thisArg,
                 $hasParam,
                 $hasReturn,
-                $hasParamOut ? $byRefParams : [],
+                $checkedByRefParams,
                 $needsReturnVars,
                 $isNativeVoid,
                 $returnTypeNode,
@@ -191,7 +203,7 @@ final class ClosureContractInjector
             $thisArg,
             $hasParam,
             $hasReturn,
-            $hasParamOut ? $byRefParams : [],
+            $checkedByRefParams,
             $needsReturnVars,
             $isNativeVoid,
             $hasMethodTemplates,
@@ -1446,6 +1458,7 @@ final class ClosureContractInjector
                     new Node\ArrayItem(self::boolAst(self::astParamIsSensitive($param))),
                     new Node\ArrayItem(self::boolAst(! $param->variadic && self::isAstNonNullArrayType($param->type))),
                     new Node\ArrayItem(self::boolAst(self::isAstArrayOrIterableType($param->type))),
+                    new Node\ArrayItem(self::boolAst($param->byRef)),
                 ])
             );
         }

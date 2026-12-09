@@ -170,7 +170,20 @@ final class FunctionContractInjector
         }
 
         $hasParamOutDoc = $paramOutTags !== [];
-        $hasParamOut = $byRefParams !== [] && ($hasParamOutDoc || $hasInheritance);
+        $checkedByRefParams = [];
+        foreach ($byRefParams as $pName) {
+            if (
+                isset($paramOutTags[$pName])
+                || isset($paramOutTags[''])
+                || $hasInheritance
+                || (isset($resolvedParamTypes[$pName]) && ! self::isUnconstrainedDocType($resolvedParamTypes[$pName]))
+                || (isset($resolvedParamTypes['']) && ! self::isUnconstrainedDocType($resolvedParamTypes['']))
+            ) {
+                $checkedByRefParams[] = $pName;
+            }
+        }
+
+        $hasParamOut = $checkedByRefParams !== [];
 
         $hasSelfOutDoc = $selfOutType !== null;
         $hasSelfOut = $isClassMethod && ! $node->isStatic() && ($hasSelfOutDoc || ($hasClassTemplates && $hasRealInheritance));
@@ -266,7 +279,7 @@ final class FunctionContractInjector
                     $currentFile,
                     $hasMethodTemplates,
                     $needsReturnVars,
-                    $hasParamOut ? $byRefParams : [],
+                    $checkedByRefParams,
                     $hasSelfOut,
                     $hasParam,
                     $trustedParamTypes,
@@ -281,7 +294,7 @@ final class FunctionContractInjector
                     $isNativeVoid,
                     $needsReturnVars,
                     $hasReturn,
-                    $hasParamOut ? $byRefParams : [],
+                    $checkedByRefParams,
                     $hasSelfOut,
                     $node->byRef,
                     $node,

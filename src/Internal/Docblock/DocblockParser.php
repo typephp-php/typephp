@@ -1275,6 +1275,7 @@ final class DocblockParser
         $baseParams = $ref->getParameters();
         $baseParamNames = [];
         $baseParamVariadic = [];
+        $baseParamByRef = [];
         $baseParamObjects = [];
         /** @var array<string, true> $nativeArrayParams */
         $nativeArrayParams = [];
@@ -1282,6 +1283,7 @@ final class DocblockParser
             $pName = $p->getName();
             $baseParamNames[$idx] = $pName;
             $baseParamVariadic[$pName] = $p->isVariadic();
+            $baseParamByRef[$pName] = $p->isPassedByReference();
             $baseParamObjects[$pName] = $p;
             if (! $p->isVariadic() && self::isNativeNonNullArrayType($p->getType())) {
                 $nativeArrayParams[$pName] = true;
@@ -1379,6 +1381,12 @@ final class DocblockParser
             $substitutedType = self::substituteAliases($type, $aliases, [], $ref);
             $resolvedType = SpecialTypeResolver::resolve($substitutedType, $ref, null, $ignoredTemplateNames);
             $paramOuts[$paramName] = $resolvedType;
+        }
+
+        foreach ($baseParamByRef as $pName => $isByRef) {
+            if ($isByRef && ! isset($paramOuts[$pName]) && isset($types[$pName])) {
+                $paramOuts[$pName] = $types[$pName];
+            }
         }
 
         $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
@@ -1596,6 +1604,7 @@ final class DocblockParser
         $baseParamNames = [];
         $baseParamSet = [];
         $baseParamVariadic = [];
+        $baseParamByRef = [];
         $baseParamObjects = [];
         $isConstructor = ($ref->getName() === '__construct');
         /** @var array<string, TypeNode|GenericTypeAlias> $methodAliases */
@@ -1605,6 +1614,7 @@ final class DocblockParser
             $baseParamNames[$idx] = $p->getName();
             $baseParamSet[$p->getName()] = $idx;
             $baseParamVariadic[$p->getName()] = $p->isVariadic();
+            $baseParamByRef[$p->getName()] = $p->isPassedByReference();
             $baseParamObjects[$p->getName()] = $p;
             if (self::hasSensitiveAttribute($p)) {
                 $sensitiveParams[$p->getName()] = true;
@@ -1771,6 +1781,12 @@ final class DocblockParser
                         $returnType = new NullableTypeNode($returnType);
                     }
                 }
+            }
+        }
+
+        foreach ($baseParamByRef as $pName => $isByRef) {
+            if ($isByRef && ! isset($paramOuts[$pName]) && isset($types[$pName])) {
+                $paramOuts[$pName] = $types[$pName];
             }
         }
 
@@ -2704,7 +2720,7 @@ final class DocblockParser
     /**
      * Parses and caches a FunctionContract for an instrumented Closure or ArrowFunction.
      *
-     * @param list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}> $paramsMeta
+     * @param list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}> $paramsMeta
      */
     public static function registerClosureContract(
         string $closureKey,
@@ -2747,6 +2763,7 @@ final class DocblockParser
         $nativeArrayParams = [];
         $baseParamNames = [];
         $baseParamVariadic = [];
+        $baseParamByRef = [];
         $baseParamAllowsNull = [];
         $baseParamNativeArrayOrIterable = [];
         $returnType = null;
@@ -2755,6 +2772,7 @@ final class DocblockParser
             [$pName, $isVariadic, $allowsNull, $isSensitive, $isNativeArray, $isNativeArrayOrIterable] = $meta;
             $baseParamNames[$idx] = $pName;
             $baseParamVariadic[$pName] = $isVariadic;
+            $baseParamByRef[$pName] = $meta[6] ?? false;
             $baseParamAllowsNull[$pName] = $allowsNull;
             $baseParamNativeArrayOrIterable[$pName] = $isNativeArrayOrIterable;
             if ($isNativeArray) {
@@ -2873,6 +2891,12 @@ final class DocblockParser
                 foreach (DocblockExtractor::getParamOutTags($phpDocNode) as $paramName => $paramOutTag) {
                     $substitutedType = self::substituteAliases($paramOutTag->type, $aliases, [], $refClass);
                     $paramOuts[$paramName] = SpecialTypeResolver::resolve($substitutedType, $closureKey, null, $ignoredTemplateNames);
+                }
+
+                foreach ($baseParamByRef as $pName => $isByRef) {
+                    if ($isByRef && ! isset($paramOuts[$pName]) && isset($types[$pName])) {
+                        $paramOuts[$pName] = $types[$pName];
+                    }
                 }
 
                 $returnTag = DocblockExtractor::getReturnTag($phpDocNode);

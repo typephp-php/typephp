@@ -3899,7 +3899,7 @@ final class RuntimeTypeChecker
      *     2: int,
      *     3: string,
      *     4: ?string,
-     *     5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>,
+     *     5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>,
      *     6: bool,
      *     7: bool,
      *     8?: ?string
@@ -3924,7 +3924,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      * @param array<string, mixed> $vars
      */
     public static function setupClosureScope(string $closureKey, array $descriptor, array $vars, object|string|null $thisOrClass = null): ErrorMessage|ScopeCleaner|null
@@ -3939,7 +3939,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      * @param array<string, mixed>|null $vars
      */
     public static function checkClosureReturn(string $closureKey, array $descriptor, mixed $value, object|string|null $thisOrClass = null, ?array $vars = []): mixed
@@ -3954,7 +3954,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      * @param array<string, mixed>|null $vars
      */
     public static function checkClosureParamOut(string $closureKey, array $descriptor, string $paramName, mixed $value, object|string|null $thisOrClass = null, ?array $vars = []): ?ErrorMessage
@@ -3969,7 +3969,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function wrapClosureCallable(string $closureKey, array $descriptor, string $paramName, mixed $callable, object|string|null $thisOrClass = null): mixed
     {
@@ -3983,7 +3983,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function wrapClosureIterable(string $closureKey, array $descriptor, string $paramName, mixed $iterable, object|string|null $thisOrClass = null): mixed
     {
@@ -3997,7 +3997,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function checkClosureYield(string $closureKey, array $descriptor, mixed $key, mixed $value, object|string|null $thisOrClass = null, ?ScopeCleaner $scopeCleaner = null): mixed
     {
@@ -4011,7 +4011,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function checkClosureSend(string $closureKey, array $descriptor, mixed $sendValue, object|string|null $thisOrClass = null, ?ScopeCleaner $scopeCleaner = null): mixed
     {
@@ -4025,7 +4025,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      */
     public static function checkClosureGeneratorReturn(string $closureKey, array $descriptor, mixed $value, object|string|null $thisOrClass = null, ?ScopeCleaner $scopeCleaner = null): mixed
     {
