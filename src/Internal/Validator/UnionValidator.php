@@ -457,21 +457,31 @@ final class UnionValidator implements TypeValidatorInterface
             return [false, null];
         }
 
-        // @phpstan-ignore property.dynamicName
-        if (isset($value->$prop)) {
-            // @phpstan-ignore property.dynamicName
-            return [true, $value->$prop];
-        }
-
-        if (property_exists($value, $prop)) {
-            try {
+        try {
+            if (property_exists($value, $prop)) {
                 $refProp = new ReflectionProperty($value, $prop);
+                if (\PHP_VERSION_ID >= 80400 && $refProp->isVirtual()) {
+                    if ($refProp->hasHook(\PropertyHookType::Get)) {
+                        return [true, $refProp->getValue($value)];
+                    }
+
+                    return [false, null];
+                }
+
                 if ($refProp->isInitialized($value)) {
                     return [true, $refProp->getValue($value)];
                 }
-            } catch (Throwable $e) {
-                DebugLog::swallowed($e); // @codeCoverageIgnore
+
+                return [false, null];
             }
+
+            // @phpstan-ignore property.dynamicName
+            if (isset($value->$prop)) {
+                // @phpstan-ignore property.dynamicName
+                return [true, $value->$prop];
+            }
+        } catch (Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         return [false, null];

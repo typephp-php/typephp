@@ -4845,12 +4845,31 @@ final class TemplateManager
 
         foreach ($propPlan as $entry) {
             $prop = $entry['prop'];
-            if ((\PHP_VERSION_ID >= 80400 && $prop->isLazy($instance)) || ! $prop->isInitialized($instance)) {
-                continue;
+
+            try {
+                if (\PHP_VERSION_ID >= 80400 && $prop->isVirtual()) {
+                    if (! $prop->hasHook(\PropertyHookType::Get)) {
+                        continue;
+                    }
+
+                    $val = $prop->getValue($instance);
+                } else {
+                    if ((\PHP_VERSION_ID >= 80400 && $prop->isLazy($instance)) || ! $prop->isInitialized($instance)) {
+                        continue;
+                    }
+
+                    $val = $prop->getValue($instance);
+                }
+            } catch (\Throwable) {
+                /** @var array<string, array<string, bool>> $instMap */
+                $instMap = self::$verifiedShallowRefinements[$instance] ?? [];
+                $instMap[$templateName][$expectedKey] = false;
+                self::$verifiedShallowRefinements[$instance] = $instMap;
+
+                return false;
             }
 
             $checkedAny = true;
-            $val = $prop->getValue($instance);
             $substitutedType = TemplateSubstitutor::substitute($entry['type'], $testBindings, $classTemplates);
             $err = $registry->validate($val, $substitutedType, '');
 

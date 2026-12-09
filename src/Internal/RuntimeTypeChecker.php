@@ -1091,6 +1091,31 @@ final class RuntimeTypeChecker
         return $value;
     }
 
+    /**
+     * Validates a PHP 8.4 by-reference &get property hook return value while preserving
+     * the underlying variable/property reference for indirect modifications (e.g. $obj->arr[0] = $v, unset($obj->arr[0])).
+     */
+    public static function &checkPropertyHookGetByRef(
+        mixed &$value,
+        mixed $objectOrClass,
+        string $propName,
+        string $file = '',
+        ?int $line = null
+    ): mixed {
+        if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
+            return $value;
+        }
+
+        $res = self::checkProperty($value, $objectOrClass, $propName, $file);
+        if ($res instanceof ErrorMessage) {
+            $typeError = new \TypePHP\Exception\TypeError($res->getMessage());
+
+            throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
+        }
+
+        return $value;
+    }
+
     private static function isStaticPropertyInitialized(string $className, string $propName): bool
     {
         if ($className === '' || ! property_exists($className, $propName)) {
