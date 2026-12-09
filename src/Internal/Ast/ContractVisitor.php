@@ -337,13 +337,13 @@ final class ContractVisitor extends NodeVisitorAbstract
                         }
                     }
                 }
-            } elseif ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\StaticCall || $node instanceof Node\Expr\New_) {
-                // If a static property is passed as an argument to any method/constructor call, mark write context
-                // so it cannot be broken by rewriting into a function call if the callee takes by-ref.
-                foreach ($node->getArgs() as $arg) {
-                    if ($arg->value instanceof Node\Expr\StaticPropertyFetch) {
-                        $this->markWriteContext($arg->value);
-                    }
+            }
+
+            // Any static property (or dim/prop chain rooted at one) passed as a CallLike argument
+            // must preserve referenceability in case the callee (user function, closure, method, constructor) accepts by-ref.
+            foreach ($node->getArgs() as $arg) {
+                if (! $arg->unpack) {
+                    $this->markCallArgStaticPropertyRoot($arg->value);
                 }
             }
         }
@@ -599,10 +599,13 @@ final class ContractVisitor extends NodeVisitorAbstract
             if ($node->getAttribute('typephp_checked') !== true && $node->getAttribute('typephp_write_context') !== true) {
                 $node->setAttribute('typephp_checked', true);
                 $classArg = $this->resolveStaticClassArg($node->class);
+                $checkMethod = $node->getAttribute('typephp_call_arg_context') === true
+                    ? 'checkStaticPropertyByRef'
+                    : 'checkStaticProperty';
 
                 return new Node\Expr\StaticCall(
                     new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
-                    'checkStaticProperty',
+                    $checkMethod,
                     [
                         new Node\Arg($classArg),
                         new Node\Arg(new Node\Scalar\String_($propName)),
@@ -1111,6 +1114,22 @@ final class ContractVisitor extends NodeVisitorAbstract
                     $this->markWriteContext($item->value);
                 }
             }
+        }
+    }
+
+    private function markCallArgStaticPropertyRoot(Node\Expr $expr): void
+    {
+        $curr = $expr;
+        while (
+            $curr instanceof Node\Expr\ArrayDimFetch
+            || $curr instanceof Node\Expr\PropertyFetch
+            || $curr instanceof Node\Expr\NullsafePropertyFetch
+        ) {
+            $curr = $curr->var;
+        }
+
+        if ($curr instanceof Node\Expr\StaticPropertyFetch) {
+            $curr->setAttribute('typephp_call_arg_context', true);
         }
     }
 

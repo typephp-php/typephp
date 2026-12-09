@@ -260,6 +260,13 @@ final class RuntimeTypeChecker
     private static array $checkedStaticProperties = [];
 
     /**
+     * 2D Cache for ReflectionProperty descriptors of static properties: [$className][$propName] => ReflectionProperty.
+     *
+     * @var array<string, array<string, \ReflectionProperty>>
+     */
+    private static array $staticRefPropertyCache = [];
+
+    /**
      * Compiled fast-path for non-constructor methods with bare class-template params (e.g. get(K), put(K,V), add(E)).
      *
      * @var array<string, array{class: string, items: list<array{0: string, 1: int, 2: ?string, 3: bool, 4: ?string}>}|false>
@@ -400,6 +407,7 @@ final class RuntimeTypeChecker
         self::$genericReturnCheckedCache = [];
         self::$hasMethodTemplatesCache = [];
         self::$checkedStaticProperties = [];
+        self::$staticRefPropertyCache = [];
         IgnoreManager::reset();
         CallerBoundaryResolver::reset();
         ParamOutChecker::reset();
@@ -1044,6 +1052,61 @@ final class RuntimeTypeChecker
         }
 
         return $value;
+    }
+
+    /**
+     * Validates static property reads in CallLike argument positions while preserving
+     * full PHP by-reference pass-through and skipping uninitialized out-parameters.
+     */
+    public static function &checkStaticPropertyByRef(
+        mixed $objectOrClass,
+        string $propName,
+        mixed &$value,
+        string $file = '',
+        ?int $line = null
+    ): mixed {
+        if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
+            return $value;
+        }
+
+        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+
+        if ($className !== '' && ! self::isStaticPropertyInitialized($className, $propName)) {
+            return $value;
+        }
+
+        $res = self::checkProperty($value, $objectOrClass, $propName, $file);
+        if ($res instanceof ErrorMessage) {
+            $typeError = new \TypePHP\Exception\TypeError($res->getMessage());
+
+            throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
+        }
+
+        if ($res !== $value && ! (\is_float($value) && \is_float($res) && is_nan($value) && is_nan($res))) {
+            $wrapped = $res;
+
+            return $wrapped;
+        }
+
+        return $value;
+    }
+
+    private static function isStaticPropertyInitialized(string $className, string $propName): bool
+    {
+        if ($className === '' || ! property_exists($className, $propName)) {
+            return true;
+        }
+
+        try {
+            /** @var class-string<object> $className */
+            $refProp = self::$staticRefPropertyCache[$className][$propName] ??= new \ReflectionProperty($className, $propName);
+
+            return ! $refProp->isStatic() || $refProp->isInitialized();
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return true;
+        }
     }
 
     /**
