@@ -2280,26 +2280,81 @@ final class FunctionContractInjector
         bool $wrapYield = true,
         bool $wrapSend = true,
         array $byRefParams = [],
-        bool $needsReturnVars = false
+        bool $needsReturnVars = false,
+        bool $needsGenKeyTracker = false,
+        int $yieldKeyIndex = 0
     ): Node\Expr {
         $scopeArg = new Node\Expr\BinaryOp\Coalesce(
             new Node\Expr\Variable('__typephpScope'),
             new Node\Expr\ConstFetch(new Node\Name('null'))
         );
 
+        $preEvalHoistedValue = null;
+
+        if ($needsGenKeyTracker) {
+            if ($n->key !== null) {
+                $keyTemp = new Node\Expr\Variable('__typephpYldKey' . $yieldKeyIndex);
+                $trackCall = new Node\Expr\FuncCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::trackYieldKey'),
+                    [
+                        new Node\Arg($n->key),
+                        new Node\Arg(new Node\Expr\Variable('__typephpGenKey')),
+                    ]
+                );
+                $keyAssign = new Node\Expr\Assign($keyTemp, $trackCall);
+                $keyAssign->setAttribute('typephp_needs_parens', true);
+                $n->key = $keyAssign;
+                $checkKeyExpr = clone $keyTemp;
+            } else {
+                $checkKeyExpr = new Node\Expr\PreInc(new Node\Expr\Variable('__typephpGenKey'));
+                if (! $wrapYield) {
+                    $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                    $incFirst = new Node\Expr\Ternary(clone $checkKeyExpr, $falseNode, clone $falseNode);
+                    $n->value = new Node\Expr\Ternary(
+                        $incFirst,
+                        new Node\Expr\ConstFetch(new Node\Name('null')),
+                        $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))
+                    );
+                } elseif (self::exprContainsYield($n->value)) {
+                    $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                    $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                    $preEvalHoistedValue = [
+                        new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))), $falseNode, clone $falseNode),
+                        clone $valTemp,
+                    ];
+                }
+            }
+        } elseif ($n->key !== null) {
+            if ($wrapYield && self::exprMayMutateVar($n->key)) {
+                $keyTemp = new Node\Expr\Variable('__typephpYldKey' . $yieldKeyIndex);
+                $keyAssign = new Node\Expr\Assign($keyTemp, $n->key);
+                $keyAssign->setAttribute('typephp_needs_parens', true);
+                $n->key = $keyAssign;
+                $checkKeyExpr = clone $keyTemp;
+            } else {
+                $checkKeyExpr = clone $n->key;
+            }
+        } else {
+            $checkKeyExpr = new Node\Scalar\LNumber(0);
+        }
+
         if ($wrapYield) {
+            $valArgExpr = $preEvalHoistedValue !== null
+                ? $preEvalHoistedValue[1]
+                : ($n->value ?? new Node\Expr\ConstFetch(new Node\Name('null')));
+
             $checkYieldCall = new Node\Expr\FuncCall(
                 new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkYield'),
                 [
                     new Node\Arg(new Node\Scalar\MagicConst\Method()),
-                    new Node\Arg($n->key ?? new Node\Expr\ConstFetch(new Node\Name('null'))),
-                    new Node\Arg($n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))),
+                    new Node\Arg($checkKeyExpr),
+                    new Node\Arg($valArgExpr),
                     new Node\Arg($thisArg),
                     new Node\Arg($scopeArg),
                 ]
             );
 
-            $n->value = new Node\Expr\Ternary(
+            $wrappedVal = new Node\Expr\Ternary(
                 new Node\Expr\Instanceof_(
                     new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
                     new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
@@ -2307,6 +2362,10 @@ final class FunctionContractInjector
                 self::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
                 new Node\Expr\Variable('__typephpYld')
             );
+
+            $n->value = $preEvalHoistedValue !== null
+                ? new Node\Expr\Ternary($preEvalHoistedValue[0], new Node\Expr\ConstFetch(new Node\Name('null')), $wrappedVal)
+                : $wrappedVal;
         }
 
         if ($byRefParams !== []) {
@@ -2472,6 +2531,8 @@ final class FunctionContractInjector
             self::tagPrecedingAssignments($stmts, $refTaintedVars);
         }
 
+        $needsGenKeyTracker = self::needsGeneratorKeyTracker($stmts, $genContract);
+
         $traverser = new NodeTraverser();
         $traverser->addVisitor(new class (
             $thisArg,
@@ -2486,8 +2547,11 @@ final class FunctionContractInjector
             $currentNamespace,
             $effectiveAliases,
             $isTrait,
-            $refTaintedVars
+            $refTaintedVars,
+            $needsGenKeyTracker
         ) extends NodeVisitorAbstract {
+            private int $yieldKeyCounter = 0;
+
             /**
              * @param array{key: ?TypeNode, value: ?TypeNode, send: ?TypeNode, return: ?TypeNode}|null $genContract
              * @param array{key: ?TypeNode, value: ?TypeNode, send: ?TypeNode, return: ?TypeNode}|null $explicitGenContract
@@ -2509,7 +2573,8 @@ final class FunctionContractInjector
                 private ?string $currentNamespace,
                 private array $effectiveAliases,
                 private bool $isTrait,
-                private array $refTaintedVars
+                private array $refTaintedVars,
+                private bool $needsGenKeyTracker
             ) {
             }
 
@@ -2563,7 +2628,7 @@ final class FunctionContractInjector
                     $wrapSend = $sendContract === null
                         || ! GeneratorEvaluator::canEliminateSend($sendContract['send']);
 
-                    if (! $wrapYield && ! $wrapSend && $this->byRefParams === []) {
+                    if (! $wrapYield && ! $wrapSend && $this->byRefParams === [] && ! $this->needsGenKeyTracker) {
                         return null;
                     }
 
@@ -2573,7 +2638,9 @@ final class FunctionContractInjector
                         $wrapYield,
                         $wrapSend,
                         $this->byRefParams,
-                        $this->needsReturnVars
+                        $this->needsReturnVars,
+                        $this->needsGenKeyTracker,
+                        $this->yieldKeyCounter++
                     );
                 }
 
@@ -2698,6 +2765,17 @@ final class FunctionContractInjector
 
         /** @var array<Node\Stmt> $newStmts */
         $newStmts = $traverser->traverse($stmts);
+
+        if ($needsGenKeyTracker) {
+            $genKeyInitStmt = new Node\Stmt\Expression(
+                new Node\Expr\Assign(
+                    new Node\Expr\Variable('__typephpGenKey'),
+                    new Node\Scalar\LNumber(-1)
+                )
+            );
+            $genKeyInitStmt->setAttribute('typephp_injected', true);
+            $newStmts = [$genKeyInitStmt, ...$newStmts];
+        }
 
         $lastStmt = self::getLastEffectiveStatement($newStmts);
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
@@ -3139,10 +3217,91 @@ final class FunctionContractInjector
     }
 
     /**
-     * Checks whether a yield key expression contains any assignment, increment/decrement,
-     * call, or other side-effecting node that could mutate local state before the yield value is evaluated.
+     * Determines whether a generator body needs runtime auto-increment key tracking ($__typephpGenKey).
+     *
+     * @param array<Node\Stmt> $stmts
+     * @param array{key: ?TypeNode, value: ?TypeNode, send: ?TypeNode, return: ?TypeNode}|null $genContract
      */
-    private static function exprMayMutateVar(Node\Expr $expr): bool
+    public static function needsGeneratorKeyTracker(array $stmts, ?array $genContract): bool
+    {
+        if ($genContract !== null && GeneratorEvaluator::isOmittedKeyStaticallySatisfied($genContract['key'])) {
+            return false;
+        }
+
+        $visitor = new class () extends NodeVisitorAbstract {
+            public bool $hasOmittedKeyYield = false;
+
+            public function enterNode(Node $n): ?int
+            {
+                if ($this->hasOmittedKeyYield) {
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                if ($n instanceof Node\Expr\Closure || $n instanceof Node\Expr\ArrowFunction || $n instanceof Node\Stmt\Function_ || $n instanceof Node\Stmt\ClassMethod || $n instanceof Node\Stmt\Class_) {
+                    return NodeTraverser::DONT_TRAVERSE_CHILDREN;
+                }
+
+                if ($n instanceof Node\Expr\Yield_ && $n->key === null) {
+                    $this->hasOmittedKeyYield = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                return null;
+            }
+        };
+
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $traverser->traverse($stmts);
+
+        return $visitor->hasOmittedKeyYield;
+    }
+
+    /**
+     * Checks whether a yield value expression contains a nested Yield_ or YieldFrom node.
+     */
+    public static function exprContainsYield(?Node\Expr $expr): bool
+    {
+        if ($expr === null) {
+            return false;
+        }
+
+        $visitor = new class () extends NodeVisitorAbstract {
+            public bool $found = false;
+
+            public function enterNode(Node $n): ?int
+            {
+                if ($this->found) {
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                if ($n instanceof Node\Expr\Closure || $n instanceof Node\Expr\ArrowFunction || $n instanceof Node\Stmt\Function_ || $n instanceof Node\Stmt\ClassMethod || $n instanceof Node\Stmt\Class_) {
+                    return NodeTraverser::DONT_TRAVERSE_CHILDREN;
+                }
+
+                if ($n instanceof Node\Expr\Yield_ || $n instanceof Node\Expr\YieldFrom) {
+                    $this->found = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                return null;
+            }
+        };
+
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $traverser->traverse([$expr]);
+
+        return $visitor->found;
+    }
+
+    /**
+     * Checks whether an expression contains any assignment, increment/decrement,
+     * call, or other side-effecting node that could mutate local state or have side effects.
+     */
+    public static function exprMayMutateVar(Node\Expr $expr): bool
     {
         return (new \PhpParser\NodeFinder())->findFirst($expr, static function (Node $n): bool {
             return $n instanceof Node\Expr\Assign

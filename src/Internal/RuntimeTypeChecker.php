@@ -3563,6 +3563,19 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * Tracks the largest explicit integer yield key in a generator matching Zend VM semantics
+     * without duplicating side effects when evaluating complex key expressions.
+     */
+    public static function trackYieldKey(mixed $key, int &$largestIntKey): mixed
+    {
+        if (\is_int($key) && $key > $largestIntKey) {
+            $largestIntKey = $key;
+        }
+
+        return $key;
+    }
+
+    /**
      * Validates yielded keys and values from a generator function against TKey and TValue.
      */
     public static function checkYield(
@@ -3618,7 +3631,7 @@ final class RuntimeTypeChecker
         }
 
         if ($fastKeyOp !== -1) {
-            $keyOk = ($key === null || $fastKeyOp === self::YIELD_OP_NONE);
+            $keyOk = ($fastKeyOp === self::YIELD_OP_NONE);
             if (! $keyOk) {
                 $keyOk = match ($fastKeyOp) {
                     self::YIELD_OP_STRING => \is_string($key),
@@ -3637,6 +3650,7 @@ final class RuntimeTypeChecker
                         || (\is_object($key) && ($fastKeyExtra & self::PROP_BIT_OBJECT) !== 0)
                         || (\is_bool($key) && ($fastKeyExtra & self::PROP_BIT_BOOL) !== 0)
                         || (\is_float($key) && ($fastKeyExtra & self::PROP_BIT_FLOAT) !== 0)
+                        || ($key === null && ($fastKeyExtra & self::PROP_BIT_NULL) !== 0)
                         || (\is_array($key) && ($fastKeyExtra & self::PROP_BIT_ARRAY) !== 0)
                     ),
                     self::YIELD_OP_GENERIC_1 => \is_object($key)
