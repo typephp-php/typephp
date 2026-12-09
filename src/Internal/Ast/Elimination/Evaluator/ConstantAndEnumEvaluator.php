@@ -19,6 +19,7 @@ use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use ReflectionClass;
 use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
 use TypePHP\Internal\Diagnostic\DebugLog;
+use TypePHP\Internal\Io\CacheManager;
 use UnitEnum;
 
 /**
@@ -285,6 +286,10 @@ final class ConstantAndEnumEvaluator
         try {
             /** @var class-string<object> $resolvedClass */
             $refClass = new ReflectionClass($resolvedClass);
+            $refFile = $refClass->getFileName();
+            if ($refFile !== false) {
+                CacheManager::recordDependency($refFile);
+            }
             $refConst = $refClass->getReflectionConstant($constName);
             if ($refConst === false || $refConst->isEnumCase()) {
                 return false;
@@ -305,6 +310,15 @@ final class ConstantAndEnumEvaluator
     {
         if (! enum_exists($enumClass, false) || ! is_subclass_of($enumClass, UnitEnum::class)) {
             return false;
+        }
+
+        try {
+            $refFile = (new ReflectionClass($enumClass))->getFileName();
+            if ($refFile !== false) {
+                CacheManager::recordDependency($refFile);
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
         foreach ($enumClass::cases() as $case) {

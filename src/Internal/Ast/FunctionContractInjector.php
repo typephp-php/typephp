@@ -2152,7 +2152,7 @@ final class FunctionContractInjector
                 }
 
                 $sourceFqcn = self::resolveAstImportClassName($sourceName, $currentFile, $currentNamespace);
-                $sourceAliases = ContractVisitor::resolveClassAliasesNoAutoload($sourceFqcn);
+                $sourceAliases = ContractVisitor::resolveClassAliasesNoAutoload($sourceFqcn, [], [], $currentFile, $currentNamespace);
                 if (isset($sourceAliases[$importTag->importedAlias])) {
                     $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
                 }

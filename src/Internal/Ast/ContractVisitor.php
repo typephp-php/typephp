@@ -32,6 +32,7 @@ use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Docblock\GenericTypeAlias;
+use TypePHP\Internal\Io\CacheManager;
 use TypePHP\Internal\Io\StreamWrapper;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
@@ -121,11 +122,20 @@ final class ContractVisitor extends NodeVisitorAbstract
      */
     private static array $astMethodAliasesCache = [];
 
+    /**
+     * Tracks source files and their mtimes for each entry in $astClassAliasesCache:
+     * [$fqcn] => array<string, int> (filePath => mtime)
+     *
+     * @var array<string, array<string, int>>
+     */
+    private static array $astAliasCacheDeps = [];
+
     public static function reset(): void
     {
         self::$astClassAliasesCache = [];
         self::$astFunctionAliasesCache = [];
         self::$astMethodAliasesCache = [];
+        self::$astAliasCacheDeps = [];
     }
 
     /**
@@ -1296,9 +1306,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                     DebugLog::swallowed($e); // @codeCoverageIgnore
                 }
             } else {
-                $parentFile = self::findClassFileWithoutAutoload($parentClass);
+                $parentFile = self::findClassFileWithoutAutoload($parentClass, $this->currentFile, $this->currentNamespace);
                 if ($parentFile !== null) {
-                    $parentSource = @file_get_contents($parentFile);
+                    CacheManager::recordDependency($parentFile);
+                    $parentSource = self::readFileSourceSafely($parentFile);
                     if ($parentSource !== false && str_contains($parentSource, 'template')) {
                         try {
                             $parentStmts = StreamWrapper::getParser()->parse($parentSource);
@@ -1652,7 +1663,7 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         foreach ($parentNodes as $parentNode) {
             $parentFqcn = $this->resolveClassNameFromNode($parentNode) ?? $parentNode->toString();
-            $parentAliases = self::resolveClassAliasesNoAutoload($parentFqcn, $this->localClassAliases, $visited);
+            $parentAliases = self::resolveClassAliasesNoAutoload($parentFqcn, $this->localClassAliases, $visited, $this->currentFile, $this->currentNamespace);
 
             foreach ($parentAliases as $aName => $aType) {
                 if (! isset($aliases[$aName])) {
@@ -1751,7 +1762,7 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $sourceFqcn = $this->resolveClassNameFromNode(new Node\Name($rawFrom)) ?? $rawFrom;
 
-        return self::resolveClassAliasesNoAutoload($sourceFqcn, $this->localClassAliases, $visited);
+        return self::resolveClassAliasesNoAutoload($sourceFqcn, $this->localClassAliases, $visited, $this->currentFile, $this->currentNamespace);
     }
 
     /**
@@ -1857,6 +1868,26 @@ final class ContractVisitor extends NodeVisitorAbstract
         return $baseClassAliases;
     }
 
+    private static function isAstClassAliasCacheValid(string $fqcn): bool
+    {
+        if (! isset(self::$astAliasCacheDeps[$fqcn])) {
+            return true;
+        }
+
+        $checkMtime = Config::isCacheCheckMtimeEnabled();
+        foreach (self::$astAliasCacheDeps[$fqcn] as $depFile => $recordedMtime) {
+            if ($checkMtime) {
+                $mt = @filemtime($depFile);
+                if ($mt === false || $mt !== $recordedMtime) {
+                    return false;
+                }
+            }
+            CacheManager::recordDependency($depFile);
+        }
+
+        return true;
+    }
+
     /**
      * Resolves class-level aliases for an FQCN without invoking PHP autoloading/compilation.
      *
@@ -1868,7 +1899,9 @@ final class ContractVisitor extends NodeVisitorAbstract
     public static function resolveClassAliasesNoAutoload(
         string $fqcn,
         array $localClassAliases = [],
-        array $visited = []
+        array $visited = [],
+        string $currentFile = '',
+        ?string $currentNamespace = null
     ): array {
         $fqcn = ltrim($fqcn, '\\');
         if ($fqcn === '' || isset($visited[$fqcn])) {
@@ -1880,7 +1913,10 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         if (isset(self::$astClassAliasesCache[$fqcn])) {
-            return self::$astClassAliasesCache[$fqcn];
+            if (self::isAstClassAliasCacheValid($fqcn)) {
+                return self::$astClassAliasesCache[$fqcn];
+            }
+            unset(self::$astClassAliasesCache[$fqcn], self::$astAliasCacheDeps[$fqcn]);
         }
 
         if (
@@ -1889,6 +1925,17 @@ final class ContractVisitor extends NodeVisitorAbstract
             || trait_exists($fqcn, false)
             || enum_exists($fqcn, false)
         ) {
+            try {
+                /** @var class-string<object> $fqcn */
+                $ref = new \ReflectionClass($fqcn);
+                $refFile = $ref->getFileName();
+                if ($refFile !== false) {
+                    CacheManager::recordDependency($refFile);
+                }
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+
             return self::$astClassAliasesCache[$fqcn] = DocblockParser::parseClassAliases($fqcn);
         }
 
@@ -1913,12 +1960,19 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
-        $filePath = self::findClassFileWithoutAutoload($fqcn);
+        $filePath = self::findClassFileWithoutAutoload($fqcn, $currentFile, $currentNamespace);
         if ($filePath === null) {
             return self::$astClassAliasesCache[$fqcn] = [];
         }
 
-        $source = @file_get_contents($filePath);
+        CacheManager::recordDependency($filePath);
+        $deps = [];
+        $mt = @filemtime($filePath);
+        if ($mt !== false) {
+            $deps[$filePath] = $mt;
+        }
+
+        $source = self::readFileSourceSafely($filePath);
         if (
             $source === false
             || (
@@ -1929,29 +1983,59 @@ final class ContractVisitor extends NodeVisitorAbstract
                 && ! str_contains($source, 'use ')
             )
         ) {
+            self::$astAliasCacheDeps[$fqcn] = $deps;
+
             return self::$astClassAliasesCache[$fqcn] = [];
         }
 
         try {
             $stmts = StreamWrapper::getParser()->parse($source);
             if ($stmts === null) {
+                self::$astAliasCacheDeps[$fqcn] = $deps;
+
                 return self::$astClassAliasesCache[$fqcn] = [];
             }
 
-            $aliases = self::extractTargetClassAliasesFromStmts($stmts, $fqcn, $filePath, $localClassAliases, $visited);
+            $aliases = self::extractTargetClassAliasesFromStmts($stmts, $fqcn, $filePath, $localClassAliases, $visited, $deps);
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
             $aliases = [];
         }
 
+        self::$astAliasCacheDeps[$fqcn] = $deps;
+
         return self::$astClassAliasesCache[$fqcn] = $aliases;
     }
 
     /**
-     * Locates a class, interface, trait, or enum source file via Composer's ClassLoader without executing it.
+     * Reads a source file from disk while temporarily unregistering StreamWrapper
+     * to prevent PHP stream wrapper recursion warnings when called inside stream_open().
      */
-    public static function findClassFileWithoutAutoload(string $fqcn): ?string
+    private static function readFileSourceSafely(string $filePath): string|false
     {
+        $wasRegistered = StreamWrapper::isRegistered();
+        if ($wasRegistered) {
+            StreamWrapper::unregister();
+        }
+
+        try {
+            return @file_get_contents($filePath);
+        } finally {
+            if ($wasRegistered) {
+                StreamWrapper::register();
+            }
+        }
+    }
+
+    /**
+     * Locates an unloaded class, interface, trait, or enum source file via Composer's ClassLoader
+     * or same-directory namespace conventions without executing it.
+     */
+    public static function findClassFileWithoutAutoload(
+        string $fqcn,
+        string $currentFile = '',
+        ?string $currentNamespace = null
+    ): ?string {
         $fqcn = ltrim($fqcn, '\\');
         if (! ClassNameValidator::isValid($fqcn)) {
             return null;
@@ -1967,6 +2051,23 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
+        if ($currentFile !== '') {
+            $dir = \dirname($currentFile);
+            if ($currentNamespace !== null && $currentNamespace !== '' && str_starts_with($fqcn, $currentNamespace . '\\')) {
+                $rel = substr($fqcn, \strlen($currentNamespace) + 1);
+                $candidate = $dir . '/' . str_replace('\\', '/', $rel) . '.php';
+                if (is_file($candidate)) {
+                    return $candidate;
+                }
+            }
+
+            $short = ($pos = strrpos($fqcn, '\\')) !== false ? substr($fqcn, $pos + 1) : $fqcn;
+            $candidate = $dir . '/' . $short . '.php';
+            if (is_file($candidate)) {
+                return $candidate;
+            }
+        }
+
         return null;
     }
 
@@ -1974,6 +2075,7 @@ final class ContractVisitor extends NodeVisitorAbstract
      * @param array<Node\Stmt> $stmts
      * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
      * @param array<string, true> $visited
+     * @param array<string, int> $deps
      *
      * @return array<string, TypeNode|GenericTypeAlias>
      */
@@ -1982,13 +2084,14 @@ final class ContractVisitor extends NodeVisitorAbstract
         string $targetFqcn,
         string $filePath,
         array $localClassAliases,
-        array $visited
+        array $visited,
+        array &$deps = []
     ): array {
         foreach ($stmts as $stmt) {
             if ($stmt instanceof Node\Stmt\Namespace_) {
                 $ns = $stmt->name !== null ? $stmt->name->toString() : '';
                 $imports = self::collectNamespaceImports($stmt->stmts);
-                $found = self::scanClassLikesForAliases($stmt->stmts, $ns, $imports, $targetFqcn, $filePath, $localClassAliases, $visited);
+                $found = self::scanClassLikesForAliases($stmt->stmts, $ns, $imports, $targetFqcn, $filePath, $localClassAliases, $visited, $deps);
                 if ($found !== null) {
                     return $found;
                 }
@@ -1997,7 +2100,7 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $topImports = self::collectNamespaceImports($stmts);
 
-        return self::scanClassLikesForAliases($stmts, '', $topImports, $targetFqcn, $filePath, $localClassAliases, $visited) ?? [];
+        return self::scanClassLikesForAliases($stmts, '', $topImports, $targetFqcn, $filePath, $localClassAliases, $visited, $deps) ?? [];
     }
 
     /**
@@ -2005,6 +2108,7 @@ final class ContractVisitor extends NodeVisitorAbstract
      * @param array<string, string> $imports
      * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
      * @param array<string, true> $visited
+     * @param array<string, int> $deps
      *
      * @return array<string, TypeNode|GenericTypeAlias>|null
      */
@@ -2015,7 +2119,8 @@ final class ContractVisitor extends NodeVisitorAbstract
         string $targetFqcn,
         string $filePath,
         array $localClassAliases,
-        array $visited
+        array $visited,
+        array &$deps = []
     ): ?array {
         foreach ($stmts as $stmt) {
             if (
@@ -2041,7 +2146,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             if ($doc !== null && (str_contains($doc->getText(), '-type') || str_contains($doc->getText(), 'import-type'))) {
                 try {
                     $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
-                    self::collectRawAliasesFromAstDoc($phpDocNode, $aliases, $filePath, $namespace, $imports, $localClassAliases, $visited);
+                    self::collectRawAliasesFromAstDoc($phpDocNode, $aliases, $filePath, $namespace, $imports, $localClassAliases, $visited, $deps);
                 } catch (\Throwable $e) {
                     DebugLog::swallowed($e); // @codeCoverageIgnore
                 }
@@ -2078,10 +2183,13 @@ final class ContractVisitor extends NodeVisitorAbstract
 
             foreach ($parentNodes as $parentNode) {
                 $parentFqcn = self::resolveAstName($parentNode, $namespace, $imports);
-                foreach (self::resolveClassAliasesNoAutoload($parentFqcn, $localClassAliases, $visited) as $aName => $aType) {
+                foreach (self::resolveClassAliasesNoAutoload($parentFqcn, $localClassAliases, $visited, $filePath, $namespace) as $aName => $aType) {
                     if (! isset($aliases[$aName])) {
                         $aliases[$aName] = $aType;
                     }
+                }
+                foreach (self::$astAliasCacheDeps[$parentFqcn] ?? [] as $depFile => $depMtime) {
+                    $deps[$depFile] = $depMtime;
                 }
             }
 
@@ -2096,6 +2204,7 @@ final class ContractVisitor extends NodeVisitorAbstract
      * @param array<string, string> $imports
      * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
      * @param array<string, true> $visited
+     * @param array<string, int> $deps
      */
     private static function collectRawAliasesFromAstDoc(
         PhpDocNode $phpDocNode,
@@ -2104,7 +2213,8 @@ final class ContractVisitor extends NodeVisitorAbstract
         string $namespace,
         array $imports,
         array $localClassAliases,
-        array $visited
+        array $visited,
+        array &$deps = []
     ): void {
         foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
             if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
@@ -2136,7 +2246,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                     ? $rawSource
                     : ($imports[$rawSource] ?? ($namespace !== '' && ! str_contains($rawSource, '\\') ? $namespace . '\\' . $rawSource : $rawSource));
 
-                $sourceAliases = self::resolveClassAliasesNoAutoload($sourceFqcn, $localClassAliases, $visited);
+                $sourceAliases = self::resolveClassAliasesNoAutoload($sourceFqcn, $localClassAliases, $visited, $filePath, $namespace);
+                foreach (self::$astAliasCacheDeps[$sourceFqcn] ?? [] as $depFile => $depMtime) {
+                    $deps[$depFile] = $depMtime;
+                }
                 if (isset($sourceAliases[$importTag->importedAlias])) {
                     $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
                 }

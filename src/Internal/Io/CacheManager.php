@@ -57,12 +57,132 @@ final class CacheManager
      */
     private static ?string $transformFingerprint = null;
 
+    /**
+     * Stack of active file dependency sets being collected during transformSource() calls.
+     *
+     * @var list<array{targetFile: string, deps: array<string, true>}>
+     */
+    private static array $activeDependencyStack = [];
+
+    /**
+     * Map of normalized source file path -> list of normalized dependency file paths from the most recent transformSource().
+     *
+     * @var array<string, list<string>>
+     */
+    private static array $lastFileDependencies = [];
+
     public static function reset(): void
     {
         self::$resolvedCacheDir = null;
         self::$secureDirVerified = null;
         self::$cacheKeyMap = [];
         self::$transformFingerprint = null;
+        self::$activeDependencyStack = [];
+        self::$lastFileDependencies = [];
+    }
+
+    public static function invalidateCacheKey(string $path): void
+    {
+        if ($path === '') {
+            return;
+        }
+
+        unset(self::$cacheKeyMap[$path]);
+        $norm = str_replace('\\', '/', $path);
+        unset(self::$cacheKeyMap[$norm]);
+    }
+
+    public static function beginDependencyTracking(string $targetFile): void
+    {
+        if ($targetFile === '') {
+            return;
+        }
+
+        $real = @realpath($targetFile);
+        $norm = str_replace('\\', '/', $real !== false ? $real : $targetFile);
+        self::$activeDependencyStack[] = [
+            'targetFile' => $norm,
+            'deps' => [],
+        ];
+    }
+
+    public static function recordDependency(string $dependencyFile): void
+    {
+        if (self::$activeDependencyStack === [] || $dependencyFile === '') {
+            return;
+        }
+
+        $real = @realpath($dependencyFile);
+        $norm = str_replace('\\', '/', $real !== false ? $real : $dependencyFile);
+        $topIdx = \count(self::$activeDependencyStack) - 1;
+
+        if ($norm !== self::$activeDependencyStack[$topIdx]['targetFile']) {
+            self::$activeDependencyStack[$topIdx]['deps'][$norm] = true;
+        }
+    }
+
+    public static function endDependencyTracking(string $targetFile): void
+    {
+        if ($targetFile === '' || self::$activeDependencyStack === []) {
+            return;
+        }
+
+        $frame = array_pop(self::$activeDependencyStack);
+        if ($frame !== null) {
+            self::$lastFileDependencies[$frame['targetFile']] = array_keys($frame['deps']);
+        }
+    }
+
+    /**
+     * Checks whether a cached transformed file exists and all of its recorded cross-file dependencies
+     * still have matching modification times on disk.
+     */
+    public static function isCacheFresh(string $cachedFile): bool
+    {
+        if (! file_exists($cachedFile) || is_link($cachedFile)) {
+            return false;
+        }
+
+        if (! Config::isCacheCheckMtimeEnabled()) {
+            return true;
+        }
+
+        $depsFile = $cachedFile . '.deps';
+        if (! file_exists($depsFile)) {
+            return true;
+        }
+
+        if (is_link($depsFile)) {
+            return false;
+        }
+
+        $raw = @file_get_contents($depsFile);
+        if ($raw === false) {
+            return false;
+        }
+
+        /** @var array<string, int>|null $deps */
+        $deps = json_decode($raw, true);
+        if (! \is_array($deps)) {
+            return false;
+        }
+
+        foreach ($deps as $depFile => $expectedMtime) {
+            if (! \is_string($depFile) || ! \is_int($expectedMtime)) {
+                return false;
+            }
+
+            StreamWrapper::invalidateStatCache($depFile);
+            clearstatcache(true, $depFile);
+            $actualMtime = @filemtime($depFile);
+            if ($actualMtime === false || $actualMtime !== $expectedMtime) {
+                self::invalidateCacheKey($depFile);
+
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -196,7 +316,7 @@ final class CacheManager
     /**
      * Safely writes cached content atomically to avoid corruption or partial reads.
      */
-    public static function writeCachedFileSafely(string $cachedFile, string $transformed): bool
+    public static function writeCachedFileSafely(string $cachedFile, string $transformed, ?string $sourceFile = null): bool
     {
         if (! self::ensureSecureCacheDir()) {
             return false;
@@ -218,6 +338,36 @@ final class CacheManager
             @unlink($tmpFile);
 
             return false;
+        }
+
+        if ($sourceFile !== null && $sourceFile !== '') {
+            $realSource = @realpath($sourceFile);
+            $normSource = str_replace('\\', '/', $realSource !== false ? $realSource : $sourceFile);
+            $deps = self::$lastFileDependencies[$normSource] ?? [];
+            $depsFile = $cachedFile . '.deps';
+
+            if ($deps !== []) {
+                $depMtimes = [];
+                foreach ($deps as $depPath) {
+                    $mt = @filemtime($depPath);
+                    if ($mt !== false) {
+                        $depMtimes[$depPath] = $mt;
+                    }
+                }
+
+                if ($depMtimes !== []) {
+                    $tmpDeps = $cacheDir . '/.tmp_' . bin2hex(random_bytes(8)) . '.deps';
+                    $encoded = json_encode($depMtimes, JSON_UNESCAPED_SLASHES);
+                    if ($encoded !== false && @file_put_contents($tmpDeps, $encoded) !== false) {
+                        @chmod($tmpDeps, $isCustomDir ? 0664 : 0600);
+                        if (! @rename($tmpDeps, $depsFile)) {
+                            @unlink($tmpDeps);
+                        }
+                    }
+                }
+            } elseif (file_exists($depsFile)) {
+                @unlink($depsFile);
+            }
         }
 
         return true;
@@ -268,6 +418,15 @@ final class CacheManager
                 }
             }
 
+            $depFiles = glob($dir . '/*.php.deps');
+            if ($depFiles !== false) {
+                foreach ($depFiles as $dFile) {
+                    if (is_file($dFile) && ! is_link($dFile)) {
+                        @unlink($dFile);
+                    }
+                }
+            }
+
             $tmpFiles = glob($dir . '/.tmp_*');
             if ($tmpFiles !== false) {
                 foreach ($tmpFiles as $tFile) {
@@ -295,6 +454,11 @@ final class CacheManager
             return ['total' => 0, 'cached' => 0, 'skipped' => 0];
         }
 
+        if (Config::isCacheCheckMtimeEnabled()) {
+            self::$cacheKeyMap = [];
+            StreamWrapper::invalidateStatCache();
+        }
+
         $baseDir = Config::getProjectRoot();
 
         $files = self::findFilesToWarm($baseDir);
@@ -305,11 +469,11 @@ final class CacheManager
         foreach ($files as $idx => $file) {
             $cachedFile = self::getCachedFilePath($file);
 
-            if (! file_exists($cachedFile)) {
+            if (! self::isCacheFresh($cachedFile)) {
                 $source = file_get_contents($file);
                 if ($source !== false) {
                     $transformed = StreamWrapper::transformSource($source, $file);
-                    if (self::writeCachedFileSafely($cachedFile, $transformed)) {
+                    if (self::writeCachedFileSafely($cachedFile, $transformed, $file)) {
                         $cached++;
                     }
                     if ($progressCallback !== null) {
@@ -332,37 +496,83 @@ final class CacheManager
     }
 
     /**
-     * Scans base directory for non-excluded .php files.
+     * Scans base directory (plus any external absolute include roots) for non-excluded .php files.
      *
      * @return array<int, string>
      */
     private static function findFilesToWarm(string $baseDir): array
     {
-        if ($baseDir === '' || ! is_dir($baseDir)) {
+        $rootsToScan = [];
+        if ($baseDir !== '' && is_dir($baseDir)) {
+            $rootsToScan[] = str_replace('\\', '/', $baseDir);
+        }
+
+        $config = Config::get();
+        $includes = \is_array($config['include'] ?? null) ? $config['include'] : [];
+        foreach ($includes as $inc) {
+            if (! \is_string($inc) || $inc === '') {
+                continue;
+            }
+            $normInc = str_replace('\\', '/', trim($inc));
+            $isAbs = str_starts_with($normInc, '/') || (bool) preg_match('#^[a-zA-Z]:/#', $normInc);
+            if (! $isAbs) {
+                continue;
+            }
+
+            $prefix = str_contains($normInc, '*')
+                ? rtrim(explode('*', $normInc, 2)[0], '/')
+                : $normInc;
+
+            if ($prefix !== '' && (is_dir($prefix) || is_file($prefix))) {
+                $rootsToScan[] = $prefix;
+            }
+        }
+
+        if ($rootsToScan === []) {
             return [];
         }
 
         $files = [];
+        $seen = [];
 
-        try {
-            $iterator = new \RecursiveIteratorIterator(
-                new \RecursiveDirectoryIterator($baseDir, \FilesystemIterator::SKIP_DOTS | \FilesystemIterator::FOLLOW_SYMLINKS)
-            );
+        foreach (array_unique($rootsToScan) as $root) {
+            if (is_file($root) && str_ends_with(strtolower($root), '.php')) {
+                $realPath = realpath($root);
+                if ($realPath !== false) {
+                    $path = str_replace('\\', '/', $realPath);
+                    if (! isset($seen[$path]) && ! FileFilter::isFileExcluded($path)) {
+                        $seen[$path] = true;
+                        $files[] = $path;
+                    }
+                }
 
-            foreach ($iterator as $fileInfo) {
-                if ($fileInfo instanceof \SplFileInfo && $fileInfo->isFile() && strtolower($fileInfo->getExtension()) === 'php') {
-                    $realPath = $fileInfo->getRealPath();
-                    if ($realPath !== false) {
-                        $path = str_replace('\\', '/', $realPath);
-                        if (! FileFilter::isFileExcluded($path)) {
-                            $files[] = $path;
+                continue;
+            }
+
+            if (! is_dir($root)) {
+                continue;
+            }
+
+            try {
+                $iterator = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS | \FilesystemIterator::FOLLOW_SYMLINKS)
+                );
+
+                foreach ($iterator as $fileInfo) {
+                    if ($fileInfo instanceof \SplFileInfo && $fileInfo->isFile() && strtolower($fileInfo->getExtension()) === 'php') {
+                        $realPath = $fileInfo->getRealPath();
+                        if ($realPath !== false) {
+                            $path = str_replace('\\', '/', $realPath);
+                            if (! isset($seen[$path]) && ! FileFilter::isFileExcluded($path)) {
+                                $seen[$path] = true;
+                                $files[] = $path;
+                            }
                         }
                     }
                 }
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
             }
-        } catch (\Throwable $e) {
-            DebugLog::swallowed($e); // @codeCoverageIgnore
-            // Silently handle filesystem read errors
         }
 
         return $files;

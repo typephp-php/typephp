@@ -262,68 +262,74 @@ final class StreamWrapper implements StreamWrapperInterface
      */
     public static function transformSource(string $source, string $filePath = ''): string
     {
-        if (str_contains($source, '@typephp-ignore-file') || str_contains($source, '@typephp-disable-file')) {
-            if ($filePath !== '') {
-                IgnoreManager::registerIgnoredFile($filePath);
-            }
-
-            if (Config::isRespectIgnoreTagsEnabled()) {
-                return $source;
-            }
-        }
-
-        $originalLineCount = substr_count($source, "\n");
-
-        $parser = self::getParser();
+        CacheManager::beginDependencyTracking($filePath);
 
         try {
-            $oldStmts = $parser->parse($source);
-            if ($oldStmts === null) {
+            if (str_contains($source, '@typephp-ignore-file') || str_contains($source, '@typephp-disable-file')) {
+                if ($filePath !== '') {
+                    IgnoreManager::registerIgnoredFile($filePath);
+                }
+
+                if (Config::isRespectIgnoreTagsEnabled()) {
+                    return $source;
+                }
+            }
+
+            $originalLineCount = substr_count($source, "\n");
+
+            $parser = self::getParser();
+
+            try {
+                $oldStmts = $parser->parse($source);
+                if ($oldStmts === null) {
+                    return $source;
+                }
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+
                 return $source;
             }
-        } catch (\Throwable $e) {
-            DebugLog::swallowed($e); // @codeCoverageIgnore
 
-            return $source;
+            self::extractAndSeedFileMetadata($oldStmts, $filePath);
+
+            $oldTokens = $parser->getTokens();
+
+            $traverser1 = new NodeTraverser();
+            $traverser1->addVisitor(self::getCloningVisitor());
+
+            /** @var array<\PhpParser\Node\Stmt> $nodesToTraverse */
+            $nodesToTraverse = $oldStmts;
+            $newStmts = $traverser1->traverse($nodesToTraverse);
+
+            $traverser2 = new NodeTraverser();
+            $traverser2->addVisitor(new ContractVisitor($filePath));
+            $newStmts = $traverser2->traverse($newStmts);
+
+            $printer = self::getPrinter();
+            $transformed = $printer->printFormatPreserving($newStmts, $oldStmts, $oldTokens);
+
+            $transformed = self::neutralizeTrailingLineComments($transformed);
+
+            if (str_contains($transformed, '/*__TYPEPHP_INJECTED_START__*/')) {
+                $transformed = preg_replace(
+                    '/[ \t]*\r?\n[ \t]*\/\*__TYPEPHP_INJECTED_START__\*\//',
+                    ' /*__TYPEPHP_INJECTED_START__*/',
+                    $transformed
+                ) ?? $transformed;
+            }
+
+            $transformedLineCount = substr_count($transformed, "\n");
+            $drift = $transformedLineCount - $originalLineCount;
+
+            if ($drift < 0) {
+                $nl = str_contains($transformed, "\r\n") ? "\r\n" : "\n";
+                $transformed .= str_repeat($nl, abs($drift));
+            }
+
+            return str_replace(['/*__TYPEPHP_INJECTED_START__*/', '/*__TYPEPHP_INJECTED_END__*/'], '', $transformed);
+        } finally {
+            CacheManager::endDependencyTracking($filePath);
         }
-
-        self::extractAndSeedFileMetadata($oldStmts, $filePath);
-
-        $oldTokens = $parser->getTokens();
-
-        $traverser1 = new NodeTraverser();
-        $traverser1->addVisitor(self::getCloningVisitor());
-
-        /** @var array<\PhpParser\Node\Stmt> $nodesToTraverse */
-        $nodesToTraverse = $oldStmts;
-        $newStmts = $traverser1->traverse($nodesToTraverse);
-
-        $traverser2 = new NodeTraverser();
-        $traverser2->addVisitor(new ContractVisitor($filePath));
-        $newStmts = $traverser2->traverse($newStmts);
-
-        $printer = self::getPrinter();
-        $transformed = $printer->printFormatPreserving($newStmts, $oldStmts, $oldTokens);
-
-        $transformed = self::neutralizeTrailingLineComments($transformed);
-
-        if (str_contains($transformed, '/*__TYPEPHP_INJECTED_START__*/')) {
-            $transformed = preg_replace(
-                '/[ \t]*\r?\n[ \t]*\/\*__TYPEPHP_INJECTED_START__\*\//',
-                ' /*__TYPEPHP_INJECTED_START__*/',
-                $transformed
-            ) ?? $transformed;
-        }
-
-        $transformedLineCount = substr_count($transformed, "\n");
-        $drift = $transformedLineCount - $originalLineCount;
-
-        if ($drift < 0) {
-            $nl = str_contains($transformed, "\r\n") ? "\r\n" : "\n";
-            $transformed .= str_repeat($nl, abs($drift));
-        }
-
-        return str_replace(['/*__TYPEPHP_INJECTED_START__*/', '/*__TYPEPHP_INJECTED_END__*/'], '', $transformed);
     }
 
     /**
@@ -746,6 +752,17 @@ final class StreamWrapper implements StreamWrapperInterface
         }
     }
 
+    public static function invalidateStatCache(?string $path = null): void
+    {
+        if ($path === null) {
+            self::$statCache = [];
+
+            return;
+        }
+
+        self::invalidatePathCache($path);
+    }
+
     private static function invalidatePathCache(string $path, ?string $normalized = null): void
     {
         $norm = $normalized ?? str_replace('\\', '/', $path);
@@ -756,6 +773,7 @@ final class StreamWrapper implements StreamWrapperInterface
             self::$realpathCache[$path],
             self::$bypassedPathCache[$path]
         );
+        CacheManager::invalidateCacheKey($path);
     }
 
     /**
@@ -1107,7 +1125,7 @@ final class StreamWrapper implements StreamWrapperInterface
         }
 
         if (! isset(self::$verifiedCachedFiles[$cachedFile])) {
-            if (! file_exists($cachedFile) || is_link($cachedFile)) {
+            if (! CacheManager::isCacheFresh($cachedFile)) {
                 $source = file_get_contents($resolvedPath);
                 if ($source === false) {
                     return false;
@@ -1121,7 +1139,7 @@ final class StreamWrapper implements StreamWrapperInterface
                     self::unregister();
                 }
 
-                if (! CacheManager::writeCachedFileSafely($cachedFile, $transformed)) {
+                if (! CacheManager::writeCachedFileSafely($cachedFile, $transformed, $resolvedPath)) {
                     return $this->openMemoryStream($resolvedPath);
                 }
             }
