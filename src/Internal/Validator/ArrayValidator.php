@@ -11,6 +11,7 @@ use Traversable;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Generics\TemplateManager;
 
 /**
  * Validates array and Traversable collection instances against ArrayTypeNode ASTs (Type[]).
@@ -22,6 +23,15 @@ final class ArrayValidator implements TypeValidatorInterface
 {
     public function validate(mixed $value, TypeNode $node, string $context, TypeValidatorRegistry $registry, bool $isSensitive = false): ?ErrorMessage
     {
+        if (TemplateManager::$forceInvariantBinding) {
+            TemplateManager::$forceInvariantBinding = false;
+
+            try {
+                return $this->validate($value, $node, $context, $registry, $isSensitive);
+            } finally {
+                TemplateManager::$forceInvariantBinding = true;
+            }
+        }
         if (! \is_array($value) && ! ($value instanceof Traversable)) {
             return ErrorFactory::createError($context . ' must be of type array, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
         }

@@ -233,7 +233,7 @@ final class RuntimeTypeChecker
     private static ?TypeValidatorRegistry $registry = null;
 
     /**
-     * @var array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>}>
+     * @var array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool, 6: bool}>}>
      */
     private static array $simpleScopePlanCache = [];
 
@@ -311,7 +311,7 @@ final class RuntimeTypeChecker
     private static array $genericReturnCheckedCache = [];
 
     /**
-     * @var array<string, array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>}>>
+     * @var array<string, array<string, array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool, 6: bool}>}>>
      */
     private static array $traitScopePlanCache = [];
 
@@ -1648,7 +1648,7 @@ final class RuntimeTypeChecker
 
             if ($hasNoConditionals && $functionKind !== ParamChecker::KIND_CONSTRUCT && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])) {
                 $typesToValidate = $contract['constrainedTypes'] ?? $contract['types'];
-                $compiledItems = self::compileSimpleScopePlanItems($typesToValidate, $contract['sensitiveParams']);
+                $compiledItems = self::compileSimpleScopePlanItems($typesToValidate, $contract['sensitiveParams'], $contract['byRefInvariantParams'] ?? []);
                 $declaringClass = str_contains($effectiveFunction, '::')
                     ? explode('::', $effectiveFunction, 2)[0]
                     : (DocblockParser::isClosureKey($effectiveFunction)
@@ -1678,7 +1678,8 @@ final class RuntimeTypeChecker
                     $registry,
                     $contract['sensitiveParams'],
                     $contract['paramConditionals'] ?? null,
-                    ! isset($contract['constrainedTypes'])
+                    ! isset($contract['constrainedTypes']),
+                    $contract['byRefInvariantParams'] ?? []
                 );
 
                 if ($err !== null) {
@@ -2362,7 +2363,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * @param array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>} $plan
+     * @param array{class: ?string, requireObject: bool, function: string, items: list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool, 6: bool}>} $plan
      * @param array<string, mixed> $vars
      */
     private static function executeSimpleScopePlan(array $plan, array $vars): ?ErrorMessage
@@ -2416,7 +2417,18 @@ final class RuntimeTypeChecker
             }
 
             $registry = self::$registry ??= new TypeValidatorRegistry();
-            $err = $registry->validate($val, $item[2], '', $item[3]);
+            if ($item[6]) {
+                $prevInvariant = TemplateManager::$forceInvariantBinding;
+                TemplateManager::$forceInvariantBinding = true;
+
+                try {
+                    $err = $registry->validate($val, $item[2], '', $item[3]);
+                } finally {
+                    TemplateManager::$forceInvariantBinding = $prevInvariant;
+                }
+            } else {
+                $err = $registry->validate($val, $item[2], '', $item[3]);
+            }
             if ($err !== null) {
                 $formattedErr = ErrorFactory::createError($effectiveFunc . '(): Argument $' . $paramName . $err->getMessage());
 
@@ -2437,10 +2449,11 @@ final class RuntimeTypeChecker
     /**
      * @param array<string, TypeNode> $types
      * @param array<string, bool> $sensitiveParams
+     * @param array<string, true> $byRefInvariantParams
      *
-     * @return list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool}>
+     * @return list<array{0: string, 1: int, 2: TypeNode, 3: bool, 4: ?string, 5: bool, 6: bool}>
      */
-    private static function compileSimpleScopePlanItems(array $types, array $sensitiveParams): array
+    private static function compileSimpleScopePlanItems(array $types, array $sensitiveParams, array $byRefInvariantParams = []): array
     {
         $items = [];
         foreach ($types as $paramName => $typeNode) {
@@ -2514,7 +2527,7 @@ final class RuntimeTypeChecker
                 }
             }
 
-            $items[] = [$paramName, $checkKind, $typeNode, $isSensitive, $extra, $allowsNull];
+            $items[] = [$paramName, $checkKind, $typeNode, $isSensitive, $extra, $allowsNull, isset($byRefInvariantParams[$paramName])];
         }
 
         return $items;

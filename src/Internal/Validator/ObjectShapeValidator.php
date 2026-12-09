@@ -12,6 +12,7 @@ use ReflectionProperty;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Generics\TemplateManager;
 
 /**
  * @internal Validates stdClass dynamic properties and custom class instances against PHPDoc object shape structures.
@@ -46,6 +47,15 @@ final class ObjectShapeValidator implements TypeValidatorInterface
         TypeValidatorRegistry $registry,
         bool $isSensitive = false
     ): ?ErrorMessage {
+        if (TemplateManager::$forceInvariantBinding) {
+            TemplateManager::$forceInvariantBinding = false;
+
+            try {
+                return $this->validate($value, $node, $context, $registry, $isSensitive);
+            } finally {
+                TemplateManager::$forceInvariantBinding = true;
+            }
+        }
         if (! \is_object($value)) {
             return ErrorFactory::createError($context . ' must be of type object, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
         }

@@ -772,10 +772,17 @@ final class TemplateManager
     private static array $classStaticBindingsCache = [];
 
     /**
+     * When true (during entry validation of a by-reference parameter without an explicit @param-out),
+     * generic object bindings enforce strict invariance (except wildcard bivariance '*').
+     */
+    public static bool $forceInvariantBinding = false;
+
+    /**
      * Resets all static generic template bindings, call stack frames, and method template caches.
      */
     public static function reset(): void
     {
+        self::$forceInvariantBinding = false;
         self::$topCallFrame = [];
         self::$topCallThis = [];
         self::$propagatedBindingsCache = null;
@@ -1935,7 +1942,8 @@ final class TemplateManager
                 }
 
                 if (
-                    $item['unionNames'] !== null
+                    ! self::$forceInvariantBinding
+                    && $item['unionNames'] !== null
                     && $existingTypeNode instanceof IdentifierTypeNode
                     && isset($item['unionNames'][$existingTypeNode->name])
                 ) {
@@ -2821,6 +2829,8 @@ final class TemplateManager
         $strictInvariance = Config::isStrictReturnGenericInvarianceEnabled();
 
         $variance = match (true) {
+            $usageVariance === GenericTypeNode::VARIANCE_BIVARIANT => GenericTypeNode::VARIANCE_BIVARIANT,
+            self::$forceInvariantBinding => GenericTypeNode::VARIANCE_INVARIANT,
             $usageVariance !== GenericTypeNode::VARIANCE_INVARIANT => $usageVariance,
             $declaredVariance === GenericTypeNode::VARIANCE_CONTRAVARIANT => GenericTypeNode::VARIANCE_CONTRAVARIANT,
             $isReturnContext && ! $strictInvariance => GenericTypeNode::VARIANCE_COVARIANT,
@@ -4139,6 +4149,11 @@ final class TemplateManager
         }
 
         if ($expected instanceof UnionTypeNode) {
+            if (self::$forceInvariantBinding) {
+                return $existing instanceof UnionTypeNode
+                    && self::checkUnionSetEquality($existing, $expected);
+            }
+
             return self::checkExpectedUnion($existing, $expected, $variance);
         }
 
@@ -4299,6 +4314,46 @@ final class TemplateManager
         }
 
         return false;
+    }
+
+    private static function checkUnionSetEquality(UnionTypeNode $a, UnionTypeNode $b): bool
+    {
+        $prevInvariant = self::$forceInvariantBinding;
+        self::$forceInvariantBinding = false;
+
+        try {
+            foreach ($a->types as $memberA) {
+                $matched = false;
+                foreach ($b->types as $memberB) {
+                    if (self::checkVariance($memberA, $memberB, GenericTypeNode::VARIANCE_INVARIANT)) {
+                        $matched = true;
+
+                        break;
+                    }
+                }
+                if (! $matched) {
+                    return false;
+                }
+            }
+
+            foreach ($b->types as $memberB) {
+                $matched = false;
+                foreach ($a->types as $memberA) {
+                    if (self::checkVariance($memberB, $memberA, GenericTypeNode::VARIANCE_INVARIANT)) {
+                        $matched = true;
+
+                        break;
+                    }
+                }
+                if (! $matched) {
+                    return false;
+                }
+            }
+
+            return true;
+        } finally {
+            self::$forceInvariantBinding = $prevInvariant;
+        }
     }
 
     private static function checkExpectedUnion(TypeNode $existing, UnionTypeNode $expected, string $variance): bool
