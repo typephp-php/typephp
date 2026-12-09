@@ -176,7 +176,8 @@ describe('PHP 8.4 Virtual Property Hooks in Validators', function () {
             $box = new VirtualHookGenericCollectionFixture([1, 2, 3]);
 
             expect(fn () => virtualHookAcceptGenericListBox($box))
-                ->toThrow(TypeError::class);
+                ->toThrow(TypeError::class)
+            ;
         });
     });
 });
