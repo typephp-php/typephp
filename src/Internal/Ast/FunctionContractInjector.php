@@ -2404,6 +2404,157 @@ final class FunctionContractInjector
         return $expr;
     }
 
+    public static function isTrivialPureYieldKeyExpr(Node\Expr $expr): bool
+    {
+        return ($expr instanceof Node\Expr\Variable && \is_string($expr->name))
+            || $expr instanceof Node\Scalar\LNumber
+            || $expr instanceof Node\Scalar\String_;
+    }
+
+    public static function buildInlineYieldCheckExpr(Node\Expr $keyExpr, Node\Expr $valExpr): Node\Expr
+    {
+        $op = static fn (): Node\Expr\Variable => new Node\Expr\Variable('__typephpYldOp');
+        $is = static fn (string $fn, Node\Expr $arg): Node\Expr\FuncCall => new Node\Expr\FuncCall(
+            new Node\Name\FullyQualified($fn),
+            [new Node\Arg(clone $arg)]
+        );
+        $or = static fn (Node\Expr $a, Node\Expr $b): Node\Expr\BinaryOp\BooleanOr => new Node\Expr\BinaryOp\BooleanOr($a, $b);
+        $and = static fn (Node\Expr $a, Node\Expr $b): Node\Expr\BinaryOp\BooleanAnd => new Node\Expr\BinaryOp\BooleanAnd($a, $b);
+        $nullConst = static fn (): Node\Expr\ConstFetch => new Node\Expr\ConstFetch(new Node\Name('null'));
+        $zero = static fn (): Node\Scalar\LNumber => new Node\Scalar\LNumber(0);
+        $dim = static fn (int $idx): Node\Expr\ArrayDimFetch => new Node\Expr\ArrayDimFetch($op(), new Node\Scalar\LNumber($idx));
+
+        $keyArms = [
+            new Node\MatchArm([new Node\Scalar\LNumber(0)], new Node\Expr\ConstFetch(new Node\Name('true'))),
+            new Node\MatchArm([new Node\Scalar\LNumber(1)], $or($is('is_int', $keyExpr), $is('is_string', $keyExpr))),
+            new Node\MatchArm([new Node\Scalar\LNumber(2)], $is('is_int', $keyExpr)),
+            new Node\MatchArm([new Node\Scalar\LNumber(3)], $is('is_string', $keyExpr)),
+            new Node\MatchArm([new Node\Scalar\LNumber(4)], $and($is('is_int', $keyExpr), new Node\Expr\BinaryOp\GreaterOrEqual(clone $keyExpr, $zero()))),
+            new Node\MatchArm(
+                [new Node\Scalar\LNumber(5)],
+                $or(
+                    $or($or($is('is_string', $keyExpr), $is('is_int', $keyExpr)), $or($is('is_bool', $keyExpr), $is('is_float', $keyExpr))),
+                    $is('is_object', $keyExpr)
+                )
+            ),
+            new Node\MatchArm(null, new Node\Expr\ConstFetch(new Node\Name('false'))),
+        ];
+
+        $intKeyMatch = new Node\Expr\Match_(
+            new Node\Expr\BinaryOp\BitwiseAnd($op(), new Node\Scalar\LNumber(7)),
+            $keyArms
+        );
+        $intKeyMatch->setAttribute('typephp_inline', true);
+
+        $valMatch = new Node\Expr\Match_(
+            new Node\Expr\BinaryOp\ShiftRight($op(), new Node\Scalar\LNumber(3)),
+            [
+                new Node\MatchArm([new Node\Scalar\LNumber(0)], new Node\Expr\ConstFetch(new Node\Name('true'))),
+                new Node\MatchArm([new Node\Scalar\LNumber(1)], $is('is_int', $valExpr)),
+                new Node\MatchArm([new Node\Scalar\LNumber(2)], $is('is_string', $valExpr)),
+                new Node\MatchArm([new Node\Scalar\LNumber(3)], $is('is_bool', $valExpr)),
+                new Node\MatchArm([new Node\Scalar\LNumber(4)], $or($is('is_float', $valExpr), $is('is_int', $valExpr))),
+                new Node\MatchArm([new Node\Scalar\LNumber(5)], $is('is_object', $valExpr)),
+                new Node\MatchArm([new Node\Scalar\LNumber(6)], $is('is_array', $valExpr)),
+                new Node\MatchArm([new Node\Scalar\LNumber(7)], $or($is('is_int', $valExpr), $is('is_string', $valExpr))),
+                new Node\MatchArm(
+                    [new Node\Scalar\LNumber(8)],
+                    $or(
+                        $or($or($is('is_string', $valExpr), $is('is_int', $valExpr)), $or($is('is_bool', $valExpr), $is('is_float', $valExpr))),
+                        $is('is_object', $valExpr)
+                    )
+                ),
+                new Node\MatchArm([new Node\Scalar\LNumber(9)], $or(new Node\Expr\BinaryOp\Identical(clone $valExpr, $nullConst()), $is('is_int', $valExpr))),
+                new Node\MatchArm([new Node\Scalar\LNumber(10)], $or(new Node\Expr\BinaryOp\Identical(clone $valExpr, $nullConst()), $is('is_string', $valExpr))),
+                new Node\MatchArm([new Node\Scalar\LNumber(11)], $and($is('is_int', $valExpr), new Node\Expr\BinaryOp\Greater(clone $valExpr, $zero()))),
+                new Node\MatchArm([new Node\Scalar\LNumber(12)], $and($is('is_int', $valExpr), new Node\Expr\BinaryOp\GreaterOrEqual(clone $valExpr, $zero()))),
+                new Node\MatchArm([new Node\Scalar\LNumber(13)], $and($is('is_string', $valExpr), new Node\Expr\BinaryOp\NotIdentical(clone $valExpr, new Node\Scalar\String_('')))),
+                new Node\MatchArm(null, new Node\Expr\ConstFetch(new Node\Name('false'))),
+            ]
+        );
+        $valMatch->setAttribute('typephp_inline', true);
+
+        $strBranch = $and(
+            $is('is_object', $valExpr),
+            $and(
+                new Node\Expr\Instanceof_(clone $valExpr, $op()),
+                $or($is('is_int', $keyExpr), $is('is_string', $keyExpr))
+            )
+        );
+
+        $arrKeyMatch = new Node\Expr\Match_($dim(1), array_map(static fn (Node\MatchArm $arm): Node\MatchArm => clone $arm, $keyArms));
+        $arrKeyMatch->setAttribute('typephp_inline', true);
+
+        $fallbackClassesProp = new Node\Expr\StaticPropertyFetch(
+            new Node\Name\FullyQualified('TypePHP\Internal\Generics\TemplateManager'),
+            'fallbackBoundClasses'
+        );
+        $fallbackClassesProp->setAttribute('typephp_checked', true);
+
+        $bindingsProp = new Node\Expr\StaticPropertyFetch(
+            new Node\Name\FullyQualified('TypePHP\Internal\Generics\TemplateManager'),
+            'instanceTemplateBindings'
+        );
+        $bindingsProp->setAttribute('typephp_checked', true);
+
+        $ybVar = static fn (): Node\Expr\Variable => new Node\Expr\Variable('__typephpYB');
+
+        $genericCheck = $and(
+            new Node\Expr\BooleanNot(new Node\Expr\Isset_([new Node\Expr\ArrayDimFetch($fallbackClassesProp, $dim(2))])),
+            $and(
+                new Node\Expr\BinaryOp\NotIdentical($bindingsProp, $nullConst()),
+                $and(
+                    new Node\Expr\BinaryOp\NotIdentical(
+                        new Node\Expr\Assign(
+                            $ybVar(),
+                            new Node\Expr\BinaryOp\Coalesce(
+                                new Node\Expr\ArrayDimFetch(clone $bindingsProp, clone $valExpr),
+                                $nullConst()
+                            )
+                        ),
+                        $nullConst()
+                    ),
+                    $and(
+                        new Node\Expr\BinaryOp\Identical(
+                            new Node\Expr\BinaryOp\Coalesce(new Node\Expr\ArrayDimFetch($ybVar(), $dim(3)), $nullConst()),
+                            $dim(4)
+                        ),
+                        $or(
+                            new Node\Expr\BinaryOp\Identical($dim(0), new Node\Scalar\LNumber(1)),
+                            new Node\Expr\BinaryOp\Identical(
+                                new Node\Expr\BinaryOp\Coalesce(new Node\Expr\ArrayDimFetch($ybVar(), $dim(5)), $nullConst()),
+                                $dim(6)
+                            )
+                        )
+                    )
+                )
+            )
+        );
+
+        $arrBranch = $and(
+            $is('is_array', $op()),
+            $and(
+                $arrKeyMatch,
+                $and(
+                    $is('is_object', $valExpr),
+                    $and(
+                        new Node\Expr\Instanceof_(clone $valExpr, $dim(2)),
+                        $or(new Node\Expr\BinaryOp\Identical($dim(0), $zero()), $genericCheck)
+                    )
+                )
+            )
+        );
+
+        return $or(
+            new Node\Expr\BinaryOp\Identical($op(), $zero()),
+            new Node\Expr\Ternary(
+                $is('is_int', $op()),
+                $and($intKeyMatch, $valMatch),
+                new Node\Expr\Ternary($is('is_string', $op()), $strBranch, $arrBranch)
+            )
+        );
+    }
+
     /**
      * @param array<string> $byRefParams
      */
@@ -2415,7 +2566,8 @@ final class FunctionContractInjector
         array $byRefParams = [],
         bool $needsReturnVars = false,
         bool $needsGenKeyTracker = false,
-        int $yieldKeyIndex = 0
+        int $yieldKeyIndex = 0,
+        bool $useHoistedYieldOp = false
     ): Node\Expr {
         $scopeArg = new Node\Expr\BinaryOp\Coalesce(
             new Node\Expr\Variable('__typephpScope'),
@@ -2506,7 +2658,11 @@ final class FunctionContractInjector
                 }
             }
         } elseif ($n->key !== null) {
-            if ($wrapYield && self::exprMayMutateVar($n->key)) {
+            $needsKeyTemp = $wrapYield && (
+                self::exprMayMutateVar($n->key)
+                || ($useHoistedYieldOp && (! self::isTrivialPureYieldKeyExpr($n->key) || ($n->value !== null && self::exprMayMutateVar($n->value))))
+            );
+            if ($needsKeyTemp) {
                 $keyTemp = new Node\Expr\Variable('__typephpYldKey' . $yieldKeyIndex);
                 $keyAssign = new Node\Expr\Assign($keyTemp, $n->key);
                 $keyAssign->setAttribute('typephp_needs_parens', true);
@@ -2520,43 +2676,107 @@ final class FunctionContractInjector
         }
 
         if ($wrapYield) {
-            $valArgExpr = $preEvalHoistedValue !== null
-                ? $preEvalHoistedValue[1]
-                : ($n->value ?? new Node\Expr\ConstFetch(new Node\Name('null')));
+            if ($useHoistedYieldOp && ! $needsGenKeyTracker && $postCheckKeyTracker === null) {
+                $rawValExpr = $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'));
+                if (self::isTrivialPureReturnExpr($rawValExpr)) {
+                    $checkYieldCall = new Node\Expr\FuncCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkYield'),
+                        [
+                            new Node\Arg(new Node\Scalar\MagicConst\Method()),
+                            new Node\Arg(clone $checkKeyExpr),
+                            new Node\Arg($rawValExpr),
+                            new Node\Arg($thisArg),
+                            new Node\Arg($scopeArg),
+                        ]
+                    );
+                    $slowYield = new Node\Expr\Ternary(
+                        new Node\Expr\Instanceof_(
+                            new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
+                            new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
+                        ),
+                        self::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
+                        new Node\Expr\Variable('__typephpYld')
+                    );
 
-            $checkYieldCall = new Node\Expr\FuncCall(
-                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkYield'),
-                [
-                    new Node\Arg(new Node\Scalar\MagicConst\Method()),
-                    new Node\Arg($checkKeyExpr),
-                    new Node\Arg($valArgExpr),
-                    new Node\Arg($thisArg),
-                    new Node\Arg($scopeArg),
-                ]
-            );
+                    $n->value = new Node\Expr\Ternary(
+                        self::buildInlineYieldCheckExpr($checkKeyExpr, $rawValExpr),
+                        clone $rawValExpr,
+                        $slowYield
+                    );
+                } else {
+                    $valTemp = new Node\Expr\Variable('__typephpYldV' . $yieldKeyIndex);
+                    $checkYieldCall = new Node\Expr\FuncCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkYield'),
+                        [
+                            new Node\Arg(new Node\Scalar\MagicConst\Method()),
+                            new Node\Arg(clone $checkKeyExpr),
+                            new Node\Arg(clone $valTemp),
+                            new Node\Arg($thisArg),
+                            new Node\Arg($scopeArg),
+                        ]
+                    );
+                    $slowYield = new Node\Expr\Ternary(
+                        new Node\Expr\Instanceof_(
+                            new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
+                            new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
+                        ),
+                        self::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
+                        new Node\Expr\Variable('__typephpYld')
+                    );
 
-            $yieldSuccessExpr = new Node\Expr\Variable('__typephpYld');
-            if ($postCheckKeyTracker !== null) {
-                $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
-                $yieldSuccessExpr = new Node\Expr\Ternary(
-                    new Node\Expr\Ternary($postCheckKeyTracker, $falseNode, clone $falseNode),
-                    new Node\Expr\ConstFetch(new Node\Name('null')),
+                    $assignAndFalse = new Node\Expr\BinaryOp\BooleanAnd(
+                        new Node\Expr\Assign($valTemp, $rawValExpr),
+                        new Node\Expr\ConstFetch(new Node\Name('false'))
+                    );
+
+                    $n->value = new Node\Expr\Ternary(
+                        new Node\Expr\BinaryOp\BooleanOr(
+                            $assignAndFalse,
+                            self::buildInlineYieldCheckExpr($checkKeyExpr, clone $valTemp)
+                        ),
+                        clone $valTemp,
+                        $slowYield
+                    );
+                }
+            } else {
+                $valArgExpr = $preEvalHoistedValue !== null
+                    ? $preEvalHoistedValue[1]
+                    : ($n->value ?? new Node\Expr\ConstFetch(new Node\Name('null')));
+
+                $checkYieldCall = new Node\Expr\FuncCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkYield'),
+                    [
+                        new Node\Arg(new Node\Scalar\MagicConst\Method()),
+                        new Node\Arg($checkKeyExpr),
+                        new Node\Arg($valArgExpr),
+                        new Node\Arg($thisArg),
+                        new Node\Arg($scopeArg),
+                    ]
+                );
+
+                $yieldSuccessExpr = new Node\Expr\Variable('__typephpYld');
+                if ($postCheckKeyTracker !== null) {
+                    $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                    $yieldSuccessExpr = new Node\Expr\Ternary(
+                        new Node\Expr\Ternary($postCheckKeyTracker, $falseNode, clone $falseNode),
+                        new Node\Expr\ConstFetch(new Node\Name('null')),
+                        $yieldSuccessExpr
+                    );
+                }
+
+                $wrappedVal = new Node\Expr\Ternary(
+                    new Node\Expr\Instanceof_(
+                        new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
+                        new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
+                    ),
+                    self::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
                     $yieldSuccessExpr
                 );
+
+                $n->value = $preEvalHoistedValue !== null
+                    ? new Node\Expr\Ternary($preEvalHoistedValue[0], new Node\Expr\ConstFetch(new Node\Name('null')), $wrappedVal)
+                    : $wrappedVal;
             }
-
-            $wrappedVal = new Node\Expr\Ternary(
-                new Node\Expr\Instanceof_(
-                    new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
-                    new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
-                ),
-                self::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
-                $yieldSuccessExpr
-            );
-
-            $n->value = $preEvalHoistedValue !== null
-                ? new Node\Expr\Ternary($preEvalHoistedValue[0], new Node\Expr\ConstFetch(new Node\Name('null')), $wrappedVal)
-                : $wrappedVal;
         }
 
         if ($byRefParams !== []) {
@@ -2568,23 +2788,33 @@ final class FunctionContractInjector
             return $n;
         }
 
+        $sndVar = static fn (): Node\Expr\Variable => new Node\Expr\Variable('__typephpSnd');
         $checkSendCall = new Node\Expr\FuncCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkSend'),
             [
                 new Node\Arg(new Node\Scalar\MagicConst\Method()),
-                new Node\Arg($n),
+                new Node\Arg($sndVar()),
                 new Node\Arg($thisArg),
                 new Node\Arg($scopeArg),
             ]
         );
 
-        return new Node\Expr\Ternary(
+        $slowSend = new Node\Expr\Ternary(
             new Node\Expr\Instanceof_(
-                new Node\Expr\Assign(new Node\Expr\Variable('__typephpSnd'), $checkSendCall),
+                new Node\Expr\Assign($sndVar(), $checkSendCall),
                 new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
             ),
-            self::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpSnd')),
-            new Node\Expr\Variable('__typephpSnd')
+            self::buildTypeErrorThrowExpr($sndVar()),
+            $sndVar()
+        );
+
+        return new Node\Expr\Ternary(
+            new Node\Expr\BinaryOp\Identical(
+                new Node\Expr\Assign($sndVar(), $n),
+                new Node\Expr\ConstFetch(new Node\Name('null'))
+            ),
+            new Node\Expr\ConstFetch(new Node\Name('null')),
+            $slowSend
         );
     }
 
@@ -2725,7 +2955,7 @@ final class FunctionContractInjector
         $needsGenKeyTracker = self::needsGeneratorKeyTracker($stmts, $genContract);
 
         $traverser = new NodeTraverser();
-        $traverser->addVisitor(new class (
+        $visitor = new class (
             $thisArg,
             $genContract,
             $explicitGenContract,
@@ -2741,6 +2971,8 @@ final class FunctionContractInjector
             $refTaintedVars,
             $needsGenKeyTracker
         ) extends NodeVisitorAbstract {
+            public bool $usedHoistedYieldOp = false;
+
             private int $yieldKeyCounter = 0;
 
             /**
@@ -2823,6 +3055,13 @@ final class FunctionContractInjector
                         return null;
                     }
 
+                    $useHoistedYieldOp = $wrapYield
+                        && ! $this->needsGenKeyTracker
+                        && Config::isEliminateStaticallyProvenChecksEnabled();
+                    if ($useHoistedYieldOp) {
+                        $this->usedHoistedYieldOp = true;
+                    }
+
                     return FunctionContractInjector::buildWrappedYieldNode(
                         $n,
                         $this->thisArg,
@@ -2831,7 +3070,8 @@ final class FunctionContractInjector
                         $this->byRefParams,
                         $this->needsReturnVars,
                         $this->needsGenKeyTracker,
-                        $this->yieldKeyCounter++
+                        $this->yieldKeyCounter++,
+                        $useHoistedYieldOp
                     );
                 }
 
@@ -2981,10 +3221,33 @@ final class FunctionContractInjector
 
                 return null;
             }
-        });
+        };
+        $traverser->addVisitor($visitor);
 
         /** @var array<Node\Stmt> $newStmts */
         $newStmts = $traverser->traverse($stmts);
+
+        if ($visitor->usedHoistedYieldOp) {
+            $yieldOpInitStmt = new Node\Stmt\Expression(
+                new Node\Expr\Assign(
+                    new Node\Expr\Variable('__typephpYldOp'),
+                    new Node\Expr\StaticCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                        'getFastYieldOp',
+                        [
+                            new Node\Arg(new Node\Scalar\MagicConst\Method()),
+                            new Node\Arg($thisArg),
+                            new Node\Arg(new Node\Expr\BinaryOp\Coalesce(
+                                new Node\Expr\Variable('__typephpScope'),
+                                new Node\Expr\ConstFetch(new Node\Name('null'))
+                            )),
+                        ]
+                    )
+                )
+            );
+            $yieldOpInitStmt->setAttribute('typephp_injected', true);
+            $newStmts = [$yieldOpInitStmt, ...$newStmts];
+        }
 
         if ($needsGenKeyTracker) {
             $genKeyInitStmt = new Node\Stmt\Expression(

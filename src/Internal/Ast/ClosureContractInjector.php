@@ -963,6 +963,8 @@ final class ClosureContractInjector
         ) extends NodeVisitorAbstract {
             public bool $emitted = false;
 
+            public bool $usedHoistedYieldOp = false;
+
             private int $yieldKeyCounter = 0;
 
             /**
@@ -1044,6 +1046,13 @@ final class ClosureContractInjector
 
                     $this->emitted = true;
 
+                    $useHoistedYieldOp = $wrapYield
+                        && ! $this->needsGenKeyTracker
+                        && Config::isEliminateStaticallyProvenChecksEnabled();
+                    if ($useHoistedYieldOp) {
+                        $this->usedHoistedYieldOp = true;
+                    }
+
                     return ClosureContractInjector::buildWrappedClosureYieldNode(
                         $n,
                         $this->closureKey,
@@ -1054,7 +1063,8 @@ final class ClosureContractInjector
                         $this->byRefParams,
                         $this->needsReturnVars,
                         $this->needsGenKeyTracker,
-                        $this->yieldKeyCounter++
+                        $this->yieldKeyCounter++,
+                        $useHoistedYieldOp
                     );
                 }
 
@@ -1216,6 +1226,29 @@ final class ClosureContractInjector
         /** @var array<Node\Stmt> $newStmts */
         $newStmts = $traverser->traverse($stmts);
         $emitted = $visitor->emitted;
+
+        if ($visitor->usedHoistedYieldOp) {
+            $yieldOpInitStmt = new Node\Stmt\Expression(
+                new Node\Expr\Assign(
+                    new Node\Expr\Variable('__typephpYldOp'),
+                    new Node\Expr\StaticCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                        'getFastClosureYieldOp',
+                        [
+                            new Node\Arg(new Node\Scalar\String_($closureKey)),
+                            new Node\Arg(clone $descVar),
+                            new Node\Arg(clone $thisArg),
+                            new Node\Arg(new Node\Expr\BinaryOp\Coalesce(
+                                new Node\Expr\Variable('__typephpScope'),
+                                new Node\Expr\ConstFetch(new Node\Name('null'))
+                            )),
+                        ]
+                    )
+                )
+            );
+            $yieldOpInitStmt->setAttribute('typephp_injected', true);
+            $newStmts = [$yieldOpInitStmt, ...$newStmts];
+        }
 
         if ($needsGenKeyTracker) {
             $emitted = true;
@@ -1430,7 +1463,8 @@ final class ClosureContractInjector
         array $byRefParams = [],
         bool $needsReturnVars = false,
         bool $needsGenKeyTracker = false,
-        int $yieldKeyIndex = 0
+        int $yieldKeyIndex = 0,
+        bool $useHoistedYieldOp = false
     ): Node\Expr {
         $scopeArg = new Node\Expr\BinaryOp\Coalesce(
             new Node\Expr\Variable('__typephpScope'),
@@ -1521,7 +1555,11 @@ final class ClosureContractInjector
                 }
             }
         } elseif ($n->key !== null) {
-            if ($wrapYield && FunctionContractInjector::exprMayMutateVar($n->key)) {
+            $needsKeyTemp = $wrapYield && (
+                FunctionContractInjector::exprMayMutateVar($n->key)
+                || ($useHoistedYieldOp && (! FunctionContractInjector::isTrivialPureYieldKeyExpr($n->key) || ($n->value !== null && FunctionContractInjector::exprMayMutateVar($n->value))))
+            );
+            if ($needsKeyTemp) {
                 $keyTemp = new Node\Expr\Variable('__typephpYldKey' . $yieldKeyIndex);
                 $keyAssign = new Node\Expr\Assign($keyTemp, $n->key);
                 $keyAssign->setAttribute('typephp_needs_parens', true);
@@ -1535,44 +1573,110 @@ final class ClosureContractInjector
         }
 
         if ($wrapYield) {
-            $valArgExpr = $preEvalHoistedValue !== null
-                ? $preEvalHoistedValue[1]
-                : ($n->value ?? new Node\Expr\ConstFetch(new Node\Name('null')));
+            if ($useHoistedYieldOp && ! $needsGenKeyTracker && $postCheckKeyTracker === null) {
+                $rawValExpr = $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'));
+                if (FunctionContractInjector::isTrivialPureReturnExpr($rawValExpr)) {
+                    $checkYieldCall = new Node\Expr\FuncCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkClosureYield'),
+                        [
+                            new Node\Arg(new Node\Scalar\String_($closureKey)),
+                            new Node\Arg(clone $descExpr),
+                            new Node\Arg(clone $checkKeyExpr),
+                            new Node\Arg($rawValExpr),
+                            new Node\Arg(clone $thisArg),
+                            new Node\Arg(clone $scopeArg),
+                        ]
+                    );
+                    $slowYield = new Node\Expr\Ternary(
+                        new Node\Expr\Instanceof_(
+                            new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
+                            new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
+                        ),
+                        FunctionContractInjector::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
+                        new Node\Expr\Variable('__typephpYld')
+                    );
 
-            $checkYieldCall = new Node\Expr\FuncCall(
-                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkClosureYield'),
-                [
-                    new Node\Arg(new Node\Scalar\String_($closureKey)),
-                    new Node\Arg(clone $descExpr),
-                    new Node\Arg($checkKeyExpr),
-                    new Node\Arg($valArgExpr),
-                    new Node\Arg(clone $thisArg),
-                    new Node\Arg(clone $scopeArg),
-                ]
-            );
+                    $n->value = new Node\Expr\Ternary(
+                        FunctionContractInjector::buildInlineYieldCheckExpr($checkKeyExpr, $rawValExpr),
+                        clone $rawValExpr,
+                        $slowYield
+                    );
+                } else {
+                    $valTemp = new Node\Expr\Variable('__typephpYldV' . $yieldKeyIndex);
+                    $checkYieldCall = new Node\Expr\FuncCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkClosureYield'),
+                        [
+                            new Node\Arg(new Node\Scalar\String_($closureKey)),
+                            new Node\Arg(clone $descExpr),
+                            new Node\Arg(clone $checkKeyExpr),
+                            new Node\Arg(clone $valTemp),
+                            new Node\Arg(clone $thisArg),
+                            new Node\Arg(clone $scopeArg),
+                        ]
+                    );
+                    $slowYield = new Node\Expr\Ternary(
+                        new Node\Expr\Instanceof_(
+                            new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
+                            new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
+                        ),
+                        FunctionContractInjector::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
+                        new Node\Expr\Variable('__typephpYld')
+                    );
 
-            $yieldSuccessExpr = new Node\Expr\Variable('__typephpYld');
-            if ($postCheckKeyTracker !== null) {
-                $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
-                $yieldSuccessExpr = new Node\Expr\Ternary(
-                    new Node\Expr\Ternary($postCheckKeyTracker, $falseNode, clone $falseNode),
-                    new Node\Expr\ConstFetch(new Node\Name('null')),
+                    $assignAndFalse = new Node\Expr\BinaryOp\BooleanAnd(
+                        new Node\Expr\Assign($valTemp, $rawValExpr),
+                        new Node\Expr\ConstFetch(new Node\Name('false'))
+                    );
+
+                    $n->value = new Node\Expr\Ternary(
+                        new Node\Expr\BinaryOp\BooleanOr(
+                            $assignAndFalse,
+                            FunctionContractInjector::buildInlineYieldCheckExpr($checkKeyExpr, clone $valTemp)
+                        ),
+                        clone $valTemp,
+                        $slowYield
+                    );
+                }
+            } else {
+                $valArgExpr = $preEvalHoistedValue !== null
+                    ? $preEvalHoistedValue[1]
+                    : ($n->value ?? new Node\Expr\ConstFetch(new Node\Name('null')));
+
+                $checkYieldCall = new Node\Expr\FuncCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkClosureYield'),
+                    [
+                        new Node\Arg(new Node\Scalar\String_($closureKey)),
+                        new Node\Arg(clone $descExpr),
+                        new Node\Arg($checkKeyExpr),
+                        new Node\Arg($valArgExpr),
+                        new Node\Arg(clone $thisArg),
+                        new Node\Arg(clone $scopeArg),
+                    ]
+                );
+
+                $yieldSuccessExpr = new Node\Expr\Variable('__typephpYld');
+                if ($postCheckKeyTracker !== null) {
+                    $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                    $yieldSuccessExpr = new Node\Expr\Ternary(
+                        new Node\Expr\Ternary($postCheckKeyTracker, $falseNode, clone $falseNode),
+                        new Node\Expr\ConstFetch(new Node\Name('null')),
+                        $yieldSuccessExpr
+                    );
+                }
+
+                $wrappedVal = new Node\Expr\Ternary(
+                    new Node\Expr\Instanceof_(
+                        new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
+                        new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
+                    ),
+                    FunctionContractInjector::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
                     $yieldSuccessExpr
                 );
+
+                $n->value = $preEvalHoistedValue !== null
+                    ? new Node\Expr\Ternary($preEvalHoistedValue[0], new Node\Expr\ConstFetch(new Node\Name('null')), $wrappedVal)
+                    : $wrappedVal;
             }
-
-            $wrappedVal = new Node\Expr\Ternary(
-                new Node\Expr\Instanceof_(
-                    new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
-                    new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
-                ),
-                FunctionContractInjector::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
-                $yieldSuccessExpr
-            );
-
-            $n->value = $preEvalHoistedValue !== null
-                ? new Node\Expr\Ternary($preEvalHoistedValue[0], new Node\Expr\ConstFetch(new Node\Name('null')), $wrappedVal)
-                : $wrappedVal;
         }
 
         if ($byRefParams !== []) {
@@ -1584,24 +1688,34 @@ final class ClosureContractInjector
             return $n;
         }
 
+        $sndVar = static fn (): Node\Expr\Variable => new Node\Expr\Variable('__typephpSnd');
         $checkSendCall = new Node\Expr\FuncCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkClosureSend'),
             [
                 new Node\Arg(new Node\Scalar\String_($closureKey)),
                 new Node\Arg(clone $descExpr),
-                new Node\Arg($n),
+                new Node\Arg($sndVar()),
                 new Node\Arg(clone $thisArg),
                 new Node\Arg($scopeArg),
             ]
         );
 
-        return new Node\Expr\Ternary(
+        $slowSend = new Node\Expr\Ternary(
             new Node\Expr\Instanceof_(
-                new Node\Expr\Assign(new Node\Expr\Variable('__typephpSnd'), $checkSendCall),
+                new Node\Expr\Assign($sndVar(), $checkSendCall),
                 new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
             ),
-            FunctionContractInjector::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpSnd')),
-            new Node\Expr\Variable('__typephpSnd')
+            FunctionContractInjector::buildTypeErrorThrowExpr($sndVar()),
+            $sndVar()
+        );
+
+        return new Node\Expr\Ternary(
+            new Node\Expr\BinaryOp\Identical(
+                new Node\Expr\Assign($sndVar(), $n),
+                new Node\Expr\ConstFetch(new Node\Name('null'))
+            ),
+            new Node\Expr\ConstFetch(new Node\Name('null')),
+            $slowSend
         );
     }
 

@@ -2728,7 +2728,7 @@ final class ParamChecker
      *
      * @return array{0: ?TypeNode, 1: ?TypeNode} [keyType, valueType]
      */
-    private static function resolveTraversableItemTypes(object $value): array
+    public static function resolveTraversableItemTypes(object $value): array
     {
         $plan = self::traversablePlan($value);
         $boundOnInstance = TemplateManager::getInstanceBindingsFast($value);

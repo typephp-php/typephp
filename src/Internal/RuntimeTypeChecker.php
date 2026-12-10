@@ -3752,6 +3752,39 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * Resolves a hoisted inline yield-check descriptor once when a generator starts executing.
+     *
+     * @return int|string|list<int|string|TypeNode>|null
+     */
+    public static function getFastYieldOp(
+        string $function,
+        object|string|null $thisOrClass = null,
+        ?ScopeCleaner $scopeCleaner = null
+    ): int|string|array|null {
+        if (! self::$isEnabled) {
+            return 0;
+        }
+
+        $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
+        if ($thisObj !== null && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$function]) && str_starts_with($function, $thisObj::class . '::')) {
+            $effectiveFunction = $function;
+        } else {
+            $effectiveFunction = ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObj);
+            if (! isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction]) && CallerBoundaryResolver::shouldBypass($effectiveFunction)) {
+                return 0;
+            }
+        }
+
+        return GeneratorChecker::resolveFastYieldOp(
+            $function,
+            $thisOrClass,
+            self::$registry ??= new TypeValidatorRegistry(),
+            $scopeCleaner,
+            $effectiveFunction
+        );
+    }
+
+    /**
      * Validates yielded keys and values from a generator function against TKey and TValue.
      */
     public static function checkYield(
@@ -4197,6 +4230,26 @@ final class RuntimeTypeChecker
         self::ensureClosureContract($closureKey, $descriptor);
 
         return self::wrapIterable($closureKey, $paramName, $iterable, $thisOrClass);
+    }
+
+    /**
+     * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
+     *
+     * @return int|string|list<int|string|TypeNode>|null
+     */
+    public static function getFastClosureYieldOp(
+        string $closureKey,
+        array $descriptor,
+        object|string|null $thisOrClass = null,
+        ?ScopeCleaner $scopeCleaner = null
+    ): int|string|array|null {
+        if (! self::$isEnabled) {
+            return 0;
+        }
+
+        self::ensureClosureContract($closureKey, $descriptor);
+
+        return self::getFastYieldOp($closureKey, $thisOrClass, $scopeCleaner);
     }
 
     /**

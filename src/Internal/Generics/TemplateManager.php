@@ -94,6 +94,13 @@ final class TemplateManager
     public static ?WeakMap $fallbackBoundTemplates = null;
 
     /**
+     * Tracks class names that have at least one instance with fallback-bound templates.
+     *
+     * @var array<string, true>
+     */
+    public static array $fallbackBoundClasses = [];
+
+    /**
      * Memoized expansions of key-of<...> and value-of<...> GenericTypeNodes.
      *
      * @var WeakMap<GenericTypeNode, TypeNode|false>|null
@@ -831,6 +838,7 @@ final class TemplateManager
         self::$compiledBindPlanBySigCache = [];
         self::$propagatedPropTypeCache = [];
         self::$fallbackBoundTemplates = null;
+        self::$fallbackBoundClasses = [];
         self::$expandedKeyOrValueOfCache = null;
     }
 
@@ -896,6 +904,7 @@ final class TemplateManager
         $map = self::$fallbackBoundTemplates[$instance] ?? [];
         $map[$templateName] = true;
         self::$fallbackBoundTemplates[$instance] = $map;
+        self::$fallbackBoundClasses[$instance::class] = true;
     }
 
     public static function clearFallbackBound(object $instance, string $templateName): void
@@ -909,6 +918,21 @@ final class TemplateManager
                 self::$fallbackBoundTemplates[$instance] = $map;
             }
         }
+    }
+
+    public static function getSingletonIdentifierNode(string $name): IdentifierTypeNode
+    {
+        return match ($name) {
+            'int' => self::$intNode ??= new IdentifierTypeNode('int'),
+            'string' => self::$stringNode ??= new IdentifierTypeNode('string'),
+            'float' => self::$floatNode ??= new IdentifierTypeNode('float'),
+            'bool' => self::$boolNode ??= new IdentifierTypeNode('bool'),
+            'list' => self::$listNode ??= new IdentifierTypeNode('list'),
+            'array' => self::$arrayNode ??= new IdentifierTypeNode('array'),
+            'null' => self::$nullNode ??= new IdentifierTypeNode('null'),
+            'mixed' => self::$mixedNode ??= new IdentifierTypeNode('mixed'),
+            default => self::$classNodeCache[$name] ??= new IdentifierTypeNode($name),
+        };
     }
 
     /**

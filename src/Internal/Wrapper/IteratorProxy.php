@@ -9,6 +9,7 @@ use Iterator;
 use IteratorAggregate;
 use OuterIterator;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use Traversable;
 use TypePHP\Internal\Generics\TemplateManager;
 
@@ -80,11 +81,21 @@ final class IteratorProxy implements OuterIterator, Countable
     public function __construct(
         private Traversable $iterable,
         private \Closure $typeCheckCallback,
-        private int $keyOp = self::OP_FALLBACK,
-        private string|int|array|null $keyExtra = null,
-        private int $valOp = self::OP_FALLBACK,
-        private string|int|array|null $valExtra = null,
+        public readonly int $keyOp = self::OP_FALLBACK,
+        public readonly string|int|array|null $keyExtra = null,
+        public readonly int $valOp = self::OP_FALLBACK,
+        public readonly string|int|array|null $valExtra = null,
+        public readonly ?TypeNode $keyType = null,
+        public readonly ?TypeNode $valType = null,
     ) {
+    }
+
+    /**
+     * @return Traversable<mixed, mixed>
+     */
+    public function getRawIterable(): Traversable
+    {
+        return $this->iterable;
     }
 
     /**
@@ -167,7 +178,7 @@ final class IteratorProxy implements OuterIterator, Countable
                     && ($b = TemplateManager::$instanceTemplateBindings[$key] ?? null) !== null
                     && ($b0 = $b[$kExtra[1]] ?? null) instanceof IdentifierTypeNode
                     && $b0->name === $kExtra[2]
-                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                    && (! isset(TemplateManager::$fallbackBoundClasses[$kExtra[0]]) || TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
                 self::OP_GENERIC_2 => \is_object($key)
                     && \is_array($kExtra)
                     && ($key instanceof $kExtra[0])
@@ -177,7 +188,7 @@ final class IteratorProxy implements OuterIterator, Countable
                     && $b0->name === $kExtra[2]
                     && ($b1 = $b[$kExtra[3]] ?? null) instanceof IdentifierTypeNode
                     && $b1->name === $kExtra[4]
-                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
+                    && (! isset(TemplateManager::$fallbackBoundClasses[$kExtra[0]]) || TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$key])),
                 default => false,
             };
         }
@@ -213,7 +224,7 @@ final class IteratorProxy implements OuterIterator, Countable
                     && ($b = TemplateManager::$instanceTemplateBindings[$val] ?? null) !== null
                     && ($b0 = $b[$vExtra[1]] ?? null) instanceof IdentifierTypeNode
                     && $b0->name === $vExtra[2]
-                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$val])),
+                    && (! isset(TemplateManager::$fallbackBoundClasses[$vExtra[0]]) || TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$val])),
                 self::OP_GENERIC_2 => \is_object($val)
                     && \is_array($vExtra)
                     && ($val instanceof $vExtra[0])
@@ -223,7 +234,7 @@ final class IteratorProxy implements OuterIterator, Countable
                     && $b0->name === $vExtra[2]
                     && ($b1 = $b[$vExtra[3]] ?? null) instanceof IdentifierTypeNode
                     && $b1->name === $vExtra[4]
-                    && (TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$val])),
+                    && (! isset(TemplateManager::$fallbackBoundClasses[$vExtra[0]]) || TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$val])),
                 default => false,
             };
 

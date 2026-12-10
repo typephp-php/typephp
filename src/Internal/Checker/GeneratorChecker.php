@@ -8,6 +8,7 @@ use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
 use PHPStan\PhpDocParser\Ast\Type\ArrayTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\NullableTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
@@ -646,6 +647,28 @@ final class GeneratorChecker
             return [self::OP_NONE, null];
         }
 
+        if ($typeNode instanceof NullableTypeNode) {
+            $inner = $typeNode->type;
+            if ($inner instanceof IdentifierTypeNode) {
+                $bit = match (strtolower($inner->name)) {
+                    'int', 'integer' => self::BIT_INT,
+                    'string' => self::BIT_STRING,
+                    'bool', 'boolean' => self::BIT_BOOL,
+                    'float', 'double' => self::BIT_FLOAT,
+                    'object' => self::BIT_OBJECT,
+                    'array' => self::BIT_ARRAY,
+                    'array-key' => self::BIT_INT | self::BIT_STRING,
+                    default => 0,
+                };
+
+                if ($bit !== 0) {
+                    return [self::OP_MASK, $bit | self::BIT_NULL];
+                }
+            }
+
+            return [self::OP_FALLBACK, null];
+        }
+
         if ($typeNode instanceof IdentifierTypeNode) {
             $name = $typeNode->name;
             $lower = strtolower($name);
@@ -705,5 +728,131 @@ final class GeneratorChecker
         }
 
         return [self::OP_FALLBACK, null];
+    }
+
+    /**
+     * Resolves a compact hoisted inline yield-check descriptor once upon generator entry.
+     *
+     * Encoding:
+     * - 0: Unconditional pass (no yield contract or mixed/mixed)
+     * - int > 0: ($valBits << 3) | $keyBits (keyBits: 0..5, valBits: 0..13)
+     * - string: FQCN for instanceof check when keyBits <= 1
+     * - list<int|string|TypeNode>:
+     *     [0, $keyBits, $fqcn]
+     *     [1, $keyBits, $gClass, $k0, $e0Node]
+     *     [2, $keyBits, $gClass, $k0, $e0Node, $k1, $e1Node]
+     * - null: complex contract, defer to RuntimeTypeChecker::checkYield()
+     *
+     * @return int|string|list<int|string|TypeNode>|null
+     */
+    public static function resolveFastYieldOp(
+        string $function,
+        object|string|null $thisOrClass,
+        TypeValidatorRegistry $registry,
+        ?ScopeCleaner $scopeCleaner = null,
+        string $effectiveFunction = ''
+    ): int|string|array|null {
+        if (\is_object($thisOrClass) && InlineChecker::classHasSelfOut($thisOrClass::class)) {
+            return null;
+        }
+
+        $targetFunction = $effectiveFunction !== '' ? $effectiveFunction : $function;
+        $types = ($scopeCleaner !== null && $scopeCleaner->resolvedYieldTypes !== null)
+            ? $scopeCleaner->resolvedYieldTypes
+            : self::resolveYieldAndSendTypes($targetFunction, $thisOrClass, $registry, $scopeCleaner, $function);
+
+        if ($types === null) {
+            return 0;
+        }
+
+        if ($types[0] instanceof TemplateDeclarationTypeNode) {
+            return null;
+        }
+
+        return self::packFastYieldOp($types[4], $types[5], $types[6], $types[7]);
+    }
+
+    /**
+     * @param string|int|array<int, string>|null $keyExtra
+     * @param string|int|array<int, string>|null $valExtra
+     *
+     * @return int|string|list<int|string|TypeNode>|null
+     */
+    private static function packFastYieldOp(
+        int $keyOp,
+        string|int|array|null $keyExtra,
+        int $valOp,
+        string|int|array|null $valExtra
+    ): int|string|array|null {
+        if ($keyOp === self::OP_NONE && $valOp === self::OP_NONE) {
+            return 0;
+        }
+
+        $keyBits = match ($keyOp) {
+            self::OP_NONE => 0,
+            self::OP_ARRAY_KEY => 1,
+            self::OP_INT => 2,
+            self::OP_STRING => 3,
+            self::OP_NON_NEGATIVE_INT => 4,
+            self::OP_MASK => ($keyExtra === (self::BIT_INT | self::BIT_STRING | self::BIT_BOOL | self::BIT_FLOAT | self::BIT_OBJECT)) ? 5 : null,
+            default => null,
+        };
+
+        if ($keyBits === null) {
+            return null;
+        }
+
+        if ($valOp === self::OP_CLASS && \is_string($valExtra)) {
+            return $keyBits <= 1 ? $valExtra : [0, $keyBits, $valExtra];
+        }
+
+        if ($valOp === self::OP_GENERIC_1 && \is_array($valExtra) && isset($valExtra[0], $valExtra[1], $valExtra[2])) {
+            return [
+                1,
+                $keyBits,
+                $valExtra[0],
+                $valExtra[1],
+                TemplateManager::getSingletonIdentifierNode($valExtra[2]),
+            ];
+        }
+
+        if ($valOp === self::OP_GENERIC_2 && \is_array($valExtra) && isset($valExtra[0], $valExtra[1], $valExtra[2], $valExtra[3], $valExtra[4])) {
+            return [
+                2,
+                $keyBits,
+                $valExtra[0],
+                $valExtra[1],
+                TemplateManager::getSingletonIdentifierNode($valExtra[2]),
+                $valExtra[3],
+                TemplateManager::getSingletonIdentifierNode($valExtra[4]),
+            ];
+        }
+
+        $valBits = match ($valOp) {
+            self::OP_NONE => 0,
+            self::OP_INT => 1,
+            self::OP_STRING => 2,
+            self::OP_BOOL => 3,
+            self::OP_FLOAT => 4,
+            self::OP_OBJECT => 5,
+            self::OP_ARRAY => 6,
+            self::OP_ARRAY_KEY => 7,
+            self::OP_MASK => match ($valExtra) {
+                self::BIT_INT | self::BIT_STRING | self::BIT_BOOL | self::BIT_FLOAT | self::BIT_OBJECT => 8,
+                self::BIT_INT | self::BIT_NULL => 9,
+                self::BIT_STRING | self::BIT_NULL => 10,
+                default => null,
+            },
+            self::OP_POSITIVE_INT => 11,
+            self::OP_NON_NEGATIVE_INT => 12,
+            self::OP_NON_EMPTY_STRING => 13,
+            default => null,
+        };
+
+        if ($valBits === null) {
+            return null;
+        }
+
+        return ($valBits << 3) | $keyBits;
     }
 }
