@@ -3299,6 +3299,81 @@ final class DocblockParser
             }
         }
 
+        /** @var array<string, true> $allAliasNames */
+        $allAliasNames = array_fill_keys(array_keys($aliases), true);
+        /** @var array<string, TypeNode> $plainScopeAliases */
+        $plainScopeAliases = [];
+        foreach ($aliases as $aKey => $aVal) {
+            if ($aVal instanceof TypeNode) {
+                $plainScopeAliases[$aKey] = $aVal;
+            }
+        }
+
+        foreach ($aliases as $name => $entry) {
+            if (! ($entry instanceof GenericTypeAlias)) {
+                continue;
+            }
+
+            /** @var array<string, true> $localTemplateNames */
+            $localTemplateNames = [];
+            foreach ($entry->templateTypes as $tTag) {
+                $localTemplateNames[$tTag->name] = true;
+            }
+
+            $ignoredForBody = [...$allAliasNames, ...$localTemplateNames];
+            $scopedPlain = array_diff_key($plainScopeAliases, $localTemplateNames);
+            $resolvedTemplateTypes = [];
+            /** @var array<string, true> $declaredSoFar */
+            $declaredSoFar = [];
+
+            foreach ($entry->templateTypes as $tTag) {
+                $ignoredForParam = [...$allAliasNames, ...$declaredSoFar, $tTag->name => true];
+                $paramPlainScope = array_diff_key($plainScopeAliases, $declaredSoFar, [$tTag->name => true]);
+
+                $bound = $tTag->bound;
+                if ($bound !== null) {
+                    if ($paramPlainScope !== []) {
+                        $bound = self::substituteAliases($bound, $paramPlainScope);
+                    }
+                    if ($file !== '') {
+                        $bound = SpecialTypeResolver::resolveForFile($bound, $file, $namespace, true, $ignoredForParam);
+                    }
+                }
+
+                $default = $tTag->default;
+                if ($default !== null) {
+                    if ($paramPlainScope !== []) {
+                        $default = self::substituteAliases($default, $paramPlainScope);
+                    }
+                    if ($file !== '') {
+                        $default = SpecialTypeResolver::resolveForFile($default, $file, $namespace, true, $ignoredForParam);
+                    }
+                }
+
+                $lowerBound = $tTag->lowerBound;
+                if ($lowerBound !== null) {
+                    if ($paramPlainScope !== []) {
+                        $lowerBound = self::substituteAliases($lowerBound, $paramPlainScope);
+                    }
+                    if ($file !== '') {
+                        $lowerBound = SpecialTypeResolver::resolveForFile($lowerBound, $file, $namespace, true, $ignoredForParam);
+                    }
+                }
+
+                $declaredSoFar[$tTag->name] = true;
+                $resolvedTemplateTypes[] = new TemplateTagValueNode($tTag->name, $bound, $tTag->description, $default, $lowerBound);
+            }
+
+            $body = $scopedPlain !== []
+                ? self::substituteAliases($entry->type, $scopedPlain, [$name => true])
+                : $entry->type;
+            if ($file !== '') {
+                $body = SpecialTypeResolver::resolveForFile($body, $file, $namespace, true, $ignoredForBody);
+            }
+
+            $aliases[$name] = new GenericTypeAlias($body, $resolvedTemplateTypes, $entry->originalName ?? $name);
+        }
+
         DocblockExtractor::wireGenericAliasScopes($aliases);
 
         foreach ($aliases as $name => $entry) {

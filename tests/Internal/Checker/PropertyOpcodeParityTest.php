@@ -7,8 +7,10 @@ use TypePHP\Internal\Checker\MemberAssignChecker;
 use TypePHP\Internal\RuntimeTypeChecker;
 use TypePHP\Internal\Wrapper\IterableWrapper;
 use TypePHP\Internal\Wrapper\IteratorProxy;
+
 /**
  * @param class-string $class
+ *
  * @return array<string, mixed>
  */
 function extractPrefixedConstants(string $class, string $prefix, ?string $stripPrefix = null, array $exclude = []): array
@@ -107,7 +109,8 @@ describe('Cross-Class Opcode & Bitmask Parity', function () {
             expect($bit)->toBeInt()
                 ->and($bit)->toBeGreaterThan(0)
                 ->and($bit & ($bit - 1))->toBe(0, "{$name} must be a power of two")
-                ->and($combinedMask & $bit)->toBe(0, "{$name} collides with another bitmask");
+                ->and($combinedMask & $bit)->toBe(0, "{$name} collides with another bitmask")
+            ;
             $combinedMask |= $bit;
         }
     });
@@ -133,7 +136,8 @@ describe('Cross-Class Opcode & Bitmask Parity', function () {
 
         expect($wrapperOps)->not->toBeEmpty()
             ->and(array_values($wrapperOps))->toHaveCount(\count(array_unique($wrapperOps)))
-            ->and($proxyOps)->toBe($wrapperOps);
+            ->and($proxyOps)->toBe($wrapperOps)
+        ;
 
         $wrapperBits = extractPrefixedConstants(IterableWrapper::class, 'BIT_');
         $proxyBits = extractPrefixedConstants(IteratorProxy::class, 'BIT_');
@@ -145,7 +149,8 @@ describe('Cross-Class Opcode & Bitmask Parity', function () {
             expect($bit)->toBeInt()
                 ->and($bit)->toBeGreaterThan(0)
                 ->and($bit & ($bit - 1))->toBe(0, "{$name} must be a power of two")
-                ->and($combinedMask & $bit)->toBe(0, "{$name} collides with another bitmask");
+                ->and($combinedMask & $bit)->toBe(0, "{$name} collides with another bitmask")
+            ;
             $combinedMask |= $bit;
         }
     });

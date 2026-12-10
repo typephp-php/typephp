@@ -295,7 +295,15 @@ final class ContractVisitor extends NodeVisitorAbstract
         try {
             $phpDocNode = DocblockExtractor::parseDocString($docText);
 
-            return FunctionContractInjector::mergeDocblockAliases($phpDocNode, [], $this->currentFile, $namespace);
+            return FunctionContractInjector::mergeDocblockAliases(
+                $phpDocNode,
+                [],
+                $this->currentFile,
+                $namespace,
+                $this->localClassAliases,
+                $this->localFunctionDocs,
+                $this->localMethodDocs
+            );
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
 
@@ -1432,7 +1440,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $phpDocNode,
                 $baseAliases,
                 $this->currentFile,
-                $this->currentNamespace
+                $this->currentNamespace,
+                $this->localClassAliases,
+                $this->localFunctionDocs,
+                $this->localMethodDocs
             );
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
@@ -1963,6 +1974,13 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         $filePath = self::findClassFileWithoutAutoload($fqcn, $currentFile, $currentNamespace);
+        if ($filePath === null && $currentFile !== '' && is_file($currentFile)) {
+            $shortName = ($pos = strrpos($fqcn, '\\')) !== false ? substr($fqcn, $pos + 1) : $fqcn;
+            $currentSource = self::readFileSourceSafely($currentFile);
+            if ($currentSource !== false && str_contains($currentSource, $shortName)) {
+                $filePath = $currentFile;
+            }
+        }
         if ($filePath === null) {
             return self::$astClassAliasesCache[$fqcn] = [];
         }
