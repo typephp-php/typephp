@@ -2401,38 +2401,86 @@ final class FunctionContractInjector
         );
 
         $preEvalHoistedValue = null;
+        $postCheckKeyTracker = null;
 
         if ($needsGenKeyTracker) {
             if ($n->key !== null) {
                 $keyTemp = new Node\Expr\Variable('__typephpYldKey' . $yieldKeyIndex);
-                $trackCall = new Node\Expr\FuncCall(
-                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::trackYieldKey'),
-                    [
-                        new Node\Arg($n->key),
-                        new Node\Arg(new Node\Expr\Variable('__typephpGenKey')),
-                    ]
-                );
-                $keyAssign = new Node\Expr\Assign($keyTemp, $trackCall);
+                $keyAssign = new Node\Expr\Assign($keyTemp, $n->key);
                 $keyAssign->setAttribute('typephp_needs_parens', true);
                 $n->key = $keyAssign;
                 $checkKeyExpr = clone $keyTemp;
-            } else {
-                $checkKeyExpr = new Node\Expr\PreInc(new Node\Expr\Variable('__typephpGenKey'));
+
+                $trackCall = new Node\Expr\FuncCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::trackYieldKey'),
+                    [
+                        new Node\Arg(clone $keyTemp),
+                        new Node\Arg(new Node\Expr\Variable('__typephpGenKey')),
+                    ]
+                );
+
                 if (! $wrapYield) {
                     $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
-                    $incFirst = new Node\Expr\Ternary(clone $checkKeyExpr, $falseNode, clone $falseNode);
-                    $n->value = new Node\Expr\Ternary(
-                        $incFirst,
-                        new Node\Expr\ConstFetch(new Node\Name('null')),
-                        $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))
-                    );
-                } elseif (self::exprContainsYield($n->value)) {
-                    $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                    $trackStep = new Node\Expr\Ternary($trackCall, $falseNode, clone $falseNode);
+                    $origVal = $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'));
+
+                    if ($n->value !== null && ! self::isTrivialPureReturnExpr($n->value)) {
+                        $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                        $evalValFirst = new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $origVal), clone $falseNode, clone $falseNode);
+                        $n->value = new Node\Expr\Ternary(
+                            new Node\Expr\BinaryOp\BooleanOr($evalValFirst, $trackStep),
+                            new Node\Expr\ConstFetch(new Node\Name('null')),
+                            clone $valTemp
+                        );
+                    } else {
+                        $n->value = new Node\Expr\Ternary(
+                            $trackStep,
+                            new Node\Expr\ConstFetch(new Node\Name('null')),
+                            $origVal
+                        );
+                    }
+                } else {
+                    $postCheckKeyTracker = $trackCall;
+                }
+            } else {
+                $preIncKey = new Node\Expr\PreInc(new Node\Expr\Variable('__typephpGenKey'));
+
+                if (! $wrapYield) {
                     $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
-                    $preEvalHoistedValue = [
-                        new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))), $falseNode, clone $falseNode),
-                        clone $valTemp,
-                    ];
+                    $incStep = new Node\Expr\Ternary($preIncKey, $falseNode, clone $falseNode);
+                    $origVal = $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'));
+
+                    if ($n->value !== null && ! self::isTrivialPureReturnExpr($n->value)) {
+                        $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                        $evalValFirst = new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $origVal), clone $falseNode, clone $falseNode);
+                        $n->value = new Node\Expr\Ternary(
+                            new Node\Expr\BinaryOp\BooleanOr($evalValFirst, $incStep),
+                            new Node\Expr\ConstFetch(new Node\Name('null')),
+                            clone $valTemp
+                        );
+                    } else {
+                        $n->value = new Node\Expr\Ternary(
+                            $incStep,
+                            new Node\Expr\ConstFetch(new Node\Name('null')),
+                            $origVal
+                        );
+                    }
+                    $checkKeyExpr = new Node\Scalar\LNumber(0);
+                } else {
+                    $checkKeyExpr = new Node\Expr\BinaryOp\Plus(
+                        new Node\Expr\Variable('__typephpGenKey'),
+                        new Node\Scalar\LNumber(1)
+                    );
+                    $postCheckKeyTracker = $preIncKey;
+
+                    if ($n->value !== null && ! self::isTrivialPureReturnExpr($n->value)) {
+                        $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                        $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                        $preEvalHoistedValue = [
+                            new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $n->value), $falseNode, clone $falseNode),
+                            clone $valTemp,
+                        ];
+                    }
                 }
             }
         } elseif ($n->key !== null) {
@@ -2465,13 +2513,23 @@ final class FunctionContractInjector
                 ]
             );
 
+            $yieldSuccessExpr = new Node\Expr\Variable('__typephpYld');
+            if ($postCheckKeyTracker !== null) {
+                $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                $yieldSuccessExpr = new Node\Expr\Ternary(
+                    new Node\Expr\Ternary($postCheckKeyTracker, $falseNode, clone $falseNode),
+                    new Node\Expr\ConstFetch(new Node\Name('null')),
+                    $yieldSuccessExpr
+                );
+            }
+
             $wrappedVal = new Node\Expr\Ternary(
                 new Node\Expr\Instanceof_(
                     new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
                     new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
                 ),
                 self::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
-                new Node\Expr\Variable('__typephpYld')
+                $yieldSuccessExpr
             );
 
             $n->value = $preEvalHoistedValue !== null
