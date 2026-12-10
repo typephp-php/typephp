@@ -26,6 +26,7 @@ use ReflectionClass;
 use Throwable;
 use Traversable;
 use TypePHP\Internal\Diagnostic\DebugLog;
+use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Resolver\HierarchyResolver;
@@ -72,6 +73,19 @@ final class ConditionalChecker
     {
         while ($node instanceof NullableTypeNode || $node instanceof ArrayTypeNode) {
             $node = $node->type;
+        }
+
+        if ($node instanceof BoundedAliasTypeNode) {
+            if (self::containsConditional($node->inner)) {
+                return true;
+            }
+            foreach ($node->constraints as $constraint) {
+                if (self::containsConditional($constraint['arg']) || self::containsConditional($constraint['bound'])) {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         if ($node instanceof ConditionalTypeNode || $node instanceof ConditionalTypeForParameterNode) {
@@ -167,6 +181,21 @@ final class ConditionalChecker
 
         if ($typeNode instanceof ConditionalTypeNode) {
             return self::resolveTemplateConditional($typeNode, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
+        }
+
+        if ($typeNode instanceof BoundedAliasTypeNode) {
+            $resolvedInner = self::resolve($typeNode->inner, $vars, $boundTemplates, $registry, $function, $deferredTemplates);
+            $resolvedConstraints = [];
+            foreach ($typeNode->constraints as $constraint) {
+                $resolvedConstraints[] = [
+                    'alias' => $constraint['alias'],
+                    'template' => $constraint['template'],
+                    'arg' => self::resolve($constraint['arg'], $vars, $boundTemplates, $registry, $function, $deferredTemplates),
+                    'bound' => self::resolve($constraint['bound'], $vars, $boundTemplates, $registry, $function, $deferredTemplates),
+                ];
+            }
+
+            return (new BoundedAliasTypeNode($resolvedInner, $resolvedConstraints))->evaluateConstraints();
         }
 
         if (! self::containsConditional($typeNode)) {

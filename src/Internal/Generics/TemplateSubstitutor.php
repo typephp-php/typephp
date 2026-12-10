@@ -28,7 +28,9 @@ use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use TypePHP\Internal\Diagnostic\DebugLog;
+use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
 
@@ -161,6 +163,26 @@ final class TemplateSubstitutor
         array $visited,
         array &$recursiveMemo
     ): TypeNode {
+        if ($node instanceof InvalidGenericAliasBoundTypeNode) {
+            return $node;
+        }
+
+        if ($node instanceof BoundedAliasTypeNode) {
+            $subInner = self::substituteNode($node->inner, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
+            $subConstraints = [];
+
+            foreach ($node->constraints as $constraint) {
+                $subConstraints[] = [
+                    'alias' => $constraint['alias'],
+                    'template' => $constraint['template'],
+                    'arg' => self::substituteNode($constraint['arg'], $boundTemplates, $declaredTemplates, $visited, $recursiveMemo),
+                    'bound' => self::substituteNode($constraint['bound'], $boundTemplates, $declaredTemplates, $visited, $recursiveMemo),
+                ];
+            }
+
+            return (new BoundedAliasTypeNode($subInner, $subConstraints))->evaluateConstraints();
+        }
+
         if ($node instanceof IdentifierTypeNode) {
             return self::substituteIdentifier($node, $boundTemplates, $declaredTemplates, $visited, $recursiveMemo);
         }

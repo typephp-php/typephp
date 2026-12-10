@@ -23,6 +23,8 @@ use TypePHP\Internal\Checker\ConditionalChecker;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
@@ -51,6 +53,7 @@ final class GenericValidator implements TypeValidatorInterface
     private const KIND_NEW_OBJECT = 13;
     private const KIND_CLASS_STRING_MAP = 14;
     private const KIND_DEPENDENT_ARRAY = 15;
+    private const KIND_BOUND_VIOLATION = 16;
 
     private const BUILTIN_GENERICS = [
         'int' => true,
@@ -133,6 +136,13 @@ final class GenericValidator implements TypeValidatorInterface
         }
 
         $kind = $compiled[0];
+
+        if ($kind === self::KIND_BOUND_VIOLATION) {
+            /** @var InvalidGenericAliasBoundTypeNode $violation */
+            $violation = $compiled[1];
+
+            return $violation->createError($context);
+        }
 
         if (TemplateManager::$forceInvariantBinding && $kind !== self::KIND_OBJECT_GENERIC && $kind !== self::KIND_NEW_OBJECT) {
             TemplateManager::$forceInvariantBinding = false;
@@ -334,6 +344,11 @@ final class GenericValidator implements TypeValidatorInterface
      */
     private function compileGeneric(GenericTypeNode $node): array
     {
+        $violation = DocblockParser::findBoundViolation($node);
+        if ($violation !== null) {
+            return [self::KIND_BOUND_VIOLATION, $violation];
+        }
+
         $typeName = $node->type instanceof IdentifierTypeNode
             ? $node->type->name
             : (string) $node->type;

@@ -28,10 +28,12 @@ use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use PHPStan\PhpDocParser\Parser\TokenIterator;
 use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
 use TypePHP\Internal\Diagnostic\DebugLog;
+use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Docblock\GenericTypeAlias;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 use TypePHP\Internal\Io\CacheManager;
 use TypePHP\Internal\Io\StreamWrapper;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
@@ -4248,6 +4250,10 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private static function containsRecursivePlaceholder(TypeNode $node): bool
     {
+        if ($node instanceof InvalidGenericAliasBoundTypeNode || $node instanceof BoundedAliasTypeNode) {
+            return true;
+        }
+
         if ($node instanceof IdentifierTypeNode) {
             return $node->getAttribute('typephp_recursive_alias') !== null
                 || $node->getAttribute('typephp_recursive_alias_name') !== null;

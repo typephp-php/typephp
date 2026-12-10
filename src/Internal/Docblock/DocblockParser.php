@@ -207,6 +207,93 @@ final class DocblockParser
     }
 
     /**
+     * Recursively locates any proven InvalidGenericAliasBoundTypeNode inside a PHPDoc AST node.
+     */
+    public static function findBoundViolation(\PHPStan\PhpDocParser\Ast\Node $node): ?InvalidGenericAliasBoundTypeNode
+    {
+        if ($node instanceof IdentifierTypeNode || $node instanceof \PHPStan\PhpDocParser\Ast\Type\ConstTypeNode) {
+            return null;
+        }
+
+        if ($node instanceof InvalidGenericAliasBoundTypeNode) {
+            return $node;
+        }
+
+        if ($node instanceof BoundedAliasTypeNode) {
+            return self::findBoundViolation($node->inner);
+        }
+
+        if ($node instanceof NullableTypeNode || $node instanceof ArrayTypeNode) {
+            return self::findBoundViolation($node->type);
+        }
+
+        if ($node instanceof TemplateDeclarationTypeNode) {
+            return self::findBoundViolation($node->bound);
+        }
+
+        if ($node instanceof GenericTypeNode) {
+            foreach ($node->genericTypes as $gt) {
+                $found = self::findBoundViolation($gt);
+                if ($found !== null) {
+                    return $found;
+                }
+            }
+
+            return null;
+        }
+
+        if ($node instanceof UnionTypeNode || $node instanceof IntersectionTypeNode) {
+            foreach ($node->types as $member) {
+                $found = self::findBoundViolation($member);
+                if ($found !== null) {
+                    return $found;
+                }
+            }
+
+            return null;
+        }
+
+        if ($node instanceof ArrayShapeNode) {
+            foreach ($node->items as $item) {
+                $found = self::findBoundViolation($item->valueType);
+                if ($found !== null) {
+                    return $found;
+                }
+            }
+
+            if ($node->unsealedType !== null) {
+                if ($node->unsealedType->keyType !== null) {
+                    $found = self::findBoundViolation($node->unsealedType->keyType);
+                    if ($found !== null) {
+                        return $found;
+                    }
+                }
+
+                return self::findBoundViolation($node->unsealedType->valueType);
+            }
+
+            return null;
+        }
+
+        if ($node instanceof ObjectShapeNode) {
+            foreach ($node->items as $item) {
+                $found = self::findBoundViolation($item->valueType);
+                if ($found !== null) {
+                    return $found;
+                }
+            }
+
+            return null;
+        }
+
+        if ($node instanceof OffsetAccessTypeNode) {
+            return self::findBoundViolation($node->type) ?? self::findBoundViolation($node->offset);
+        }
+
+        return null;
+    }
+
+    /**
      * Checks recursively whether an AST TypeNode references any declared generic templates.
      *
      * @param array<string, mixed> $templateNames
@@ -219,6 +306,22 @@ final class DocblockParser
 
         while ($node instanceof ArrayTypeNode || $node instanceof NullableTypeNode) {
             $node = $node->type;
+        }
+
+        if ($node instanceof BoundedAliasTypeNode) {
+            if (self::typeReferencesTemplate($node->inner, $templateNames)) {
+                return true;
+            }
+            foreach ($node->constraints as $constraint) {
+                if (
+                    self::typeReferencesTemplate($constraint['arg'], $templateNames)
+                    || self::typeReferencesTemplate($constraint['bound'], $templateNames)
+                ) {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         if ($node instanceof IdentifierTypeNode) {
@@ -1168,7 +1271,11 @@ final class DocblockParser
         $paramsAreDynamic = false;
         foreach ($types as $tNode) {
             $tStr = (string) $tNode;
-            if (str_contains($tStr, 'static') || str_contains($tStr, '$this')) {
+            if (
+                str_contains($tStr, 'static')
+                || str_contains($tStr, '$this')
+                || ($tNode instanceof BoundedAliasTypeNode && $tNode->hasDynamicConstraint())
+            ) {
                 $paramsAreDynamic = true;
 
                 break;
@@ -1177,7 +1284,11 @@ final class DocblockParser
         if (! $paramsAreDynamic) {
             foreach ($paramOuts as $tNode) {
                 $tStr = (string) $tNode;
-                if (str_contains($tStr, 'static') || str_contains($tStr, '$this')) {
+                if (
+                    str_contains($tStr, 'static')
+                    || str_contains($tStr, '$this')
+                    || ($tNode instanceof BoundedAliasTypeNode && $tNode->hasDynamicConstraint())
+                ) {
                     $paramsAreDynamic = true;
 
                     break;
@@ -1201,7 +1312,10 @@ final class DocblockParser
             $retStr = (string) $returnType;
             $returnIsThis = ($returnType instanceof \PHPStan\PhpDocParser\Ast\Type\ThisTypeNode)
                 || ($returnType instanceof IdentifierTypeNode && strtolower($returnType->name) === '$this');
-            $returnIsDynamic = $returnIsThis || str_contains($retStr, 'static') || str_contains($retStr, '$this');
+            $returnIsDynamic = $returnIsThis
+                || str_contains($retStr, 'static')
+                || str_contains($retStr, '$this')
+                || ($returnType instanceof BoundedAliasTypeNode && $returnType->hasDynamicConstraint());
         }
 
         /** @var array<string, true> $nativeArrayParams */
@@ -2068,8 +2182,12 @@ final class DocblockParser
      */
     private static function typeContainsNull(TypeNode $node): bool
     {
+        if (self::findBoundViolation($node) !== null || $node instanceof BoundedAliasTypeNode) {
+            return false;
+        }
+
         if ($node instanceof NullableTypeNode) {
-            return true;
+            return ! ($node->type instanceof BoundedAliasTypeNode) && self::findBoundViolation($node->type) === null;
         }
 
         if ($node instanceof IdentifierTypeNode && (\in_array(strtolower($node->name), ['null', 'mixed'], true))) {
@@ -2077,6 +2195,11 @@ final class DocblockParser
         }
 
         if ($node instanceof UnionTypeNode) {
+            foreach ($node->types as $t) {
+                if ($t instanceof BoundedAliasTypeNode) {
+                    return false;
+                }
+            }
             foreach ($node->types as $t) {
                 if (self::typeContainsNull($t)) {
                     return true;
@@ -2125,6 +2248,16 @@ final class DocblockParser
     public static function bindRecursiveAliases(TypeNode $node, array $aliases): TypeNode
     {
         if ($aliases === []) {
+            return $node;
+        }
+
+        if ($node instanceof BoundedAliasTypeNode) {
+            self::bindRecursiveAliases($node->inner, $aliases);
+            foreach ($node->constraints as $constraint) {
+                self::bindRecursiveAliases($constraint['arg'], $aliases);
+                self::bindRecursiveAliases($constraint['bound'], $aliases);
+            }
+
             return $node;
         }
 
@@ -2241,6 +2374,23 @@ final class DocblockParser
         \ReflectionClass|\ReflectionFunction|\ReflectionMethod|null $resolverContext = null,
         array $genericDepth = []
     ): TypeNode {
+        if ($node instanceof BoundedAliasTypeNode) {
+            $subInner = self::substituteAliasesInternal($node->inner, $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth);
+            $subConstraints = [];
+            foreach ($node->constraints as $constraint) {
+                $subConstraints[] = [
+                    'alias' => $constraint['alias'],
+                    'template' => $constraint['template'],
+                    'arg' => self::substituteAliasesInternal($constraint['arg'], $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
+                    'bound' => self::substituteAliasesInternal($constraint['bound'], $aliases, $visited, $hasRecursivePlaceholder, $resolverContext, $genericDepth),
+                ];
+            }
+
+            $rebuilt = new BoundedAliasTypeNode($subInner, $subConstraints);
+
+            return $resolverContext !== null ? $rebuilt->evaluateConstraints() : $rebuilt;
+        }
+
         if ($node instanceof IdentifierTypeNode) {
             if (! isset($aliases[$node->name])) {
                 return $node;
@@ -2529,20 +2679,44 @@ final class DocblockParser
 
         /** @var array<string, TypeNode> $bindings */
         $bindings = [];
+        /** @var list<array{alias: string, template: string, arg: TypeNode, bound: TypeNode}> $deferredConstraints */
+        $deferredConstraints = [];
+        $boundViolation = null;
+
         foreach ($alias->templateTypes as $idx => $templateTag) {
             $tName = $templateTag->name;
-            if (isset($args[$idx])) {
+            $hasExplicitArg = isset($args[$idx]);
+
+            if ($hasExplicitArg) {
                 $argNode = $args[$idx];
-                if ($templateTag->bound !== null) {
-                    $argNode = self::applyGenericAliasBound($argNode, $templateTag->bound, $bindings, $resolverContext);
-                }
-                $bindings[$tName] = $argNode;
             } else {
                 $fallback = $templateTag->default ?? $templateTag->bound ?? new IdentifierTypeNode('mixed');
-                $bindings[$tName] = $bindings !== []
+                $argNode = $bindings !== []
                     ? TemplateSubstitutor::substitute($fallback, $bindings)
                     : $fallback;
             }
+
+            if ($templateTag->bound !== null && $boundViolation === null && ($hasExplicitArg || $templateTag->default !== null)) {
+                $boundCheck = self::checkGenericAliasBound(
+                    $canonicalName,
+                    $tName,
+                    $argNode,
+                    $templateTag->bound,
+                    $bindings,
+                    $resolverContext
+                );
+                if ($boundCheck instanceof InvalidGenericAliasBoundTypeNode) {
+                    $boundViolation = $boundCheck;
+                } elseif ($boundCheck !== null) {
+                    $deferredConstraints[] = $boundCheck;
+                }
+            }
+
+            $bindings[$tName] = $argNode;
+        }
+
+        if ($boundViolation !== null) {
+            return $boundViolation;
         }
 
         $argKeyParts = [];
@@ -2600,28 +2774,41 @@ final class DocblockParser
             $hasRecursivePlaceholder = true;
         }
 
+        if ($deferredConstraints !== []) {
+            if ($expanded instanceof BoundedAliasTypeNode) {
+                return new BoundedAliasTypeNode($expanded->inner, [...$deferredConstraints, ...$expanded->constraints]);
+            }
+
+            return new BoundedAliasTypeNode($expanded, $deferredConstraints);
+        }
+
         return $expanded;
     }
 
     /**
-     * Enforces upper bounds (`of`) on concrete generic alias arguments while preserving
-     * unresolved outer @template parameters for runtime inference.
+     * Checks an upper bound (`of`) on a generic type alias argument.
+     * Returns null when satisfied, InvalidGenericAliasBoundTypeNode when violated by concrete types,
+     * or a deferred constraint array when either side is not yet concrete (e.g. outer @template or AST time).
      *
      * @param array<string, TypeNode> $bindings
      * @param \ReflectionClass<object>|\ReflectionFunction|\ReflectionMethod|null $resolverContext
+     *
+     * @return InvalidGenericAliasBoundTypeNode|array{alias: string, template: string, arg: TypeNode, bound: TypeNode}|null
      */
-    private static function applyGenericAliasBound(
+    private static function checkGenericAliasBound(
+        string $aliasName,
+        string $templateName,
         TypeNode $argNode,
         TypeNode $rawBound,
         array $bindings,
         \ReflectionClass|\ReflectionFunction|\ReflectionMethod|null $resolverContext
-    ): TypeNode {
+    ): InvalidGenericAliasBoundTypeNode|array|null {
         $bound = $bindings !== []
             ? TemplateSubstitutor::substitute($rawBound, $bindings)
             : $rawBound;
 
         if ($bound instanceof IdentifierTypeNode && strtolower($bound->name) === 'mixed') {
-            return $argNode;
+            return null;
         }
 
         if ($resolverContext !== null) {
@@ -2632,19 +2819,29 @@ final class DocblockParser
         }
 
         if (! self::isConcreteTypeForBoundCheck($checkArg) || ! self::isConcreteTypeForBoundCheck($bound)) {
-            return $argNode;
+            return [
+                'alias' => $aliasName,
+                'template' => $templateName,
+                'arg' => $checkArg,
+                'bound' => $bound,
+            ];
         }
 
         if (TemplateManager::checkVariance($checkArg, $bound, GenericTypeNode::VARIANCE_COVARIANT)) {
-            return $argNode;
+            return null;
         }
 
-        return new IntersectionTypeNode([$bound, $checkArg]);
+        return new InvalidGenericAliasBoundTypeNode($aliasName, $templateName, $checkArg, $bound);
     }
 
-    private static function isConcreteTypeForBoundCheck(TypeNode $node): bool
+    public static function isConcreteTypeForBoundCheck(TypeNode $node): bool
     {
         if ($node instanceof IdentifierTypeNode) {
+            $lower = strtolower($node->name);
+            if ($lower === 'self' || $lower === 'static' || $lower === 'parent' || $lower === '$this') {
+                return false;
+            }
+
             if (SpecialTypeResolver::isBuiltInTypeKeyword($node->name)) {
                 return true;
             }
@@ -2959,7 +3156,11 @@ final class DocblockParser
         $paramsAreDynamic = false;
         foreach ($types as $tNode) {
             $tStr = (string) $tNode;
-            if (str_contains($tStr, 'static') || str_contains($tStr, '$this')) {
+            if (
+                str_contains($tStr, 'static')
+                || str_contains($tStr, '$this')
+                || ($tNode instanceof BoundedAliasTypeNode && $tNode->hasDynamicConstraint())
+            ) {
                 $paramsAreDynamic = true;
 
                 break;
@@ -2968,7 +3169,11 @@ final class DocblockParser
         if (! $paramsAreDynamic) {
             foreach ($paramOuts as $tNode) {
                 $tStr = (string) $tNode;
-                if (str_contains($tStr, 'static') || str_contains($tStr, '$this')) {
+                if (
+                    str_contains($tStr, 'static')
+                    || str_contains($tStr, '$this')
+                    || ($tNode instanceof BoundedAliasTypeNode && $tNode->hasDynamicConstraint())
+                ) {
                     $paramsAreDynamic = true;
 
                     break;
@@ -2985,7 +3190,10 @@ final class DocblockParser
             $retStr = (string) $returnType;
             $returnIsThis = ($returnType instanceof \PHPStan\PhpDocParser\Ast\Type\ThisTypeNode)
                 || ($returnType instanceof IdentifierTypeNode && strtolower($returnType->name) === '$this');
-            $returnIsDynamic = $returnIsThis || str_contains($retStr, 'static') || str_contains($retStr, '$this');
+            $returnIsDynamic = $returnIsThis
+                || str_contains($retStr, 'static')
+                || str_contains($retStr, '$this')
+                || ($returnType instanceof BoundedAliasTypeNode && $returnType->hasDynamicConstraint());
         }
 
         $flags = self::computeContractFlags(

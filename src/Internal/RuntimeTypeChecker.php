@@ -2546,6 +2546,11 @@ final class RuntimeTypeChecker
         $items = [];
         foreach ($types as $paramName => $typeNode) {
             $isSensitive = $sensitiveParams[$paramName] ?? false;
+            if (DocblockParser::findBoundViolation($typeNode) !== null) {
+                $items[] = [$paramName, self::PARAM_CHECK_FALLBACK, $typeNode, $isSensitive, null, false, isset($byRefInvariantParams[$paramName])];
+
+                continue;
+            }
             $checkKind = self::PARAM_CHECK_FALLBACK;
             $extra = null;
             $allowsNull = false;
@@ -3494,6 +3499,10 @@ final class RuntimeTypeChecker
      */
     private static function compileSimpleReturnOp(TypeNode $resolvedType): array
     {
+        if (DocblockParser::findBoundViolation($resolvedType) !== null) {
+            return [self::PARAM_CHECK_FALLBACK, null];
+        }
+
         $isNullable = false;
         $inner = $resolvedType;
 

@@ -11,6 +11,7 @@ use Traversable;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Generics\TemplateManager;
 
 /**
@@ -44,6 +45,11 @@ final class ArrayValidator implements TypeValidatorInterface
          * @var ArrayTypeNode
          */
         $arrayNode = $node;
+
+        $violation = DocblockParser::findBoundViolation($arrayNode->type);
+        if ($violation !== null) {
+            return $violation->createError($context);
+        }
 
         if (\is_array($value)) {
             return CollectionElementValidator::validateElements(

@@ -22,6 +22,8 @@ use PHPStan\PhpDocParser\Ast\Type\OffsetAccessTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
+use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 
 /**
  * Enforces LSP safety rules and runtime state invariants to determine
@@ -176,6 +178,10 @@ final class EliminationSafetyPolicy
     {
         while ($typeNode instanceof NullableTypeNode || $typeNode instanceof ArrayTypeNode) {
             $typeNode = $typeNode->type;
+        }
+
+        if ($typeNode instanceof InvalidGenericAliasBoundTypeNode || $typeNode instanceof BoundedAliasTypeNode) {
+            return true;
         }
 
         if ($typeNode instanceof TemplateDeclarationTypeNode) {

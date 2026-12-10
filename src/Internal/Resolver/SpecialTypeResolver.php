@@ -31,6 +31,8 @@ use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 use TypePHP\Internal\Util\ClassNameValidator;
 
 /**
@@ -333,6 +335,26 @@ final class SpecialTypeResolver
         ?object $thisObj = null,
         array $ignoredTemplates = []
     ): TypeNode {
+        if ($node instanceof InvalidGenericAliasBoundTypeNode) {
+            return $node;
+        }
+
+        if ($node instanceof BoundedAliasTypeNode) {
+            $resolvedInner = self::resolveWithContext($node->inner, $ref, $declaringClass, $context, $thisObj, $ignoredTemplates);
+            $resolvedConstraints = [];
+
+            foreach ($node->constraints as $constraint) {
+                $resolvedConstraints[] = [
+                    'alias' => $constraint['alias'],
+                    'template' => $constraint['template'],
+                    'arg' => self::resolveWithContext($constraint['arg'], $ref, $declaringClass, $context, $thisObj, $ignoredTemplates),
+                    'bound' => self::resolveWithContext($constraint['bound'], $ref, $declaringClass, $context, $thisObj, $ignoredTemplates),
+                ];
+            }
+
+            return (new BoundedAliasTypeNode($resolvedInner, $resolvedConstraints))->evaluateConstraints();
+        }
+
         if ($node instanceof IdentifierTypeNode) {
             if ($node->getAttribute(self::RESOLVED_ATTRIBUTE) === true || isset($ignoredTemplates[$node->name])) {
                 return $node;
@@ -503,6 +525,28 @@ final class SpecialTypeResolver
         array $ignoredTemplates = []
     ): TypeNode {
         $file = str_replace('\\', '/', $file);
+
+        if ($node instanceof InvalidGenericAliasBoundTypeNode) {
+            return clone $node;
+        }
+
+        if ($node instanceof BoundedAliasTypeNode) {
+            $resolvedInner = self::resolveForFile($node->inner, $file, $namespace, $autoload, $ignoredTemplates);
+            $resolvedConstraints = [];
+
+            foreach ($node->constraints as $constraint) {
+                $resolvedConstraints[] = [
+                    'alias' => $constraint['alias'],
+                    'template' => $constraint['template'],
+                    'arg' => self::resolveForFile($constraint['arg'], $file, $namespace, $autoload, $ignoredTemplates),
+                    'bound' => self::resolveForFile($constraint['bound'], $file, $namespace, $autoload, $ignoredTemplates),
+                ];
+            }
+
+            $rebuilt = new BoundedAliasTypeNode($resolvedInner, $resolvedConstraints);
+
+            return $autoload ? $rebuilt->evaluateConstraints() : $rebuilt;
+        }
 
         if ($node instanceof ThisTypeNode) {
             return clone $node;

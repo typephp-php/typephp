@@ -20,6 +20,8 @@ use TypePHP\Internal\Checker\ConditionalChecker;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
@@ -89,7 +91,8 @@ final class ArrayShapeValidator implements TypeValidatorInterface
      *     items: list<array{0: string|int, 1: bool, 2: TypeNode, 3: int, 4: string|int|array<int|string, true>|null, 5: bool}>,
      *     knownKeys: array<string|int, true>,
      *     unsealedKeyType: ?TypeNode,
-     *     unsealedValueType: ?TypeNode
+     *     unsealedValueType: ?TypeNode,
+     *     boundViolation: ?InvalidGenericAliasBoundTypeNode
      * }>|null
      */
     private static ?WeakMap $compiledShapeCache = null;
@@ -110,10 +113,6 @@ final class ArrayShapeValidator implements TypeValidatorInterface
                 TemplateManager::$forceInvariantBinding = true;
             }
         }
-        if (! \is_array($value)) {
-            return ErrorFactory::createError($context . ' must be of type array, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
-        }
-
         /** @var ArrayShapeNode $shapeNode */
         $shapeNode = $node;
 
@@ -124,6 +123,14 @@ final class ArrayShapeValidator implements TypeValidatorInterface
         $compiled = self::$compiledShapeCache[$shapeNode] ?? null;
         if ($compiled === null) {
             self::$compiledShapeCache[$shapeNode] = $compiled = self::compileShape($shapeNode);
+        }
+
+        if ($compiled['boundViolation'] !== null) {
+            return $compiled['boundViolation']->createError($context);
+        }
+
+        if (! \is_array($value)) {
+            return ErrorFactory::createError($context . ' must be of type array, ' . TypeFormatter::formatGivenValue($value, $isSensitive) . ' given');
         }
 
         if ($compiled['isList'] && $value !== [] && ! array_is_list($value)) {
@@ -274,7 +281,8 @@ final class ArrayShapeValidator implements TypeValidatorInterface
      *     items: list<array{0: string|int, 1: bool, 2: TypeNode, 3: int, 4: string|int|array<int|string, true>|null, 5: bool}>,
      *     knownKeys: array<string|int, true>,
      *     unsealedKeyType: ?TypeNode,
-     *     unsealedValueType: ?TypeNode
+     *     unsealedValueType: ?TypeNode,
+     *     boundViolation: ?InvalidGenericAliasBoundTypeNode
      * }
      */
     private static function compileShape(ArrayShapeNode $shapeNode): array
@@ -310,6 +318,7 @@ final class ArrayShapeValidator implements TypeValidatorInterface
             'knownKeys' => $knownKeys,
             'unsealedKeyType' => $shapeNode->unsealedType?->keyType,
             'unsealedValueType' => $shapeNode->unsealedType?->valueType,
+            'boundViolation' => DocblockParser::findBoundViolation($shapeNode),
         ];
     }
 

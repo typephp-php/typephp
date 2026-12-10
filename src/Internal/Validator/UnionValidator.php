@@ -25,6 +25,8 @@ use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
 use WeakMap;
@@ -53,7 +55,8 @@ final class UnionValidator implements TypeValidatorInterface
      *     hasClassString: bool,
      *     stringLiterals: array<string, true>,
      *     intLiterals: array<int, true>,
-     *     classes: list<string>
+     *     classes: list<string>,
+     *     boundViolation: ?InvalidGenericAliasBoundTypeNode
      * }>|null
      */
     private static ?WeakMap $compiledUnionCache = null;
@@ -70,6 +73,10 @@ final class UnionValidator implements TypeValidatorInterface
 
         self::$compiledUnionCache ??= new WeakMap();
         $compiled = self::$compiledUnionCache[$unionNode] ??= self::compileUnion($unionNode);
+
+        if ($compiled['boundViolation'] !== null) {
+            return $compiled['boundViolation']->createError($context);
+        }
 
         if ($compiled['hasMixed']) {
             return null;
@@ -504,7 +511,8 @@ final class UnionValidator implements TypeValidatorInterface
      *     hasClassString: bool,
      *     stringLiterals: array<string, true>,
      *     intLiterals: array<int, true>,
-     *     classes: list<string>
+     *     classes: list<string>,
+     *     boundViolation: ?InvalidGenericAliasBoundTypeNode
      * }
      */
     private static function compileUnion(UnionTypeNode $unionNode): array
@@ -629,6 +637,7 @@ final class UnionValidator implements TypeValidatorInterface
             'stringLiterals' => $stringLiterals,
             'intLiterals' => $intLiterals,
             'classes' => $classes,
+            'boundViolation' => DocblockParser::findBoundViolation($unionNode),
         ];
     }
 }
