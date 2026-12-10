@@ -132,12 +132,30 @@ final class ContractVisitor extends NodeVisitorAbstract
      */
     private static array $astAliasCacheDeps = [];
 
+    /**
+     * Tracks source files and their mtimes for each entry in $astFunctionAliasesCache:
+     * [$fqfn] => array<string, int> (filePath => mtime)
+     *
+     * @var array<string, array<string, int>>
+     */
+    private static array $astFunctionAliasCacheDeps = [];
+
+    /**
+     * Tracks source files and their mtimes for each entry in $astMethodAliasesCache:
+     * [$classMethodKey] => array<string, int> (filePath => mtime)
+     *
+     * @var array<string, array<string, int>>
+     */
+    private static array $astMethodAliasCacheDeps = [];
+
     public static function reset(): void
     {
         self::$astClassAliasesCache = [];
         self::$astFunctionAliasesCache = [];
         self::$astMethodAliasesCache = [];
         self::$astAliasCacheDeps = [];
+        self::$astFunctionAliasCacheDeps = [];
+        self::$astMethodAliasCacheDeps = [];
     }
 
     /**
@@ -262,7 +280,6 @@ final class ContractVisitor extends NodeVisitorAbstract
                 if ($doc !== null && (str_contains($doc->getText(), '-type') || str_contains($doc->getText(), 'import-type'))) {
                     $fqfn = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
                     $this->localFunctionDocs[$fqfn] = ['doc' => $doc->getText(), 'ns' => $namespace];
-                    self::$astFunctionAliasesCache[$fqfn] = $this->extractDocAliasesInCurrentFile($doc->getText(), $namespace);
                 }
             } elseif (
                 (
@@ -284,30 +301,6 @@ final class ContractVisitor extends NodeVisitorAbstract
                     }
                 }
             }
-        }
-    }
-
-    /**
-     * @return array<string, TypeNode|GenericTypeAlias>
-     */
-    private function extractDocAliasesInCurrentFile(string $docText, string $namespace): array
-    {
-        try {
-            $phpDocNode = DocblockExtractor::parseDocString($docText);
-
-            return FunctionContractInjector::mergeDocblockAliases(
-                $phpDocNode,
-                [],
-                $this->currentFile,
-                $namespace,
-                $this->localClassAliases,
-                $this->localFunctionDocs,
-                $this->localMethodDocs
-            );
-        } catch (\Throwable $e) {
-            DebugLog::swallowed($e); // @codeCoverageIgnore
-
-            return [];
         }
     }
 
@@ -1353,13 +1346,18 @@ final class ContractVisitor extends NodeVisitorAbstract
         ) {
             $this->enterClassLike($node);
         } elseif ($node instanceof Node\Stmt\ClassMethod) {
-            $this->methodStack[] = ['name' => $node->name->toString(), 'isStatic' => $node->isStatic()];
+            $methodName = $node->name->toString();
+            $this->methodStack[] = ['name' => $methodName, 'isStatic' => $node->isStatic()];
             $this->thisAvailableStack[] = ! $node->isStatic();
-            $this->pushCallableAliasScope($node->getDocComment());
+            $className = $this->classStack !== [] ? (end($this->classStack)['name'] ?? null) : null;
+            $initialVisited = $className !== null ? ['method:' . strtolower($className . '::' . $methodName) => true] : [];
+            $this->pushCallableAliasScope($node->getDocComment(), $initialVisited);
         } elseif ($node instanceof Node\Stmt\Function_) {
-            $this->functionStack[] = $this->resolveQualifiedName($node->name) ?? '';
+            $fnName = $this->resolveQualifiedName($node->name) ?? '';
+            $this->functionStack[] = $fnName;
             $this->thisAvailableStack[] = false;
-            $this->pushCallableAliasScope($node->getDocComment());
+            $initialVisited = $fnName !== '' ? ['fn:' . strtolower($fnName) => true] : [];
+            $this->pushCallableAliasScope($node->getDocComment(), $initialVisited);
         } elseif ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             $this->thisAvailableStack[] = ! $node->static;
             $closureDoc = $node->getDocComment();
@@ -1425,7 +1423,10 @@ final class ContractVisitor extends NodeVisitorAbstract
         return [];
     }
 
-    private function pushCallableAliasScope(?\PhpParser\Comment\Doc $doc): void
+    /**
+     * @param array<string, true> $initialVisited
+     */
+    private function pushCallableAliasScope(?\PhpParser\Comment\Doc $doc, array $initialVisited = []): void
     {
         $baseAliases = $this->getActiveAliases();
         if ($doc === null || (! str_contains($doc->getText(), '-type') && ! str_contains($doc->getText(), 'import-type'))) {
@@ -1443,7 +1444,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $this->currentNamespace,
                 $this->localClassAliases,
                 $this->localFunctionDocs,
-                $this->localMethodDocs
+                $this->localMethodDocs,
+                $initialVisited
             );
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
@@ -1763,14 +1765,28 @@ final class ContractVisitor extends NodeVisitorAbstract
                 ? SpecialTypeResolver::resolveFunctionNameForFile($fnTarget, $this->currentFile, $this->currentNamespace)
                 : ($this->currentNamespace !== '' && ! str_starts_with($fnTarget, '\\') ? $this->currentNamespace . '\\' . $fnTarget : ltrim($fnTarget, '\\'));
 
-            return self::resolveFunctionAliasesNoAutoload($resolvedFn, $this->localFunctionDocs, $visited);
+            return self::resolveFunctionAliasesNoAutoload(
+                $resolvedFn,
+                $this->localFunctionDocs,
+                $visited,
+                $this->currentFile,
+                $this->currentNamespace
+            );
         }
 
         if (str_contains($rawFrom, DocblockNormalizer::METHOD_IMPORT_SEPARATOR)) {
             [$classPart, $methodName] = explode(DocblockNormalizer::METHOD_IMPORT_SEPARATOR, $rawFrom, 2);
             $sourceFqcn = $this->resolveClassNameFromNode(new Node\Name($classPart)) ?? $classPart;
 
-            return self::resolveMethodAliasesNoAutoload($sourceFqcn, $methodName, $this->localClassAliases, $this->localMethodDocs, $visited);
+            return self::resolveMethodAliasesNoAutoload(
+                $sourceFqcn,
+                $methodName,
+                $this->localClassAliases,
+                $this->localMethodDocs,
+                $visited,
+                $this->currentFile,
+                $this->currentNamespace
+            );
         }
 
         $sourceFqcn = $this->resolveClassNameFromNode(new Node\Name($rawFrom)) ?? $rawFrom;
@@ -1779,117 +1795,14 @@ final class ContractVisitor extends NodeVisitorAbstract
     }
 
     /**
-     * Resolves function-level aliases without triggering PHP autoloading.
-     *
-     * @param array<string, array{doc: string, ns: string}> $localFunctionDocs
-     * @param array<string, true> $visited
-     *
-     * @return array<string, TypeNode|GenericTypeAlias>
+     * @param array<string, int> $deps
      */
-    public static function resolveFunctionAliasesNoAutoload(
-        string $fqfn,
-        array $localFunctionDocs = [],
-        array $visited = []
-    ): array {
-        $fqfn = ltrim($fqfn, '\\');
-        if ($fqfn === '' || isset($visited['fn:' . strtolower($fqfn)])) {
-            return [];
-        }
-
-        if (isset(self::$astFunctionAliasesCache[$fqfn])) {
-            return self::$astFunctionAliasesCache[$fqfn];
-        }
-
-        $visited['fn:' . strtolower($fqfn)] = true;
-
-        if (isset($localFunctionDocs[$fqfn])) {
-            try {
-                $phpDocNode = DocblockExtractor::parseDocString($localFunctionDocs[$fqfn]['doc']);
-
-                return self::$astFunctionAliasesCache[$fqfn] = FunctionContractInjector::mergeDocblockAliases(
-                    $phpDocNode,
-                    [],
-                    '',
-                    $localFunctionDocs[$fqfn]['ns']
-                );
-            } catch (\Throwable $e) {
-                DebugLog::swallowed($e); // @codeCoverageIgnore
-            }
-        }
-
-        if (\function_exists($fqfn) || StubManager::hasFunctionStub($fqfn)) {
-            return self::$astFunctionAliasesCache[$fqfn] = DocblockParser::parse($fqfn)['aliases'];
-        }
-
-        return [];
-    }
-
-    /**
-     * Resolves method-level aliases without triggering PHP autoloading.
-     *
-     * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
-     * @param array<string, array<string, array{doc: string, ns: string}>> $localMethodDocs
-     * @param array<string, true> $visited
-     *
-     * @return array<string, TypeNode|GenericTypeAlias>
-     */
-    public static function resolveMethodAliasesNoAutoload(
-        string $fqcn,
-        string $methodName,
-        array $localClassAliases = [],
-        array $localMethodDocs = [],
-        array $visited = []
-    ): array {
-        $fqcn = ltrim($fqcn, '\\');
-        $key = $fqcn . '::' . $methodName;
-        if ($fqcn === '' || $methodName === '' || isset($visited['method:' . strtolower($key)])) {
-            return [];
-        }
-
-        if (isset(self::$astMethodAliasesCache[$key])) {
-            return self::$astMethodAliasesCache[$key];
-        }
-
-        $visited['method:' . strtolower($key)] = true;
-
-        $baseClassAliases = self::resolveClassAliasesNoAutoload($fqcn, $localClassAliases, $visited);
-
-        if (isset($localMethodDocs[$fqcn][$methodName])) {
-            try {
-                $phpDocNode = DocblockExtractor::parseDocString($localMethodDocs[$fqcn][$methodName]['doc']);
-
-                return self::$astMethodAliasesCache[$key] = FunctionContractInjector::mergeDocblockAliases(
-                    $phpDocNode,
-                    $baseClassAliases,
-                    '',
-                    $localMethodDocs[$fqcn][$methodName]['ns']
-                );
-            } catch (\Throwable $e) {
-                DebugLog::swallowed($e); // @codeCoverageIgnore
-            }
-        }
-
-        if (
-            class_exists($fqcn, false)
-            || interface_exists($fqcn, false)
-            || trait_exists($fqcn, false)
-            || enum_exists($fqcn, false)
-        ) {
-            return self::$astMethodAliasesCache[$key] = DocblockParser::parse($key)['aliases'];
-        }
-
-        return $baseClassAliases;
-    }
-
-    private static function isAstClassAliasCacheValid(string $fqcn): bool
+    private static function isAstDepMapValid(array $deps): bool
     {
-        if (! isset(self::$astAliasCacheDeps[$fqcn])) {
-            return true;
-        }
-
         $checkMtime = Config::isCacheCheckMtimeEnabled();
-        foreach (self::$astAliasCacheDeps[$fqcn] as $depFile => $recordedMtime) {
+        foreach ($deps as $depFile => $recordedMtime) {
             if ($checkMtime) {
+                clearstatcache(true, $depFile);
                 $mt = @filemtime($depFile);
                 if ($mt === false || $mt !== $recordedMtime) {
                     return false;
@@ -1899,6 +1812,340 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         return true;
+    }
+
+    private static function isAstClassAliasCacheValid(string $fqcn): bool
+    {
+        if (! isset(self::$astAliasCacheDeps[$fqcn])) {
+            return true;
+        }
+
+        return self::isAstDepMapValid(self::$astAliasCacheDeps[$fqcn]);
+    }
+
+    /**
+     * Resolves function-level aliases without triggering PHP autoloading,
+     * recording cross-file dependencies for cache invalidation.
+     *
+     * @param array<string, array{doc: string, ns: string}> $localFunctionDocs
+     * @param array<string, true> $visited
+     * @param array<string, int> $deps
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    public static function resolveFunctionAliasesNoAutoload(
+        string $fqfn,
+        array $localFunctionDocs = [],
+        array $visited = [],
+        string $currentFile = '',
+        ?string $currentNamespace = null,
+        array &$deps = []
+    ): array {
+        $fqfn = ltrim($fqfn, '\\');
+        if ($fqfn === '' || isset($visited['fn:' . strtolower($fqfn)])) {
+            return [];
+        }
+
+        if (isset($localFunctionDocs[$fqfn])) {
+            $visited['fn:' . strtolower($fqfn)] = true;
+
+            try {
+                $phpDocNode = DocblockExtractor::parseDocString($localFunctionDocs[$fqfn]['doc']);
+
+                return FunctionContractInjector::mergeDocblockAliases(
+                    $phpDocNode,
+                    [],
+                    $currentFile,
+                    $localFunctionDocs[$fqfn]['ns'],
+                    [],
+                    $localFunctionDocs,
+                    [],
+                    $visited
+                );
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+
+                return [];
+            }
+        }
+
+        if (isset(self::$astFunctionAliasesCache[$fqfn])) {
+            $cachedDeps = self::$astFunctionAliasCacheDeps[$fqfn] ?? [];
+            if (self::isAstDepMapValid($cachedDeps)) {
+                foreach ($cachedDeps as $depFile => $depMtime) {
+                    $deps[$depFile] = $depMtime;
+                }
+
+                return self::$astFunctionAliasesCache[$fqfn];
+            }
+            unset(self::$astFunctionAliasesCache[$fqfn], self::$astFunctionAliasCacheDeps[$fqfn]);
+        }
+
+        $visited['fn:' . strtolower($fqfn)] = true;
+        $fnDeps = [];
+
+        if (StubManager::hasFunctionStub($fqfn)) {
+            $stubDoc = StubManager::getFunctionDoc($fqfn);
+            if ($stubDoc !== null && (str_contains($stubDoc, '-type') || str_contains($stubDoc, 'import-type'))) {
+                try {
+                    $phpDocNode = DocblockExtractor::parseDocString($stubDoc);
+                    $aliases = [];
+                    self::collectRawAliasesFromAstDoc($phpDocNode, $aliases, '', '', [], [], $visited, $fnDeps);
+                    $aliases = self::finalizeAstAliases($aliases);
+                    self::$astFunctionAliasCacheDeps[$fqfn] = $fnDeps;
+                    foreach ($fnDeps as $depFile => $depMtime) {
+                        $deps[$depFile] = $depMtime;
+                    }
+
+                    return self::$astFunctionAliasesCache[$fqfn] = $aliases;
+                } catch (\Throwable $e) {
+                    DebugLog::swallowed($e); // @codeCoverageIgnore
+                }
+            }
+
+            self::$astFunctionAliasCacheDeps[$fqfn] = [];
+
+            return self::$astFunctionAliasesCache[$fqfn] = [];
+        }
+
+        if (\function_exists($fqfn)) {
+            try {
+                $refFunc = new \ReflectionFunction($fqfn);
+                $refFile = $refFunc->getFileName();
+
+                if ($refFile !== false && is_file($refFile)) {
+                    CacheManager::recordDependency($refFile);
+                    $mt = @filemtime($refFile);
+                    if ($mt !== false) {
+                        $fnDeps[$refFile] = $mt;
+                    }
+
+                    $source = self::readFileSourceSafely($refFile);
+                    if ($source !== false && (str_contains($source, '-type') || str_contains($source, 'import-type'))) {
+                        $stmts = StreamWrapper::getParser()->parse($source);
+                        if ($stmts !== null) {
+                            $aliases = self::extractTargetFunctionAliasesFromStmts($stmts, $fqfn, $refFile, $visited, $fnDeps);
+                            self::$astFunctionAliasCacheDeps[$fqfn] = $fnDeps;
+                            foreach ($fnDeps as $depFile => $depMtime) {
+                                $deps[$depFile] = $depMtime;
+                            }
+
+                            return self::$astFunctionAliasesCache[$fqfn] = $aliases;
+                        }
+                    }
+
+                    self::$astFunctionAliasCacheDeps[$fqfn] = $fnDeps;
+                    foreach ($fnDeps as $depFile => $depMtime) {
+                        $deps[$depFile] = $depMtime;
+                    }
+
+                    return self::$astFunctionAliasesCache[$fqfn] = [];
+                }
+
+                return self::$astFunctionAliasesCache[$fqfn] = DocblockParser::parse($fqfn)['aliases'];
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * Resolves method-level aliases without triggering PHP autoloading,
+     * reading unloaded class files via AST and recording cross-file dependencies.
+     *
+     * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
+     * @param array<string, array<string, array{doc: string, ns: string}>> $localMethodDocs
+     * @param array<string, true> $visited
+     * @param array<string, int> $deps
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    public static function resolveMethodAliasesNoAutoload(
+        string $fqcn,
+        string $methodName,
+        array $localClassAliases = [],
+        array $localMethodDocs = [],
+        array $visited = [],
+        string $currentFile = '',
+        ?string $currentNamespace = null,
+        array &$deps = []
+    ): array {
+        $fqcn = ltrim($fqcn, '\\');
+        $key = $fqcn . '::' . $methodName;
+        if ($fqcn === '' || $methodName === '' || isset($visited['method:' . strtolower($key)])) {
+            return [];
+        }
+
+        if (isset($localMethodDocs[$fqcn][$methodName])) {
+            $visited['method:' . strtolower($key)] = true;
+            $baseClassAliases = self::resolveClassAliasesNoAutoload($fqcn, $localClassAliases, $visited, $currentFile, $currentNamespace);
+
+            try {
+                $phpDocNode = DocblockExtractor::parseDocString($localMethodDocs[$fqcn][$methodName]['doc']);
+
+                return FunctionContractInjector::mergeDocblockAliases(
+                    $phpDocNode,
+                    $baseClassAliases,
+                    $currentFile,
+                    $localMethodDocs[$fqcn][$methodName]['ns'],
+                    $localClassAliases,
+                    [],
+                    $localMethodDocs,
+                    $visited
+                );
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+
+                return $baseClassAliases;
+            }
+        }
+
+        if (isset(self::$astMethodAliasesCache[$key])) {
+            $cachedDeps = self::$astMethodAliasCacheDeps[$key] ?? [];
+            if (self::isAstDepMapValid($cachedDeps)) {
+                foreach ($cachedDeps as $depFile => $depMtime) {
+                    $deps[$depFile] = $depMtime;
+                }
+
+                return self::$astMethodAliasesCache[$key];
+            }
+            unset(self::$astMethodAliasesCache[$key], self::$astMethodAliasCacheDeps[$key]);
+        }
+
+        $visited['method:' . strtolower($key)] = true;
+        $methodDeps = [];
+
+        $baseClassAliases = self::resolveClassAliasesNoAutoload($fqcn, $localClassAliases, $visited, $currentFile, $currentNamespace);
+        foreach (self::$astAliasCacheDeps[$fqcn] ?? [] as $depFile => $depMtime) {
+            $methodDeps[$depFile] = $depMtime;
+        }
+
+        $stubDoc = StubManager::getMethodDoc($fqcn, $methodName);
+        if ($stubDoc !== null) {
+            $aliases = $baseClassAliases;
+            if (str_contains($stubDoc, '-type') || str_contains($stubDoc, 'import-type')) {
+                try {
+                    $phpDocNode = DocblockExtractor::parseDocString($stubDoc);
+                    self::collectRawAliasesFromAstDoc($phpDocNode, $aliases, '', '', [], $localClassAliases, $visited, $methodDeps);
+                    $aliases = self::finalizeAstAliases($aliases);
+                } catch (\Throwable $e) {
+                    DebugLog::swallowed($e); // @codeCoverageIgnore
+                }
+            }
+            self::$astMethodAliasCacheDeps[$key] = $methodDeps;
+            foreach ($methodDeps as $depFile => $depMtime) {
+                $deps[$depFile] = $depMtime;
+            }
+
+            return self::$astMethodAliasesCache[$key] = $aliases;
+        }
+
+        $filePath = null;
+        if (
+            class_exists($fqcn, false)
+            || interface_exists($fqcn, false)
+            || trait_exists($fqcn, false)
+            || enum_exists($fqcn, false)
+        ) {
+            try {
+                /** @var class-string<object> $fqcn */
+                $refClass = new \ReflectionClass($fqcn);
+                $refFile = $refClass->getFileName();
+                if ($refFile !== false && is_file($refFile)) {
+                    $filePath = $refFile;
+                } else {
+                    $aliases = DocblockParser::parse($key)['aliases'];
+                    self::$astMethodAliasCacheDeps[$key] = $methodDeps;
+                    foreach ($methodDeps as $depFile => $depMtime) {
+                        $deps[$depFile] = $depMtime;
+                    }
+
+                    return self::$astMethodAliasesCache[$key] = $aliases;
+                }
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+        }
+
+        if ($filePath === null) {
+            $filePath = self::findClassFileWithoutAutoload($fqcn, $currentFile, $currentNamespace);
+            if ($filePath === null && $currentFile !== '' && is_file($currentFile)) {
+                $shortName = ($pos = strrpos($fqcn, '\\')) !== false ? substr($fqcn, $pos + 1) : $fqcn;
+                $currentSource = self::readFileSourceSafely($currentFile);
+                if ($currentSource !== false && str_contains($currentSource, $shortName)) {
+                    $filePath = $currentFile;
+                }
+            }
+        }
+
+        if ($filePath === null) {
+            self::$astMethodAliasCacheDeps[$key] = $methodDeps;
+            foreach ($methodDeps as $depFile => $depMtime) {
+                $deps[$depFile] = $depMtime;
+            }
+
+            return self::$astMethodAliasesCache[$key] = $baseClassAliases;
+        }
+
+        CacheManager::recordDependency($filePath);
+        $mt = @filemtime($filePath);
+        if ($mt !== false) {
+            $methodDeps[$filePath] = $mt;
+        }
+
+        $source = self::readFileSourceSafely($filePath);
+        if (
+            $source === false
+            || (
+                ! str_contains($source, '-type')
+                && ! str_contains($source, 'import-type')
+                && ! str_contains($source, 'extends')
+                && ! str_contains($source, 'implements')
+                && ! str_contains($source, 'use ')
+            )
+        ) {
+            self::$astMethodAliasCacheDeps[$key] = $methodDeps;
+            foreach ($methodDeps as $depFile => $depMtime) {
+                $deps[$depFile] = $depMtime;
+            }
+
+            return self::$astMethodAliasesCache[$key] = $baseClassAliases;
+        }
+
+        try {
+            $stmts = StreamWrapper::getParser()->parse($source);
+            if ($stmts === null) {
+                self::$astMethodAliasCacheDeps[$key] = $methodDeps;
+                foreach ($methodDeps as $depFile => $depMtime) {
+                    $deps[$depFile] = $depMtime;
+                }
+
+                return self::$astMethodAliasesCache[$key] = $baseClassAliases;
+            }
+
+            $aliases = self::extractTargetMethodAliasesFromStmts(
+                $stmts,
+                $fqcn,
+                $methodName,
+                $filePath,
+                $baseClassAliases,
+                $localClassAliases,
+                $visited,
+                $methodDeps
+            );
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+            $aliases = $baseClassAliases;
+        }
+
+        self::$astMethodAliasCacheDeps[$key] = $methodDeps;
+        foreach ($methodDeps as $depFile => $depMtime) {
+            $deps[$depFile] = $depMtime;
+        }
+
+        return self::$astMethodAliasesCache[$key] = $aliases;
     }
 
     /**
@@ -1944,6 +2191,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $refFile = $ref->getFileName();
                 if ($refFile !== false) {
                     CacheManager::recordDependency($refFile);
+                    $mt = @filemtime($refFile);
+                    if ($mt !== false) {
+                        self::$astAliasCacheDeps[$fqcn] = [$refFile => $mt];
+                    }
                 }
             } catch (\Throwable $e) {
                 DebugLog::swallowed($e); // @codeCoverageIgnore
@@ -2220,6 +2471,237 @@ final class ContractVisitor extends NodeVisitorAbstract
     }
 
     /**
+     * @param array<Node\Stmt> $stmts
+     * @param array<string, true> $visited
+     * @param array<string, int> $deps
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    private static function extractTargetFunctionAliasesFromStmts(
+        array $stmts,
+        string $targetFqfn,
+        string $filePath,
+        array $visited,
+        array &$deps = []
+    ): array {
+        $lowerTarget = strtolower($targetFqfn);
+
+        foreach ($stmts as $stmt) {
+            if ($stmt instanceof Node\Stmt\Namespace_) {
+                $ns = $stmt->name !== null ? $stmt->name->toString() : '';
+                $imports = self::collectNamespaceImports($stmt->stmts);
+                $found = self::scanFunctionsForAliases($stmt->stmts, $ns, $imports, $lowerTarget, $filePath, $visited, $deps);
+                if ($found !== null) {
+                    return $found;
+                }
+            }
+        }
+
+        $topImports = self::collectNamespaceImports($stmts);
+
+        return self::scanFunctionsForAliases($stmts, '', $topImports, $lowerTarget, $filePath, $visited, $deps) ?? [];
+    }
+
+    /**
+     * @param array<Node\Stmt> $stmts
+     * @param array<string, string> $imports
+     * @param array<string, true> $visited
+     * @param array<string, int> $deps
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>|null
+     */
+    private static function scanFunctionsForAliases(
+        array $stmts,
+        string $namespace,
+        array $imports,
+        string $lowerTargetFqfn,
+        string $filePath,
+        array $visited,
+        array &$deps = []
+    ): ?array {
+        foreach ($stmts as $stmt) {
+            if (! ($stmt instanceof Node\Stmt\Function_)) {
+                continue;
+            }
+
+            $fqfn = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
+            if (strtolower($fqfn) !== $lowerTargetFqfn) {
+                continue;
+            }
+
+            /** @var array<string, TypeNode|GenericTypeAlias> $aliases */
+            $aliases = [];
+            $doc = $stmt->getDocComment();
+            if ($doc !== null && (str_contains($doc->getText(), '-type') || str_contains($doc->getText(), 'import-type'))) {
+                try {
+                    $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
+                    self::collectRawAliasesFromAstDoc($phpDocNode, $aliases, $filePath, $namespace, $imports, [], $visited, $deps);
+                } catch (\Throwable $e) {
+                    DebugLog::swallowed($e); // @codeCoverageIgnore
+                }
+            }
+
+            return self::finalizeAstAliases($aliases, $filePath, $namespace);
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<Node\Stmt> $stmts
+     * @param array<string, TypeNode|GenericTypeAlias> $baseClassAliases
+     * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
+     * @param array<string, true> $visited
+     * @param array<string, int> $deps
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>
+     */
+    private static function extractTargetMethodAliasesFromStmts(
+        array $stmts,
+        string $targetFqcn,
+        string $targetMethod,
+        string $filePath,
+        array $baseClassAliases,
+        array $localClassAliases,
+        array $visited,
+        array &$deps = []
+    ): array {
+        foreach ($stmts as $stmt) {
+            if ($stmt instanceof Node\Stmt\Namespace_) {
+                $ns = $stmt->name !== null ? $stmt->name->toString() : '';
+                $imports = self::collectNamespaceImports($stmt->stmts);
+                $found = self::scanMethodsForAliases($stmt->stmts, $ns, $imports, $targetFqcn, $targetMethod, $filePath, $baseClassAliases, $localClassAliases, $visited, $deps);
+                if ($found !== null) {
+                    return $found;
+                }
+            }
+        }
+
+        $topImports = self::collectNamespaceImports($stmts);
+
+        return self::scanMethodsForAliases($stmts, '', $topImports, $targetFqcn, $targetMethod, $filePath, $baseClassAliases, $localClassAliases, $visited, $deps) ?? $baseClassAliases;
+    }
+
+    /**
+     * @param array<Node\Stmt> $stmts
+     * @param array<string, string> $imports
+     * @param array<string, TypeNode|GenericTypeAlias> $baseClassAliases
+     * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
+     * @param array<string, true> $visited
+     * @param array<string, int> $deps
+     *
+     * @return array<string, TypeNode|GenericTypeAlias>|null
+     */
+    private static function scanMethodsForAliases(
+        array $stmts,
+        string $namespace,
+        array $imports,
+        string $targetFqcn,
+        string $targetMethod,
+        string $filePath,
+        array $baseClassAliases,
+        array $localClassAliases,
+        array $visited,
+        array &$deps = []
+    ): ?array {
+        $lowerMethod = strtolower($targetMethod);
+
+        foreach ($stmts as $stmt) {
+            if (
+                ! (
+                    $stmt instanceof Node\Stmt\Class_
+                    || $stmt instanceof Node\Stmt\Interface_
+                    || $stmt instanceof Node\Stmt\Trait_
+                    || $stmt instanceof Node\Stmt\Enum_
+                )
+                || $stmt->name === null
+            ) {
+                continue;
+            }
+
+            $fqcn = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
+            if ($fqcn !== $targetFqcn) {
+                continue;
+            }
+
+            $aliases = $baseClassAliases;
+            $foundMethodDoc = false;
+
+            foreach ($stmt->stmts as $member) {
+                if ($member instanceof Node\Stmt\ClassMethod && strtolower($member->name->toString()) === $lowerMethod) {
+                    $doc = $member->getDocComment();
+                    if ($doc !== null && (str_contains($doc->getText(), '-type') || str_contains($doc->getText(), 'import-type'))) {
+                        $foundMethodDoc = true;
+
+                        try {
+                            $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
+                            self::collectRawAliasesFromAstDoc($phpDocNode, $aliases, $filePath, $namespace, $imports, $localClassAliases, $visited, $deps);
+                        } catch (\Throwable $e) {
+                            DebugLog::swallowed($e); // @codeCoverageIgnore
+                        }
+                    }
+
+                    break;
+                }
+            }
+
+            if (! $foundMethodDoc) {
+                /** @var list<Node\Name> $parentNodes */
+                $parentNodes = [];
+                if ($stmt instanceof Node\Stmt\Class_) {
+                    if ($stmt->extends !== null) {
+                        $parentNodes[] = $stmt->extends;
+                    }
+                    foreach ($stmt->implements as $iface) {
+                        $parentNodes[] = $iface;
+                    }
+                } elseif ($stmt instanceof Node\Stmt\Interface_) {
+                    foreach ($stmt->extends as $iface) {
+                        $parentNodes[] = $iface;
+                    }
+                } elseif ($stmt instanceof Node\Stmt\Enum_) {
+                    foreach ($stmt->implements as $iface) {
+                        $parentNodes[] = $iface;
+                    }
+                }
+
+                if ($stmt instanceof Node\Stmt\Class_ || $stmt instanceof Node\Stmt\Trait_ || $stmt instanceof Node\Stmt\Enum_) {
+                    foreach ($stmt->stmts as $member) {
+                        if ($member instanceof Node\Stmt\TraitUse) {
+                            foreach ($member->traits as $traitName) {
+                                $parentNodes[] = $traitName;
+                            }
+                        }
+                    }
+                }
+
+                foreach ($parentNodes as $parentNode) {
+                    $parentFqcn = self::resolveAstName($parentNode, $namespace, $imports);
+                    $parentMethodAliases = self::resolveMethodAliasesNoAutoload(
+                        $parentFqcn,
+                        $targetMethod,
+                        $localClassAliases,
+                        [],
+                        $visited,
+                        $filePath,
+                        $namespace,
+                        $deps
+                    );
+                    foreach ($parentMethodAliases as $aName => $aType) {
+                        if (! isset($aliases[$aName])) {
+                            $aliases[$aName] = $aType;
+                        }
+                    }
+                }
+            }
+
+            return self::finalizeAstAliases($aliases, $filePath, $namespace);
+        }
+
+        return null;
+    }
+
+    /**
      * @param array<string, TypeNode|GenericTypeAlias> $aliases
      * @param array<string, string> $imports
      * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
@@ -2236,15 +2718,18 @@ final class ContractVisitor extends NodeVisitorAbstract
         array $visited,
         array &$deps = []
     ): void {
+        $localDefined = [];
         foreach ($phpDocNode->getTagsByName('@psalm-type') as $tag) {
             if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
                 $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
+                $localDefined[$tag->value->alias] = true;
             }
         }
 
         foreach ($phpDocNode->getTagsByName('@phpstan-type') as $tag) {
             if ($tag->value instanceof TypeAliasTagValueNode && ! ($tag->value->type instanceof InvalidTypeNode)) {
                 $aliases[$tag->value->alias] = DocblockExtractor::buildAliasEntry($tag->value);
+                $localDefined[$tag->value->alias] = true;
             }
         }
 
@@ -2257,26 +2742,44 @@ final class ContractVisitor extends NodeVisitorAbstract
             if ($tag->value instanceof TypeAliasImportTagValueNode) {
                 $importTag = $tag->value;
                 $localName = $importTag->importedAs ?? $importTag->importedAlias;
-                if (isset($aliases[$localName])) {
+                if (isset($localDefined[$localName])) {
                     continue;
                 }
 
-                $rawSource = ltrim((string) $importTag->importedFrom, '\\');
-                $sourceFqcn = str_starts_with((string) $importTag->importedFrom, '\\')
-                    ? $rawSource
-                    : ($imports[$rawSource] ?? ($namespace !== '' && ! str_contains($rawSource, '\\') ? $namespace . '\\' . $rawSource : $rawSource));
+                $rawFrom = (string) $importTag->importedFrom;
 
-                $sourceAliases = self::resolveClassAliasesNoAutoload($sourceFqcn, $localClassAliases, $visited, $filePath, $namespace);
-                foreach (self::$astAliasCacheDeps[$sourceFqcn] ?? [] as $depFile => $depMtime) {
-                    $deps[$depFile] = $depMtime;
+                if (str_starts_with($rawFrom, DocblockNormalizer::FUNCTION_IMPORT_PREFIX)) {
+                    $fnTarget = substr($rawFrom, \strlen(DocblockNormalizer::FUNCTION_IMPORT_PREFIX));
+                    $resolvedFn = $filePath !== ''
+                        ? SpecialTypeResolver::resolveFunctionNameForFile($fnTarget, $filePath, $namespace)
+                        : ($namespace !== '' && ! str_starts_with($fnTarget, '\\') ? $namespace . '\\' . $fnTarget : ltrim($fnTarget, '\\'));
+                    $sourceAliases = self::resolveFunctionAliasesNoAutoload($resolvedFn, [], $visited, $filePath, $namespace, $deps);
+                } elseif (str_contains($rawFrom, DocblockNormalizer::METHOD_IMPORT_SEPARATOR)) {
+                    [$classPart, $methodPart] = explode(DocblockNormalizer::METHOD_IMPORT_SEPARATOR, $rawFrom, 2);
+                    $rawClass = ltrim($classPart, '\\');
+                    $sourceFqcn = str_starts_with($classPart, '\\')
+                        ? $rawClass
+                        : ($imports[$rawClass] ?? ($namespace !== '' && ! str_contains($rawClass, '\\') ? $namespace . '\\' . $rawClass : $rawClass));
+                    $sourceAliases = self::resolveMethodAliasesNoAutoload($sourceFqcn, $methodPart, $localClassAliases, [], $visited, $filePath, $namespace, $deps);
+                } else {
+                    $rawSource = ltrim($rawFrom, '\\');
+                    $sourceFqcn = str_starts_with($rawFrom, '\\')
+                        ? $rawSource
+                        : ($imports[$rawSource] ?? ($namespace !== '' && ! str_contains($rawSource, '\\') ? $namespace . '\\' . $rawSource : $rawSource));
+
+                    $sourceAliases = self::resolveClassAliasesNoAutoload($sourceFqcn, $localClassAliases, $visited, $filePath, $namespace);
+                    foreach (self::$astAliasCacheDeps[$sourceFqcn] ?? [] as $depFile => $depMtime) {
+                        $deps[$depFile] = $depMtime;
+                    }
                 }
+
                 if (isset($sourceAliases[$importTag->importedAlias])) {
                     $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
                 }
             }
         }
 
-        if ($filePath !== '') {
+        if ($filePath !== '' && $localDefined !== []) {
             /** @var array<string, true> $allAliasNames */
             $allAliasNames = [];
             foreach (array_keys($aliases) as $k) {
@@ -2284,6 +2787,9 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
 
             foreach ($aliases as $aName => $aType) {
+                if (! isset($localDefined[$aName])) {
+                    continue;
+                }
                 if ($aType instanceof GenericTypeAlias) {
                     $localTemplateNames = [];
                     foreach ($aType->templateTypes as $tTag) {

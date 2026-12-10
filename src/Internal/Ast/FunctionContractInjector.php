@@ -2086,6 +2086,7 @@ final class FunctionContractInjector
      * @param array<string, array<string, TypeNode|GenericTypeAlias>> $localClassAliases
      * @param array<string, array{doc: string, ns: string}> $localFunctionDocs
      * @param array<string, array<string, array{doc: string, ns: string}>> $localMethodDocs
+     * @param array<string, true> $visited
      *
      * @return array<string, TypeNode|GenericTypeAlias>
      */
@@ -2096,7 +2097,8 @@ final class FunctionContractInjector
         ?string $currentNamespace,
         array $localClassAliases = [],
         array $localFunctionDocs = [],
-        array $localMethodDocs = []
+        array $localMethodDocs = [],
+        array $visited = []
     ): array {
         $aliases = $baseAliases;
         $localDefined = [];
@@ -2138,7 +2140,13 @@ final class FunctionContractInjector
                             ? $currentNamespace . '\\' . $fnTarget
                             : ltrim($fnTarget, '\\'));
 
-                    $sourceAliases = ContractVisitor::resolveFunctionAliasesNoAutoload($resolvedFn, $localFunctionDocs);
+                    $sourceAliases = ContractVisitor::resolveFunctionAliasesNoAutoload(
+                        $resolvedFn,
+                        $localFunctionDocs,
+                        $visited,
+                        $currentFile,
+                        $currentNamespace
+                    );
                     if (isset($sourceAliases[$importTag->importedAlias])) {
                         $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
                     }
@@ -2149,7 +2157,15 @@ final class FunctionContractInjector
                 if (str_contains($sourceName, DocblockNormalizer::METHOD_IMPORT_SEPARATOR)) {
                     [$classPart, $methodName] = explode(DocblockNormalizer::METHOD_IMPORT_SEPARATOR, $sourceName, 2);
                     $sourceFqcn = self::resolveAstImportClassName($classPart, $currentFile, $currentNamespace);
-                    $sourceAliases = ContractVisitor::resolveMethodAliasesNoAutoload($sourceFqcn, $methodName, $localClassAliases, $localMethodDocs);
+                    $sourceAliases = ContractVisitor::resolveMethodAliasesNoAutoload(
+                        $sourceFqcn,
+                        $methodName,
+                        $localClassAliases,
+                        $localMethodDocs,
+                        $visited,
+                        $currentFile,
+                        $currentNamespace
+                    );
                     if (isset($sourceAliases[$importTag->importedAlias])) {
                         $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
                     }
@@ -2158,7 +2174,13 @@ final class FunctionContractInjector
                 }
 
                 $sourceFqcn = self::resolveAstImportClassName($sourceName, $currentFile, $currentNamespace);
-                $sourceAliases = ContractVisitor::resolveClassAliasesNoAutoload($sourceFqcn, $localClassAliases, [], $currentFile, $currentNamespace);
+                $sourceAliases = ContractVisitor::resolveClassAliasesNoAutoload(
+                    $sourceFqcn,
+                    $localClassAliases,
+                    $visited,
+                    $currentFile,
+                    $currentNamespace
+                );
                 if (isset($sourceAliases[$importTag->importedAlias])) {
                     $aliases[$localName] = $sourceAliases[$importTag->importedAlias];
                 }
