@@ -965,6 +965,27 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * Resolves a loop-hoisted inline property-dim check opcode once before a loop executes.
+     */
+    public static function getFastPropDimOp(mixed $objectOrClass, string $propName, bool $isAppend = false): int|string|null
+    {
+        if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
+            return 0;
+        }
+
+        if (! \is_object($objectOrClass)) {
+            return null;
+        }
+
+        $className = $objectOrClass::class;
+        if (isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
+            return property_exists($className, $propName) ? 0 : null;
+        }
+
+        return MemberAssignChecker::resolveFastPropDimOp($objectOrClass, $className, $propName, $isAppend);
+    }
+
+    /**
      * Pre-binds generic template state on a class before its constructor executes.
      *
      * @param \Closure(mixed ...$args): mixed $__typephpFactory

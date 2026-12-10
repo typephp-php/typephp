@@ -99,7 +99,8 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool
      * }
      *
      * @var array<string, array<string, ?array{
@@ -107,7 +108,8 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool
      * }>>
      */
     private static array $propertyMutationPlanCache = [];
@@ -815,7 +817,8 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool
      * }
      */
     private static function buildPropertyMutationPlan(string $className, string $propName): ?array
@@ -832,13 +835,17 @@ final class MemberAssignChecker
 
         $isMagicOrMissing = ! property_exists($className, $propName);
         $isNativeNonNullArray = false;
+        $hasHooks = false;
         if (! $isMagicOrMissing) {
             $refProp = self::getReflectionProperty($className, $propName);
             if ($refProp !== null && ! $refProp->isStatic()) {
-                $refType = $refProp->getType();
-                $isNativeNonNullArray = $refType instanceof ReflectionNamedType
-                    && $refType->getName() === 'array'
-                    && ! $refType->allowsNull();
+                $hasHooks = \PHP_VERSION_ID >= 80400 && $refProp->hasHooks();
+                if (! $hasHooks) {
+                    $refType = $refProp->getType();
+                    $isNativeNonNullArray = $refType instanceof ReflectionNamedType
+                        && $refType->getName() === 'array'
+                        && ! $refType->allowsNull();
+                }
             }
         }
 
@@ -848,6 +855,7 @@ final class MemberAssignChecker
             'usesTemplates' => $usesTemplates,
             'isNativeNonNullArray' => $isNativeNonNullArray,
             'isMagicOrMissing' => $isMagicOrMissing,
+            'hasHooks' => $hasHooks,
         ];
     }
 
@@ -884,7 +892,8 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool
      * } $propPlan
      * @param array<string, TypeNode>|null $preFetchedBindings
      *
@@ -1128,6 +1137,35 @@ final class MemberAssignChecker
             ];
         }
 
+        if ($typeNode instanceof IdentifierTypeNode) {
+            $lowerIdent = strtolower($typeNode->name);
+            if ($lowerIdent === 'array' || $lowerIdent === 'non-empty-array' || $lowerIdent === 'iterable') {
+                return [
+                    'isList' => false,
+                    'quoteKey' => true,
+                    'keyType' => null,
+                    'valueType' => null,
+                    'keyOp' => self::OP_NONE,
+                    'keyExtra' => null,
+                    'valOp' => self::OP_NONE,
+                    'valExtra' => null,
+                ];
+            }
+
+            if ($lowerIdent === 'list' || $lowerIdent === 'non-empty-list') {
+                return [
+                    'isList' => true,
+                    'quoteKey' => false,
+                    'keyType' => null,
+                    'valueType' => null,
+                    'keyOp' => self::OP_NONE,
+                    'keyExtra' => null,
+                    'valOp' => self::OP_NONE,
+                    'valExtra' => null,
+                ];
+            }
+        }
+
         if (
             $typeNode instanceof IdentifierTypeNode
             && ClassNameValidator::isValid($typeNode->name)
@@ -1281,6 +1319,28 @@ final class MemberAssignChecker
             return [self::OP_NONE, null];
         }
 
+        if ($typeNode instanceof NullableTypeNode) {
+            $inner = $typeNode->type;
+            if ($inner instanceof IdentifierTypeNode) {
+                $bit = match (strtolower($inner->name)) {
+                    'int', 'integer' => self::BIT_INT,
+                    'string' => self::BIT_STRING,
+                    'bool', 'boolean' => self::BIT_BOOL,
+                    'float', 'double' => self::BIT_FLOAT,
+                    'object' => self::BIT_OBJECT,
+                    'array' => self::BIT_ARRAY,
+                    'array-key' => self::BIT_INT | self::BIT_STRING,
+                    default => 0,
+                };
+
+                if ($bit !== 0) {
+                    return [self::OP_MASK, $bit | self::BIT_NULL];
+                }
+            }
+
+            return [self::OP_FALLBACK, null];
+        }
+
         if ($typeNode instanceof IdentifierTypeNode) {
             $name = $typeNode->name;
             $lower = strtolower($name);
@@ -1375,7 +1435,8 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool
      * } $propPlan
      */
     private static function validateDependentPropertyDimMutation(
@@ -1486,5 +1547,174 @@ final class MemberAssignChecker
         }
 
         return self::$refPropertyCache[$className][$propName] = null;
+    }
+
+    /**
+     * Resolves a compact loop-hoisted inline check opcode for a 1-level property-dim write ($obj->prop[$k] = $v or $obj->prop[] = $v).
+     *
+     * Encoding:
+     * - 0: Unconditional pass (unannotated physical property or unconstrained array)
+     * - int > 0 (append): value mode (1..10)
+     * - int > 0 (keyed): ($valMode << 4) | $keyMode (keyMode: 0=any, 1=array-key, 2=int, 3=string)
+     * - string: FQCN for instanceof check (append or array-key keyed)
+     * - null: unsupported/complex contract, defer to checkPropertyDimAssign()
+     */
+    public static function resolveFastPropDimOp(
+        object $object,
+        string $className,
+        string $propName,
+        bool $isAppend
+    ): int|string|null {
+        if (RuntimeTypeChecker::$arrayValidationHybrid && self::$fastObjectContractCache !== null) {
+            $entry = self::$fastObjectContractCache[$object] ?? null;
+            if (isset($entry[$propName])) {
+                $c = $entry[$propName];
+
+                return self::packFastPropDimOp($c[0], $c[2], $c[3], $isAppend);
+            }
+        }
+
+        $propPlan = (isset(self::$propertyMutationPlanCache[$className]) && \array_key_exists($propName, self::$propertyMutationPlanCache[$className]))
+            ? self::$propertyMutationPlanCache[$className][$propName]
+            : self::buildPropertyMutationPlan($className, $propName);
+
+        if ($propPlan === null) {
+            return property_exists($className, $propName) ? 0 : null;
+        }
+
+        if ($propPlan['isMagicOrMissing'] || ! $propPlan['isNativeNonNullArray'] || $propPlan['hasHooks']) {
+            return null;
+        }
+
+        $contract = self::resolveElementContractFromPlan($object, $className, $propName, $propPlan);
+        if ($contract === null) {
+            return null;
+        }
+
+        $packedKeyOp = $contract['isList'] ? self::OP_LIST : $contract['keyOp'];
+        $op = self::packFastPropDimOp($packedKeyOp, $contract['valOp'], $contract['valExtra'], $isAppend);
+        if ($op === null) {
+            return null;
+        }
+
+        if (! RuntimeTypeChecker::$arrayValidationHybrid) {
+            $refProp = self::getReflectionProperty($className, $propName);
+            if ($refProp === null) {
+                return null;
+            }
+
+            if (\PHP_VERSION_ID >= 80400 && $refProp->isLazy($object)) {
+                return null;
+            }
+
+            if (! $refProp->isInitialized($object)) {
+                return null;
+            }
+
+            $currentVal = $refProp->getValue($object);
+            if (! \is_array($currentVal)) {
+                return null;
+            }
+
+            if ($currentVal !== []) {
+                if ($contract['isList'] && ! array_is_list($currentVal)) {
+                    return null;
+                }
+
+                $existingErr = InlineChecker::checkProperty(
+                    $currentVal,
+                    $object,
+                    $propName,
+                    '',
+                    RuntimeTypeChecker::getRegistry(),
+                    wrapCallables: false
+                );
+                if ($existingErr instanceof ErrorMessage) {
+                    return null;
+                }
+            }
+        } else {
+            self::$fastObjectContractCache ??= new WeakMap();
+            $fastEntry = self::$fastObjectContractCache[$object] ?? [];
+            $fastEntry[$propName] = [$packedKeyOp, $contract['keyExtra'], $contract['valOp'], $contract['valExtra']];
+            self::$fastObjectContractCache[$object] = $fastEntry;
+        }
+
+        return $op;
+    }
+
+    private static function packFastPropDimOp(
+        int $keyOp,
+        int $valOp,
+        string|int|null $valExtra,
+        bool $isAppend
+    ): int|string|null {
+        if ($isAppend) {
+            if ($keyOp !== self::OP_NONE && $keyOp !== self::OP_ARRAY_KEY && $keyOp !== self::OP_INT && $keyOp !== self::OP_LIST) {
+                return null;
+            }
+
+            if ($valOp === self::OP_CLASS) {
+                return \is_string($valExtra) ? $valExtra : null;
+            }
+
+            return match ($valOp) {
+                self::OP_NONE => 0,
+                self::OP_INT => 1,
+                self::OP_STRING => 2,
+                self::OP_BOOL => 3,
+                self::OP_FLOAT => 4,
+                self::OP_OBJECT => 5,
+                self::OP_ARRAY => 6,
+                self::OP_ARRAY_KEY => 7,
+                self::OP_MASK => match ($valExtra) {
+                    self::BIT_INT | self::BIT_STRING | self::BIT_BOOL | self::BIT_FLOAT | self::BIT_OBJECT => 8,
+                    self::BIT_INT | self::BIT_NULL => 9,
+                    self::BIT_STRING | self::BIT_NULL => 10,
+                    default => null,
+                },
+                default => null,
+            };
+        }
+
+        $keyBits = match ($keyOp) {
+            self::OP_NONE => 0,
+            self::OP_ARRAY_KEY => 1,
+            self::OP_INT => 2,
+            self::OP_STRING => 3,
+            default => null,
+        };
+
+        if ($keyBits === null) {
+            return null;
+        }
+
+        if ($valOp === self::OP_CLASS) {
+            return ($keyBits <= 1 && \is_string($valExtra)) ? $valExtra : null;
+        }
+
+        $valBits = match ($valOp) {
+            self::OP_NONE => 0,
+            self::OP_INT => 1,
+            self::OP_STRING => 2,
+            self::OP_BOOL => 3,
+            self::OP_FLOAT => 4,
+            self::OP_OBJECT => 5,
+            self::OP_ARRAY => 6,
+            self::OP_ARRAY_KEY => 7,
+            self::OP_MASK => match ($valExtra) {
+                self::BIT_INT | self::BIT_STRING | self::BIT_BOOL | self::BIT_FLOAT | self::BIT_OBJECT => 8,
+                self::BIT_INT | self::BIT_NULL => 9,
+                self::BIT_STRING | self::BIT_NULL => 10,
+                default => null,
+            },
+            default => null,
+        };
+
+        if ($valBits === null) {
+            return null;
+        }
+
+        return ($valBits << 4) | $keyBits;
     }
 }
