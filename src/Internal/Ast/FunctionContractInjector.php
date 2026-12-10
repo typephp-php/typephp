@@ -257,6 +257,7 @@ final class FunctionContractInjector
 
         $injectedStmts = [];
         if ($hasParam) {
+            $useFastCtor2 = $isFinalClass && $isConstructor && ! $isTrait && ! $hasMethodTemplates && $hasClassTemplates;
             $injectedStmts = self::buildParamInjections(
                 $node->params,
                 $thisArg,
@@ -266,7 +267,8 @@ final class FunctionContractInjector
                 $resolvedParamTypes,
                 $effectiveTemplates,
                 $isTrait,
-                $node->stmts ?? []
+                $node->stmts ?? [],
+                $useFastCtor2
             );
         }
 
@@ -1256,9 +1258,10 @@ final class FunctionContractInjector
         array $resolvedParamTypes = [],
         array $effectiveTemplates = [],
         bool $isTrait = false,
-        array $bodyStmts = []
+        array $bodyStmts = [],
+        bool $useFastCtor2 = false
     ): array {
-        $setupScopeStmts = self::buildSetupScopeStmt($params, $thisArg, $needsReturnVars, $useDynamicMethodKey, $isTrait);
+        $setupScopeStmts = self::buildSetupScopeStmt($params, $thisArg, $needsReturnVars, $useDynamicMethodKey, $isTrait, $useFastCtor2);
         $callableWrappers = self::buildParamWrappers($params, $thisArg, [self::class, 'isCallableCandidate'], 'wrapCallable', $isReadonlyClass, $resolvedParamTypes, $effectiveTemplates, $bodyStmts);
         $iterableWrappers = self::buildParamWrappers($params, $thisArg, [self::class, 'isIterableCandidate'], 'wrapIterable', $isReadonlyClass, $resolvedParamTypes, $effectiveTemplates, $bodyStmts);
 
@@ -1275,35 +1278,68 @@ final class FunctionContractInjector
         Node\Expr $thisArg,
         bool $needsReturnVars = false,
         bool $useDynamicMethodKey = false,
-        bool $isTrait = false
+        bool $isTrait = false,
+        bool $useFastCtor2 = false
     ): array {
-        $arrayItems = [];
-        foreach ($params as $param) {
-            if ($param->var instanceof Node\Expr\Variable && \is_string($param->var->name)) {
-                $pName = $param->var->name;
-                $arrayItems[] = new Node\ArrayItem(
-                    new Node\Expr\Variable($pName),
-                    new Node\Scalar\String_($pName)
-                );
+        $canUseFastCtor2 = $useFastCtor2
+            && ! $needsReturnVars
+            && \count($params) === 2
+            && ! $params[0]->variadic
+            && ! $params[1]->variadic
+            && $params[0]->var instanceof Node\Expr\Variable
+            && \is_string($params[0]->var->name)
+            && $params[1]->var instanceof Node\Expr\Variable
+            && \is_string($params[1]->var->name);
+
+        $argsAssign = null;
+        if ($canUseFastCtor2) {
+            /** @var Node\Expr\Variable $p0Var */
+            $p0Var = $params[0]->var;
+            /** @var Node\Expr\Variable $p1Var */
+            $p1Var = $params[1]->var;
+            /** @var string $p0Name */
+            $p0Name = $p0Var->name;
+            /** @var string $p1Name */
+            $p1Name = $p1Var->name;
+
+            $checkCall = new Node\Expr\FuncCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::setupCtor2'),
+                [
+                    new Node\Arg(new Node\Scalar\MagicConst\Method()),
+                    new Node\Arg(new Node\Expr\Variable($p0Name)),
+                    new Node\Arg(new Node\Expr\Variable($p1Name)),
+                    new Node\Arg($thisArg),
+                ]
+            );
+        } else {
+            $arrayItems = [];
+            foreach ($params as $param) {
+                if ($param->var instanceof Node\Expr\Variable && \is_string($param->var->name)) {
+                    $pName = $param->var->name;
+                    $arrayItems[] = new Node\ArrayItem(
+                        new Node\Expr\Variable($pName),
+                        new Node\Scalar\String_($pName)
+                    );
+                }
             }
+
+            $argsAssign = new Node\Stmt\Expression(
+                new Node\Expr\Assign(
+                    new Node\Expr\Variable('_typephpArgs'),
+                    new Node\Expr\Array_($arrayItems)
+                )
+            );
+            $argsAssign->setAttribute('typephp_injected', true);
+
+            $checkCall = new Node\Expr\FuncCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::setupScope'),
+                [
+                    new Node\Arg(new Node\Scalar\MagicConst\Method()),
+                    new Node\Arg(new Node\Expr\Variable('_typephpArgs')),
+                    new Node\Arg($thisArg),
+                ]
+            );
         }
-
-        $argsAssign = new Node\Stmt\Expression(
-            new Node\Expr\Assign(
-                new Node\Expr\Variable('_typephpArgs'),
-                new Node\Expr\Array_($arrayItems)
-            )
-        );
-        $argsAssign->setAttribute('typephp_injected', true);
-
-        $checkCall = new Node\Expr\FuncCall(
-            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::setupScope'),
-            [
-                new Node\Arg(new Node\Scalar\MagicConst\Method()),
-                new Node\Arg(new Node\Expr\Variable('_typephpArgs')),
-                new Node\Arg($thisArg),
-            ]
-        );
 
         $throwStmt = self::buildTypeErrorThrowStmt(new Node\Expr\Variable('__typephpScope'));
         $cacheKeyExpr = $useDynamicMethodKey
@@ -1377,11 +1413,13 @@ final class FunctionContractInjector
         );
         $checkIfStmt->setAttribute('typephp_injected', true);
 
-        if ($needsReturnVars) {
+        if ($needsReturnVars && $argsAssign !== null) {
             return [$argsAssign, $checkIfStmt];
         }
 
-        $checkIfStmt->stmts = [$argsAssign, ...$checkIfStmt->stmts];
+        if ($argsAssign !== null) {
+            $checkIfStmt->stmts = [$argsAssign, ...$checkIfStmt->stmts];
+        }
 
         return [$checkIfStmt];
     }

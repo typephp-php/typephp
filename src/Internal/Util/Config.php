@@ -905,6 +905,7 @@ final class Config
         RuntimeTypeChecker::$arrayValidationHybrid = false;
         RuntimeTypeChecker::$fastPropertyDimHybrid = false;
         RuntimeTypeChecker::$eliminateStaticallyProvenChecks = true;
+        RuntimeTypeChecker::$strictReturnGenericInvariance = true;
 
         DocblockParser::reset();
         ContractVisitor::reset();
@@ -996,6 +997,7 @@ final class Config
         RuntimeTypeChecker::$eliminateStaticallyProvenChecks = ($envEliminate !== null && trim($envEliminate) !== '')
             ? filter_var($envEliminate, FILTER_VALIDATE_BOOLEAN)
             : self::$eliminateStaticallyProvenChecks;
+        RuntimeTypeChecker::$strictReturnGenericInvariance = self::$strictReturnGenericInvariance;
     }
 
     private static function probeProcessEnvOverrides(): void

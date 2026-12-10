@@ -2207,19 +2207,17 @@ final class ParamChecker
             return $samples;
         }
 
-        $firstKey = array_key_first($arrVal);
-        $lastKey = array_key_last($arrVal);
         $samples = [];
-        if ($firstKey !== null) {
-            $samples[$firstKey] = $arrVal[$firstKey];
+        $seen = 0;
+        foreach ($arrVal as $k => $v) {
+            $samples[$k] = $v;
+            if (++$seen >= 4) {
+                break;
+            }
         }
+        $lastKey = array_key_last($arrVal);
         if ($lastKey !== null) {
             $samples[$lastKey] = $arrVal[$lastKey];
-        }
-
-        $randKeys = array_rand($arrVal, 3);
-        foreach ($randKeys as $k) {
-            $samples[$k] = $arrVal[$k];
         }
 
         return $samples;
@@ -2541,7 +2539,7 @@ final class ParamChecker
      *
      * @return array{0: ?TypeNode, 1: ?TypeNode}
      */
-    private static function resolveGeneratorItemTypes(\Generator $generator): array
+    public static function resolveGeneratorItemTypes(\Generator $generator): array
     {
         self::$generatorItemTypesCache ??= new \WeakMap();
         if (isset(self::$generatorItemTypesCache[$generator])) {
@@ -2794,21 +2792,40 @@ final class ParamChecker
             try {
                 $refClass = new \ReflectionClass($className);
                 $refMethod = $refClass->hasMethod('getIterator') ? $refClass->getMethod('getIterator') : null;
-                $doc = $refMethod?->getDocComment() ?? false;
 
-                if ($doc !== false && $refMethod !== null) {
-                    $phpDocNode = DocblockExtractor::parseDocString($doc);
-                    $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
-                    $contract = $returnTag !== null ? GeneratorEvaluator::extractContract($returnTag->type) : null;
+                if ($refMethod !== null) {
+                    $doc = $refMethod->getDocComment();
+                    $returnTypeNode = null;
+                    $fromDocblockParser = false;
+
+                    if ($doc !== false) {
+                        $phpDocNode = DocblockExtractor::parseDocString($doc);
+                        $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
+                        if ($returnTag !== null) {
+                            $returnTypeNode = $returnTag->type;
+                        }
+                    }
+
+                    if ($returnTypeNode === null) {
+                        $methodContract = DocblockParser::parse($className . '::getIterator');
+                        if ($methodContract['return'] !== null) {
+                            $returnTypeNode = $methodContract['return'];
+                            $fromDocblockParser = true;
+                        }
+                    }
+
+                    $contract = $returnTypeNode !== null ? GeneratorEvaluator::extractContract($returnTypeNode) : null;
 
                     if ($contract !== null) {
-                        $aliases = DocblockParser::parseClassAliases($refClass->getName());
                         $key = $contract['key'];
                         $val = $contract['value'];
 
-                        if ($aliases !== []) {
-                            $key = $key !== null ? DocblockParser::substituteAliases($key, $aliases) : null;
-                            $val = $val !== null ? DocblockParser::substituteAliases($val, $aliases) : null;
+                        if (! $fromDocblockParser) {
+                            $aliases = DocblockParser::parseClassAliases($refClass->getName());
+                            if ($aliases !== []) {
+                                $key = $key !== null ? DocblockParser::substituteAliases($key, $aliases) : null;
+                                $val = $val !== null ? DocblockParser::substituteAliases($val, $aliases) : null;
+                            }
                         }
 
                         $plan = [
@@ -2948,7 +2965,12 @@ final class ParamChecker
             return null;
         }
 
-        $isClassStringT = ($typeNode instanceof GenericTypeNode && self::isClassStringTemplate($typeNode, $templates));
+        $isClassStringT = $typeNode instanceof GenericTypeNode
+            && $typeNode->type instanceof IdentifierTypeNode
+            && ($typeNode->type->name === 'class-string' || strtolower($typeNode->type->name) === 'class-string')
+            && isset($typeNode->genericTypes[0])
+            && $typeNode->genericTypes[0] instanceof IdentifierTypeNode
+            && isset($templates[$typeNode->genericTypes[0]->name]);
         $isBareTemplate = self::getTemplateName($typeNode, $templates) !== null;
         $shouldSkipTemplateSub = $isBareTemplate || $isClassStringT;
 
@@ -3006,7 +3028,14 @@ final class ParamChecker
             $typeNode = ConditionalChecker::resolve($typeNode, $vars, $boundTemplates, $registry, $effectiveFunction);
         }
 
-        if ($typeNode instanceof GenericTypeNode && self::isClassStringTemplate($typeNode, $templates)) {
+        if (
+            $typeNode instanceof GenericTypeNode
+            && $typeNode->type instanceof IdentifierTypeNode
+            && ($typeNode->type->name === 'class-string' || strtolower($typeNode->type->name) === 'class-string')
+            && isset($typeNode->genericTypes[0])
+            && $typeNode->genericTypes[0] instanceof IdentifierTypeNode
+            && isset($templates[$typeNode->genericTypes[0]->name])
+        ) {
             return self::resolveClassStringTemplate($typeNode, $val, $paramName, $effectiveFunction, $thisObj, $templates, $classTemplates, $isSensitive);
         }
 

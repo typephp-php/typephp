@@ -569,7 +569,7 @@ final class TemplateManager
      * Per-class propagation plan: non-static properties whose declared type is generic.
      * Holds reusable ReflectionProperty descriptors so propagation allocates nothing per instance.
      *
-     * @var array<string, list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool}>>
+     * @var array<string, list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool, identityClass: ?string}>>
      */
     private static array $propagationPlanCache = [];
 
@@ -895,7 +895,9 @@ final class TemplateManager
 
     public static function isFallbackBound(object $instance, string $templateName): bool
     {
-        return self::$fallbackBoundTemplates !== null && isset(self::$fallbackBoundTemplates[$instance][$templateName]);
+        return isset(self::$fallbackBoundClasses[$instance::class])
+            && self::$fallbackBoundTemplates !== null
+            && isset(self::$fallbackBoundTemplates[$instance][$templateName]);
     }
 
     public static function markFallbackBound(object $instance, string $templateName): void
@@ -909,6 +911,10 @@ final class TemplateManager
 
     public static function clearFallbackBound(object $instance, string $templateName): void
     {
+        if (! isset(self::$fallbackBoundClasses[$instance::class])) {
+            return;
+        }
+
         if (self::$fallbackBoundTemplates !== null && isset(self::$fallbackBoundTemplates[$instance][$templateName])) {
             $map = self::$fallbackBoundTemplates[$instance];
             unset($map[$templateName]);
@@ -1753,19 +1759,27 @@ final class TemplateManager
     {
         if ($thisObj !== null && ! self::isMethodTemplate($function, $templateName)) {
             self::$instanceTemplateBindings ??= new WeakMap();
-            $bindings = self::$instanceTemplateBindings[$thisObj] ?? [];
+            $prev = self::$instanceTemplateBindings[$thisObj] ?? null;
+            $bindings = $prev ?? [];
             $bindings[$templateName] = $inferredType;
 
-            $rawMappings = self::$classInheritedRawMappingsCache[$thisObj::class] ?? [];
-            foreach ($rawMappings as $tName => $rawNode) {
-                if (DocblockParser::typeReferencesTemplate($rawNode, [$templateName => true])) {
-                    $bindings[$tName] = TemplateSubstitutor::substitute($rawNode, $bindings);
+            $className = $thisObj::class;
+            if (! isset(self::$noInheritedBindingsClasses[$className])) {
+                $rawMappings = self::$classInheritedRawMappingsCache[$className] ?? [];
+                foreach ($rawMappings as $tName => $rawNode) {
+                    if (DocblockParser::typeReferencesTemplate($rawNode, [$templateName => true])) {
+                        $bindings[$tName] = TemplateSubstitutor::substitute($rawNode, $bindings);
+                    }
                 }
             }
 
             self::$instanceTemplateBindings[$thisObj] = $bindings;
-            self::invalidateInstanceCaches($thisObj);
-            self::clearFallbackBound($thisObj, $templateName);
+            if ($prev !== null) {
+                self::invalidateInstanceCaches($thisObj);
+            }
+            if (isset(self::$fallbackBoundClasses[$className])) {
+                self::clearFallbackBound($thisObj, $templateName);
+            }
         } else {
             if (! isset(self::$topCallFrame[$function])) {
                 self::$topCallFrame[$function] = [$templateName => $inferredType];
@@ -2333,7 +2347,7 @@ final class TemplateManager
      * Builds the per-class propagation plan: non-static properties whose declared type is generic.
      * ReflectionProperty descriptors are reusable across instances, so propagation allocates nothing per instance.
      *
-     * @return list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool}>
+     * @return list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool, identityClass: ?string}>
      */
     private static function propagationPlan(string $className): array
     {
@@ -2358,10 +2372,36 @@ final class TemplateManager
 
                     $propType = DocblockParser::parseProperty($className, $prop->getName());
                     if ($propType instanceof GenericTypeNode && DocblockParser::typeReferencesTemplate($propType, $classTemplates)) {
+                        $identityClass = null;
+                        $declaredClass = ltrim((string) $propType->type, '\\');
+                        if (class_exists($declaredClass, false)) {
+                            [$propTemplates] = self::hierarchyTemplatesForClass($declaredClass);
+                            $propTemplateNames = array_keys($propTemplates);
+                            if ($propTemplateNames !== [] && \count($propType->genericTypes) === \count($propTemplateNames)) {
+                                $isIdentity = true;
+                                foreach ($propTemplateNames as $tIdx => $tName) {
+                                    if (
+                                        ! isset($propType->genericTypes[$tIdx])
+                                        || ! ($propType->genericTypes[$tIdx] instanceof IdentifierTypeNode)
+                                        || $propType->genericTypes[$tIdx]->name !== $tName
+                                        || ! isset($classTemplates[$tName])
+                                    ) {
+                                        $isIdentity = false;
+
+                                        break;
+                                    }
+                                }
+                                if ($isIdentity) {
+                                    $identityClass = $declaredClass;
+                                }
+                            }
+                        }
+
                         $plan[] = [
                             'prop' => $prop,
                             'type' => $propType,
                             'hasHooks' => \PHP_VERSION_ID >= 80400 && $prop->hasHooks(),
+                            'identityClass' => $identityClass,
                         ];
                     }
                 }
@@ -2459,7 +2499,7 @@ final class TemplateManager
 
     /**
      * @param array<string, TypeNode>|null $instanceBindings
-     * @param list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool}>|null $plan
+     * @param list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool, identityClass: ?string}>|null $plan
      */
     private static function propagateBindingsToInstanceProperties(
         object $instance,
@@ -2547,6 +2587,19 @@ final class TemplateManager
                 }
 
                 if ($resolvedPropType !== null) {
+                    if (
+                        $entry['identityClass'] !== null
+                        && $propVal::class === $entry['identityClass']
+                        && self::$instanceTemplateBindings !== null
+                        && (self::$instanceTemplateBindings[$propVal] ?? null) === $instanceBindings
+                        && ! isset(self::$fallbackBoundClasses[$propVal::class])
+                        && self::$generatorInferredCallFrames === []
+                    ) {
+                        self::ensurePropagatedFast($propVal, $instanceBindings);
+
+                        continue;
+                    }
+
                     self::bindInstanceFromNode($propVal, $resolvedPropType, forceBind: false, refineOnly: true);
                 }
             }
@@ -2852,7 +2905,7 @@ final class TemplateManager
 
         $declaredVariance = $classVariances[$templateTag->name] ?? GenericTypeNode::VARIANCE_INVARIANT;
         $isReturnContext = str_contains($context, 'Return value');
-        $strictInvariance = Config::isStrictReturnGenericInvarianceEnabled();
+        $strictInvariance = \TypePHP\Internal\RuntimeTypeChecker::$strictReturnGenericInvariance;
 
         $variance = match (true) {
             $usageVariance === GenericTypeNode::VARIANCE_BIVARIANT => GenericTypeNode::VARIANCE_BIVARIANT,

@@ -128,6 +128,11 @@ final class IterableWrapper
      */
     private static array $instrumentedTraversableClassCache = [];
 
+    /**
+     * @var array<string, bool>
+     */
+    private static array $instrumentedGeneratorFuncCache = [];
+
     public static function reset(): void
     {
         self::$iterablePlanCache = [];
@@ -135,6 +140,7 @@ final class IterableWrapper
         self::$containsTraversableCache = null;
         self::$wrappedGenerators = null;
         self::$instrumentedTraversableClassCache = [];
+        self::$instrumentedGeneratorFuncCache = [];
     }
 
     /**
@@ -145,6 +151,10 @@ final class IterableWrapper
     {
         if ($typeNode instanceof IdentifierTypeNode) {
             return isset(self::STANDARD_ITERABLES[strtolower(ltrim($typeNode->name, '\\'))]);
+        }
+
+        if ($typeNode instanceof GenericTypeNode) {
+            return isset(self::STANDARD_ITERABLES[strtolower(ltrim((string) $typeNode->type, '\\'))]);
         }
 
         self::$containsTraversableCache ??= new \WeakMap();
@@ -372,6 +382,10 @@ final class IterableWrapper
                 }
             }
 
+            if (! $hasSendCheck && self::isInstrumentedGeneratorSatisfied($iterable, $keyOp, $keyTypeNode, $valOp, $itemTypeNode)) {
+                return $iterable;
+            }
+
             $typeCheckCallback = self::createValidationCallback($registry, $keyTypeNode, $itemTypeNode, $prefix, $function);
             $sendCheckCallback = self::createSendValidationCallback($registry, $sendTypeNode, $function);
             $wrapped = self::wrapGenerator($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra, $sendCheckCallback);
@@ -389,6 +403,78 @@ final class IterableWrapper
         $typeCheckCallback = self::createValidationCallback($registry, $keyTypeNode, $itemTypeNode, $prefix, $function);
 
         return new IteratorProxy($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra, $keyTypeNode, $itemTypeNode);
+    }
+
+    /**
+     * @param Generator<mixed, mixed> $generator
+     */
+    private static function isInstrumentedGeneratorSatisfied(
+        Generator $generator,
+        int $keyOp,
+        ?TypeNode $keyTypeNode,
+        int $valOp,
+        ?TypeNode $itemTypeNode
+    ): bool {
+        if (
+            ! \TypePHP\Internal\RuntimeTypeChecker::$returnsEnabled
+            || $keyTypeNode instanceof TemplateDeclarationTypeNode
+        ) {
+            return false;
+        }
+
+        try {
+            $refGen = new \ReflectionGenerator($generator);
+            $genFunc = $refGen->getFunction();
+        } catch (\Throwable) {
+            return false;
+        }
+
+        if ($genFunc instanceof \ReflectionMethod) {
+            $funcKey = $genFunc->getDeclaringClass()->getName() . '::' . $genFunc->getName();
+        } elseif (! str_contains($genFunc->getName(), '{closure')) {
+            $funcKey = $genFunc->getName();
+        } else {
+            return false;
+        }
+
+        if (! isset(self::$instrumentedGeneratorFuncCache[$funcKey])) {
+            $file = $genFunc->getFileName();
+            $isInst = false;
+            if (
+                $file !== false
+                && ! \TypePHP\Internal\Util\FileFilter::isFileExcluded($file)
+                && ! IgnoreManager::isFileIgnored($file)
+                && ! IgnoreManager::hasIgnoreDocTag($genFunc->getDocComment())
+            ) {
+                $classIgnored = $genFunc instanceof \ReflectionMethod
+                    && IgnoreManager::hasIgnoreDocTag($genFunc->getDeclaringClass()->getDocComment());
+                if (! $classIgnored) {
+                    $contract = DocblockParser::parse($funcKey);
+                    $isInst = ($contract['return'] !== null);
+                }
+            }
+            self::$instrumentedGeneratorFuncCache[$funcKey] = $isInst;
+        }
+
+        if (! self::$instrumentedGeneratorFuncCache[$funcKey]) {
+            return false;
+        }
+
+        [$actualKey, $actualVal] = \TypePHP\Internal\Checker\ParamChecker::resolveGeneratorItemTypes($generator);
+
+        if ($keyOp !== self::OP_NONE && $keyTypeNode !== null) {
+            if ($actualKey === null || ! TemplateManager::checkVariance($actualKey, $keyTypeNode, GenericTypeNode::VARIANCE_COVARIANT)) {
+                return false;
+            }
+        }
+
+        if ($valOp !== self::OP_NONE && $itemTypeNode !== null) {
+            if ($actualVal === null || ! TemplateManager::checkVariance($actualVal, $itemTypeNode, GenericTypeNode::VARIANCE_COVARIANT)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
