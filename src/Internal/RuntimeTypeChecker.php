@@ -253,9 +253,10 @@ final class RuntimeTypeChecker
     public static array $hasMethodTemplatesCache = [];
 
     /**
-     * 2D Cache for checked static properties: [$className][$propName] => true.
+     * 2D Cache storing the last validated non-object value snapshot per static property:
+     * [$className][$propName] => mixed
      *
-     * @var array<string, array<string, true>>
+     * @var array<string, array<string, mixed>>
      */
     private static array $checkedStaticProperties = [];
 
@@ -698,6 +699,9 @@ final class RuntimeTypeChecker
         }
 
         $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$objectOrClass][$propName])) {
+            unset(self::$checkedStaticProperties[$objectOrClass][$propName]);
+        }
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return $value;
         }
@@ -841,6 +845,9 @@ final class RuntimeTypeChecker
         }
 
         $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$objectOrClass][$propName])) {
+            unset(self::$checkedStaticProperties[$objectOrClass][$propName]);
+        }
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return null;
         }
@@ -1021,7 +1028,7 @@ final class RuntimeTypeChecker
     }
 
     /**
-     * Evaluates inline property validation dynamically based on configuration with zero-allocation 2D caching.
+     * Evaluates static property read validation dynamically with O(1) value-snapshot 2D caching.
      */
     public static function checkStaticProperty(
         mixed $objectOrClass,
@@ -1036,22 +1043,49 @@ final class RuntimeTypeChecker
 
         $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
 
-        if ($className !== '' && isset(self::$checkedStaticProperties[$className][$propName])) {
-            return $value;
-        }
-
-        $res = self::checkProperty($value, $objectOrClass, $propName, $file);
-        if ($res instanceof ErrorMessage) {
-            $typeError = new \TypePHP\Exception\TypeError($res->getMessage());
-
-            throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
-        }
-
         if ($className !== '') {
-            self::$checkedStaticProperties[$className][$propName] = true;
+            if (isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
+                return $value;
+            }
+
+            if (
+                ! \is_object($value)
+                && isset(self::$checkedStaticProperties[$className])
+                && \array_key_exists($propName, self::$checkedStaticProperties[$className])
+                && self::$checkedStaticProperties[$className][$propName] === $value
+            ) {
+                return $value;
+            }
         }
 
-        return $value;
+        $res = InlineChecker::checkProperty($value, $objectOrClass, $propName, $file, self::getRegistry());
+
+        if ($res instanceof ErrorMessage) {
+            if (
+                IgnoreManager::isCallerIgnored()
+                || (self::$vendorBoundaryOnly && CallerBoundaryResolver::isVendorFile($file))
+                || CallerBoundaryResolver::shouldBypass($className . '::$' . $propName)
+            ) {
+                return $value;
+            }
+
+            $handled = ViolationCollector::handle($res, 'property', $value, $file, $line, $className . '::$' . $propName, '$' . $propName);
+            if ($handled instanceof ErrorMessage) {
+                $typeError = new \TypePHP\Exception\TypeError($handled->getMessage());
+
+                throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
+            }
+
+            return $handled;
+        }
+
+        if ($className !== '' && ! \is_object($value) && $res === $value && ! (\is_float($value) && is_nan($value))) {
+            self::$checkedStaticProperties[$className][$propName] = $value;
+        } elseif ($className !== '') {
+            unset(self::$checkedStaticProperties[$className][$propName]);
+        }
+
+        return $res;
     }
 
     /**
@@ -1071,15 +1105,36 @@ final class RuntimeTypeChecker
 
         $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
 
+        if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
+            return $value;
+        }
+
         if ($className !== '' && ! self::isStaticPropertyInitialized($className, $propName)) {
             return $value;
         }
 
-        $res = self::checkProperty($value, $objectOrClass, $propName, $file);
-        if ($res instanceof ErrorMessage) {
-            $typeError = new \TypePHP\Exception\TypeError($res->getMessage());
+        if ($className !== '') {
+            unset(self::$checkedStaticProperties[$className][$propName]);
+        }
 
-            throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
+        $res = InlineChecker::checkProperty($value, $objectOrClass, $propName, $file, self::getRegistry());
+        if ($res instanceof ErrorMessage) {
+            if (
+                IgnoreManager::isCallerIgnored()
+                || (self::$vendorBoundaryOnly && CallerBoundaryResolver::isVendorFile($file))
+                || CallerBoundaryResolver::shouldBypass($className . '::$' . $propName)
+            ) {
+                return $value;
+            }
+
+            $handled = ViolationCollector::handle($res, 'property', $value, $file, $line, $className . '::$' . $propName, '$' . $propName);
+            if ($handled instanceof ErrorMessage) {
+                $typeError = new \TypePHP\Exception\TypeError($handled->getMessage());
+
+                throw ErrorFactory::prepareException($typeError, $line, $file !== '' ? $file : null);
+            }
+
+            return $value;
         }
 
         if ($res !== $value && ! (\is_float($value) && \is_float($res) && is_nan($value) && is_nan($res))) {
@@ -1214,6 +1269,9 @@ final class RuntimeTypeChecker
     public static function checkProperty(mixed $value, mixed $objectOrClass, string $propName, string $file): mixed
     {
         $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$objectOrClass][$propName])) {
+            unset(self::$checkedStaticProperties[$objectOrClass][$propName]);
+        }
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return $value;
         }
