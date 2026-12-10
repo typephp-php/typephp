@@ -17,6 +17,7 @@ use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Docblock\DocblockParser;
 
 final class IntersectionValidator implements TypeValidatorInterface
 {
@@ -24,6 +25,11 @@ final class IntersectionValidator implements TypeValidatorInterface
     {
         /** @var IntersectionTypeNode $intersectionNode */
         $intersectionNode = $node;
+
+        $violation = DocblockParser::findBoundViolation($intersectionNode);
+        if ($violation !== null) {
+            return $violation->createError($context);
+        }
 
         $types = $intersectionNode->types;
 

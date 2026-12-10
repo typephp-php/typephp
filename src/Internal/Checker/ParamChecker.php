@@ -21,6 +21,7 @@ use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
+use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Docblock\GenericTypeAlias;
@@ -1028,8 +1029,8 @@ final class ParamChecker
 
     private static function computeTypePreInferMask(TypeNode $node): int
     {
-        while ($node instanceof NullableTypeNode) {
-            $node = $node->type;
+        while ($node instanceof NullableTypeNode || $node instanceof BoundedAliasTypeNode) {
+            $node = $node instanceof BoundedAliasTypeNode ? $node->inner : $node->type;
         }
 
         if ($node instanceof CallableTypeNode) {
@@ -1332,8 +1333,8 @@ final class ParamChecker
     {
         $callableNodes = [];
         foreach ($types as $paramName => $tNode) {
-            while ($tNode instanceof NullableTypeNode) {
-                $tNode = $tNode->type;
+            while ($tNode instanceof NullableTypeNode || $tNode instanceof BoundedAliasTypeNode) {
+                $tNode = $tNode instanceof BoundedAliasTypeNode ? $tNode->inner : $tNode->type;
             }
 
             if ($tNode instanceof CallableTypeNode) {
@@ -1549,8 +1550,8 @@ final class ParamChecker
         array $templates,
         array $classTemplates = []
     ): void {
-        if ($typeNode instanceof NullableTypeNode) {
-            $typeNode = $typeNode->type;
+        while ($typeNode instanceof NullableTypeNode || $typeNode instanceof BoundedAliasTypeNode) {
+            $typeNode = $typeNode instanceof BoundedAliasTypeNode ? $typeNode->inner : $typeNode->type;
         }
 
         if ($typeNode instanceof IntersectionTypeNode || $typeNode instanceof UnionTypeNode) {
@@ -1622,8 +1623,8 @@ final class ParamChecker
         array $templates,
         array $classTemplates = []
     ): void {
-        if ($typeNode instanceof NullableTypeNode) {
-            $typeNode = $typeNode->type;
+        while ($typeNode instanceof NullableTypeNode || $typeNode instanceof BoundedAliasTypeNode) {
+            $typeNode = $typeNode instanceof BoundedAliasTypeNode ? $typeNode->inner : $typeNode->type;
         }
 
         if ($typeNode instanceof IdentifierTypeNode) {
@@ -1677,6 +1678,10 @@ final class ParamChecker
     ): bool {
         while ($typeNode instanceof NullableTypeNode) {
             $typeNode = $typeNode->type;
+        }
+
+        if ($typeNode instanceof BoundedAliasTypeNode) {
+            return self::inferArrayTemplatesFromAllElements($typeNode->inner, $arrVal, $effectiveFunction, $thisObj, $templates, $classTemplates, false);
         }
 
         if ($typeNode instanceof UnionTypeNode || $typeNode instanceof IntersectionTypeNode) {
@@ -1954,8 +1959,8 @@ final class ParamChecker
         array $templates,
         array &$sampleBindings
     ): void {
-        if ($typeNode instanceof NullableTypeNode) {
-            $typeNode = $typeNode->type;
+        while ($typeNode instanceof NullableTypeNode || $typeNode instanceof BoundedAliasTypeNode) {
+            $typeNode = $typeNode instanceof BoundedAliasTypeNode ? $typeNode->inner : $typeNode->type;
         }
 
         if ($typeNode instanceof IdentifierTypeNode) {
@@ -2334,8 +2339,8 @@ final class ParamChecker
         array $templates,
         array $classTemplates = []
     ): void {
-        while ($typeNode instanceof NullableTypeNode) {
-            $typeNode = $typeNode->type;
+        while ($typeNode instanceof NullableTypeNode || $typeNode instanceof BoundedAliasTypeNode) {
+            $typeNode = $typeNode instanceof BoundedAliasTypeNode ? $typeNode->inner : $typeNode->type;
         }
 
         if ($typeNode instanceof UnionTypeNode || $typeNode instanceof IntersectionTypeNode) {
@@ -2923,6 +2928,14 @@ final class ParamChecker
     ): ?ErrorMessage {
         if ($typeNode instanceof IdentifierTypeNode && isset($templates[$typeNode->name])) {
             return self::resolveTemplateParam($typeNode, $val, $paramName, $effectiveFunction, $thisObj, $templates, $registry, $classTemplates, $thisOrClass);
+        }
+
+        if ($typeNode instanceof BoundedAliasTypeNode && self::getTemplateName($typeNode->inner, $templates) !== null) {
+            $bindErr = self::resolveTemplateParam($typeNode->inner, $val, $paramName, $effectiveFunction, $thisObj, $templates, $registry, $classTemplates, $thisOrClass);
+            if ($bindErr !== null) {
+                return $bindErr;
+            }
+            $boundTemplates = TemplateManager::getBoundTemplates($effectiveFunction, $thisOrClass, $templates);
         }
 
         $hadConditional = false;

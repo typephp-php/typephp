@@ -8,7 +8,10 @@ use PhpParser\Comment\Doc;
 use PhpParser\Node;
 use PhpParser\NodeTraverser;
 use PhpParser\NodeVisitorAbstract;
+use PHPStan\PhpDocParser\Ast\PhpDoc\PhpDocNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
+use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode;
+use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use TypePHP\Internal\Ast\Elimination\EliminationSafetyPolicy;
 use TypePHP\Internal\Ast\Elimination\Evaluator\GeneratorEvaluator;
@@ -167,7 +170,8 @@ final class ClosureContractInjector
             12
         ) . '}';
 
-        $descriptorDocText = self::embedEnclosingClosureAliases($docText, $enclosingClosureAliases);
+        $locallyDefinedAliases = self::extractLocallyDefinedAliasNames($phpDocNode);
+        $descriptorDocText = self::embedEnclosingClosureAliases($docText, $enclosingClosureAliases, $locallyDefinedAliases);
         $descriptorAst = self::buildDescriptorAst($descriptorDocText, $node, $classContext, $currentNamespace ?? '', $enclosingCallable);
         $thisArg = self::resolveThisArg($node, $classContext);
         $needsReturnVars = $hasParam && $paramCount > 0 && (
@@ -1434,38 +1438,86 @@ final class ClosureContractInjector
         );
 
         $preEvalHoistedValue = null;
+        $postCheckKeyTracker = null;
 
         if ($needsGenKeyTracker) {
             if ($n->key !== null) {
                 $keyTemp = new Node\Expr\Variable('__typephpYldKey' . $yieldKeyIndex);
-                $trackCall = new Node\Expr\FuncCall(
-                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::trackYieldKey'),
-                    [
-                        new Node\Arg($n->key),
-                        new Node\Arg(new Node\Expr\Variable('__typephpGenKey')),
-                    ]
-                );
-                $keyAssign = new Node\Expr\Assign($keyTemp, $trackCall);
+                $keyAssign = new Node\Expr\Assign($keyTemp, $n->key);
                 $keyAssign->setAttribute('typephp_needs_parens', true);
                 $n->key = $keyAssign;
                 $checkKeyExpr = clone $keyTemp;
-            } else {
-                $checkKeyExpr = new Node\Expr\PreInc(new Node\Expr\Variable('__typephpGenKey'));
+
+                $trackCall = new Node\Expr\FuncCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::trackYieldKey'),
+                    [
+                        new Node\Arg(clone $keyTemp),
+                        new Node\Arg(new Node\Expr\Variable('__typephpGenKey')),
+                    ]
+                );
+
                 if (! $wrapYield) {
                     $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
-                    $incFirst = new Node\Expr\Ternary(clone $checkKeyExpr, $falseNode, clone $falseNode);
-                    $n->value = new Node\Expr\Ternary(
-                        $incFirst,
-                        new Node\Expr\ConstFetch(new Node\Name('null')),
-                        $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))
-                    );
-                } elseif (FunctionContractInjector::exprContainsYield($n->value)) {
-                    $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                    $trackStep = new Node\Expr\Ternary($trackCall, $falseNode, clone $falseNode);
+                    $origVal = $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'));
+
+                    if ($n->value !== null && ! FunctionContractInjector::isTrivialPureReturnExpr($n->value)) {
+                        $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                        $evalValFirst = new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $origVal), clone $falseNode, clone $falseNode);
+                        $n->value = new Node\Expr\Ternary(
+                            new Node\Expr\BinaryOp\BooleanOr($evalValFirst, $trackStep),
+                            new Node\Expr\ConstFetch(new Node\Name('null')),
+                            clone $valTemp
+                        );
+                    } else {
+                        $n->value = new Node\Expr\Ternary(
+                            $trackStep,
+                            new Node\Expr\ConstFetch(new Node\Name('null')),
+                            $origVal
+                        );
+                    }
+                } else {
+                    $postCheckKeyTracker = $trackCall;
+                }
+            } else {
+                $preIncKey = new Node\Expr\PreInc(new Node\Expr\Variable('__typephpGenKey'));
+
+                if (! $wrapYield) {
                     $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
-                    $preEvalHoistedValue = [
-                        new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'))), $falseNode, clone $falseNode),
-                        clone $valTemp,
-                    ];
+                    $incStep = new Node\Expr\Ternary($preIncKey, $falseNode, clone $falseNode);
+                    $origVal = $n->value ?? new Node\Expr\ConstFetch(new Node\Name('null'));
+
+                    if ($n->value !== null && ! FunctionContractInjector::isTrivialPureReturnExpr($n->value)) {
+                        $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                        $evalValFirst = new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $origVal), clone $falseNode, clone $falseNode);
+                        $n->value = new Node\Expr\Ternary(
+                            new Node\Expr\BinaryOp\BooleanOr($evalValFirst, $incStep),
+                            new Node\Expr\ConstFetch(new Node\Name('null')),
+                            clone $valTemp
+                        );
+                    } else {
+                        $n->value = new Node\Expr\Ternary(
+                            $incStep,
+                            new Node\Expr\ConstFetch(new Node\Name('null')),
+                            $origVal
+                        );
+                    }
+                    $checkKeyExpr = new Node\Scalar\LNumber(0);
+                } else {
+                    $checkKeyExpr = new Node\Expr\BinaryOp\Plus(
+                        new Node\Expr\Variable('__typephpGenKey'),
+                        new Node\Scalar\LNumber(1)
+                    );
+                    $postCheckKeyTracker = $preIncKey;
+
+                    if ($n->value !== null && ! FunctionContractInjector::isTrivialPureReturnExpr($n->value)) {
+                        $valTemp = new Node\Expr\Variable('__typephpYldVal' . $yieldKeyIndex);
+                        $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                        $preEvalHoistedValue = [
+                            new Node\Expr\Ternary(new Node\Expr\Assign($valTemp, $n->value), $falseNode, clone $falseNode),
+                            clone $valTemp,
+                        ];
+                    }
                 }
             }
         } elseif ($n->key !== null) {
@@ -1499,13 +1551,23 @@ final class ClosureContractInjector
                 ]
             );
 
+            $yieldSuccessExpr = new Node\Expr\Variable('__typephpYld');
+            if ($postCheckKeyTracker !== null) {
+                $falseNode = new Node\Expr\ConstFetch(new Node\Name('false'));
+                $yieldSuccessExpr = new Node\Expr\Ternary(
+                    new Node\Expr\Ternary($postCheckKeyTracker, $falseNode, clone $falseNode),
+                    new Node\Expr\ConstFetch(new Node\Name('null')),
+                    $yieldSuccessExpr
+                );
+            }
+
             $wrappedVal = new Node\Expr\Ternary(
                 new Node\Expr\Instanceof_(
                     new Node\Expr\Assign(new Node\Expr\Variable('__typephpYld'), $checkYieldCall),
                     new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
                 ),
                 FunctionContractInjector::buildTypeErrorThrowExpr(new Node\Expr\Variable('__typephpYld'), $n->getStartLine()),
-                new Node\Expr\Variable('__typephpYld')
+                $yieldSuccessExpr
             );
 
             $n->value = $preEvalHoistedValue !== null
@@ -1563,29 +1625,102 @@ final class ClosureContractInjector
     }
 
     /**
-     * Prepends outer closure `@phpstan-type` definitions into the descriptor docblock so nested closures
-     * can resolve outer closure aliases at runtime even when the outer closure has no reflection entry.
+     * @return array<string, true>
+     */
+    private static function extractLocallyDefinedAliasNames(PhpDocNode $phpDocNode): array
+    {
+        $defined = [];
+
+        foreach ([...$phpDocNode->getTagsByName('@phpstan-type'), ...$phpDocNode->getTagsByName('@psalm-type')] as $tag) {
+            if ($tag->value instanceof TypeAliasTagValueNode) {
+                $defined[$tag->value->alias] = true;
+            }
+        }
+
+        foreach ([...$phpDocNode->getTagsByName('@phpstan-import-type'), ...$phpDocNode->getTagsByName('@psalm-import-type')] as $tag) {
+            if ($tag->value instanceof TypeAliasImportTagValueNode) {
+                $defined[$tag->value->importedAs ?? $tag->value->importedAlias] = true;
+            }
+        }
+
+        return $defined;
+    }
+
+    /**
+     * Prepends outer closure `@phpstan-type` definitions (both plain and generic) into the descriptor
+     * docblock so nested closures can resolve outer closure aliases at runtime even when the outer
+     * closure has no reflection entry.
      *
      * @param array<string, TypeNode|GenericTypeAlias> $enclosingClosureAliases
+     * @param array<string, true> $locallyDefinedAliases
      */
-    private static function embedEnclosingClosureAliases(string $docText, array $enclosingClosureAliases): string
-    {
-        if ($enclosingClosureAliases === []) {
+    private static function embedEnclosingClosureAliases(
+        string $docText,
+        array $enclosingClosureAliases,
+        array $locallyDefinedAliases = []
+    ): string {
+        if ($enclosingClosureAliases === [] || ! str_starts_with($docText, '/**')) {
             return $docText;
         }
 
         $syntheticLines = [];
+        /** @var array<string, true> $emitted */
+        $emitted = $locallyDefinedAliases;
+
         foreach ($enclosingClosureAliases as $aName => $aEntry) {
-            if ($aEntry instanceof TypeNode) {
-                $syntheticLines[] = ' * @phpstan-type ' . $aName . ' ' . (string) $aEntry;
+            if (isset($emitted[$aName])) {
+                continue;
+            }
+
+            if ($aEntry instanceof GenericTypeAlias) {
+                foreach ($aEntry->scopeAliases as $siblingName => $siblingAlias) {
+                    if (! isset($emitted[$siblingName]) && ! isset($enclosingClosureAliases[$siblingName])) {
+                        $syntheticLines[] = self::formatGenericAliasTag($siblingName, $siblingAlias);
+                        $emitted[$siblingName] = true;
+                    }
+                }
+
+                $syntheticLines[] = self::formatGenericAliasTag($aName, $aEntry);
+                $emitted[$aName] = true;
+            } else {
+                $typeStr = preg_replace('/[\r\n]+/', ' ', (string) $aEntry) ?? (string) $aEntry;
+                $syntheticLines[] = ' * @phpstan-type ' . $aName . ' ' . $typeStr;
+                $emitted[$aName] = true;
             }
         }
 
-        if ($syntheticLines === [] || ! str_starts_with($docText, '/**')) {
+        if ($syntheticLines === []) {
             return $docText;
         }
 
-        return "/**\n" . implode("\n", $syntheticLines) . "\n" . substr($docText, 3);
+        $rest = ltrim(substr($docText, 3), "\r\n");
+        if (! str_contains($rest, "\n")) {
+            $rest = ' * ' . ltrim($rest);
+        }
+
+        return "/**\n" . implode("\n", $syntheticLines) . "\n" . $rest;
+    }
+
+    private static function formatGenericAliasTag(string $aliasName, GenericTypeAlias $alias): string
+    {
+        $paramParts = [];
+        foreach ($alias->templateTypes as $tTag) {
+            $part = $tTag->name;
+            if ($tTag->bound !== null) {
+                $part .= ' of ' . (string) $tTag->bound;
+            }
+            if ($tTag->lowerBound !== null) {
+                $part .= ' super ' . (string) $tTag->lowerBound;
+            }
+            if ($tTag->default !== null) {
+                $part .= ' = ' . (string) $tTag->default;
+            }
+            $paramParts[] = $part;
+        }
+
+        $bodyStr = preg_replace('/[\r\n]+/', ' ', (string) $alias->type) ?? (string) $alias->type;
+
+        return ' * @phpstan-type ' . $aliasName . '<' . implode(', ', $paramParts) . '> ' . $bodyStr;
     }
 
     /**

@@ -28,8 +28,10 @@ use PHPStan\PhpDocParser\ParserConfig;
 use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
+use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
@@ -1855,6 +1857,10 @@ final class InlineChecker
             $node = $node->type;
         }
 
+        if ($node instanceof BoundedAliasTypeNode) {
+            return true;
+        }
+
         if ($node instanceof ThisTypeNode || $node instanceof OffsetAccessTypeNode || $node instanceof ConditionalTypeNode || $node instanceof ConditionalTypeForParameterNode || $node instanceof TemplateDeclarationTypeNode) {
             return true;
         }
@@ -1975,6 +1981,10 @@ final class InlineChecker
     {
         while ($node instanceof NullableTypeNode) {
             $node = $node->type;
+        }
+
+        if ($node instanceof InvalidGenericAliasBoundTypeNode || $node instanceof BoundedAliasTypeNode) {
+            return true;
         }
 
         $checkArrays = Config::isInlineArraysEnabled();

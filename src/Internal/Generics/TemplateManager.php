@@ -36,8 +36,10 @@ use TypePHP\Internal\Checker\MemberAssignChecker;
 use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
+use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
 use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockParser;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 use TypePHP\Internal\Resolver\HierarchyResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
@@ -3851,6 +3853,18 @@ final class TemplateManager
      */
     public static function checkVariance(TypeNode $existing, TypeNode $expected, string $variance): bool
     {
+        if ($existing instanceof InvalidGenericAliasBoundTypeNode || $expected instanceof InvalidGenericAliasBoundTypeNode) {
+            return false;
+        }
+
+        if ($existing instanceof BoundedAliasTypeNode) {
+            $existing = $existing->inner;
+        }
+
+        if ($expected instanceof BoundedAliasTypeNode) {
+            $expected = $expected->inner;
+        }
+
         if ($existing === $expected || $variance === GenericTypeNode::VARIANCE_BIVARIANT) {
             return true;
         }
@@ -5163,6 +5177,21 @@ final class TemplateManager
      */
     private static function resolveTypeNodeAst(TypeNode $n, \ReflectionClass $ref): TypeNode
     {
+        if ($n instanceof BoundedAliasTypeNode) {
+            $resolvedInner = self::resolveTypeNodeAst($n->inner, $ref);
+            $resolvedConstraints = [];
+            foreach ($n->constraints as $constraint) {
+                $resolvedConstraints[] = [
+                    'alias' => $constraint['alias'],
+                    'template' => $constraint['template'],
+                    'arg' => self::resolveTypeNodeAst($constraint['arg'], $ref),
+                    'bound' => self::resolveTypeNodeAst($constraint['bound'], $ref),
+                ];
+            }
+
+            return (new BoundedAliasTypeNode($resolvedInner, $resolvedConstraints))->evaluateConstraints();
+        }
+
         if ($n instanceof IdentifierTypeNode) {
             $lower = strtolower($n->name);
             if ($lower === 'self' || $lower === 'static' || $lower === '$this') {

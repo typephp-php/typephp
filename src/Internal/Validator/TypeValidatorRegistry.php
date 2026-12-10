@@ -16,6 +16,8 @@ use PHPStan\PhpDocParser\Ast\Type\ObjectShapeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
+use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
+use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
 use TypePHP\Internal\Util\ClassNameValidator;
 
 /**
@@ -155,6 +157,24 @@ final class TypeValidatorRegistry
 
         if ($node instanceof CallableTypeNode) {
             return $this->callableValidator->validate($value, $node, $context, $this, $isSensitive);
+        }
+
+        if ($node instanceof InvalidGenericAliasBoundTypeNode) {
+            return $node->createError($context);
+        }
+
+        if ($node instanceof BoundedAliasTypeNode) {
+            $evaluated = $node->evaluateConstraints();
+            if ($evaluated instanceof InvalidGenericAliasBoundTypeNode) {
+                return $evaluated->createError($context);
+            }
+
+            return $this->validate(
+                $value,
+                $evaluated instanceof BoundedAliasTypeNode ? $evaluated->inner : $evaluated,
+                $context,
+                $isSensitive
+            );
         }
 
         return null;

@@ -105,7 +105,7 @@ final class IterableWrapper
     private static array $iterablePlanCache = [];
 
     /**
-     * @var array<string, array<string, array<string, ?array{0: ?TypeNode, 1: ?TypeNode}>>>
+     * @var array<string, array<string, array<string, ?array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode}>>>
      */
     private static array $resolvedIterableCache = [];
 
@@ -187,8 +187,9 @@ final class IterableWrapper
             return $iterable;
         }
 
-        [$keyTypeNode, $itemTypeNode] = self::extractKeyAndItemTypeNodes($traversableNode, $aliases);
-        if (self::isUnconstrainedKey($keyTypeNode) && self::isUnconstrained($itemTypeNode)) {
+        [$keyTypeNode, $itemTypeNode, $sendTypeNode] = self::extractKeyAndItemTypeNodes($traversableNode, $aliases);
+        $hasSendCheck = $iterable instanceof Generator && ! self::isUnconstrained($sendTypeNode);
+        if (self::isUnconstrainedKey($keyTypeNode) && self::isUnconstrained($itemTypeNode) && ! $hasSendCheck) {
             return $iterable;
         }
 
@@ -202,7 +203,9 @@ final class IterableWrapper
             return new IteratorProxy($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra);
         }
 
-        return self::wrapGenerator($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra);
+        $sendCheckCallback = self::createSendValidationCallback($registry, $sendTypeNode, $function);
+
+        return self::wrapGenerator($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra, $sendCheckCallback);
     }
 
     /**
@@ -229,7 +232,12 @@ final class IterableWrapper
             return $iterable;
         }
 
-        [$keyTypeNode, $itemTypeNode] = $keyAndItem;
+        [$keyTypeNode, $itemTypeNode, $sendTypeNode] = $keyAndItem;
+
+        $hasSendCheck = $iterable instanceof Generator && ! self::isUnconstrained($sendTypeNode);
+        if (self::isUnconstrainedKey($keyTypeNode) && self::isUnconstrained($itemTypeNode) && ! $hasSendCheck) {
+            return $iterable;
+        }
 
         $prefix = ($paramName === 'return') ? "$function(): Return iterator" : "$function(): Iterator \$$paramName";
         $typeCheckCallback = self::createValidationCallback($registry, $keyTypeNode, $itemTypeNode, $prefix, $function);
@@ -246,11 +254,13 @@ final class IterableWrapper
             return new IteratorProxy($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra);
         }
 
-        return self::wrapGenerator($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra);
+        $sendCheckCallback = self::createSendValidationCallback($registry, $sendTypeNode, $function);
+
+        return self::wrapGenerator($iterable, $typeCheckCallback, $keyOp, $keyExtra, $valOp, $valExtra, $sendCheckCallback);
     }
 
     /**
-     * @return array{0: ?TypeNode, 1: ?TypeNode}|null
+     * @return array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode}|null
      */
     private static function resolveKeyAndItemTypes(
         string $effectiveFunction,
@@ -364,9 +374,9 @@ final class IterableWrapper
 
         $result = null;
         if (isset(self::STANDARD_ITERABLES[$baseName])) {
-            [$keyTypeNode, $itemTypeNode] = self::extractKeyAndItemTypeNodes($typeNode, $plan['aliases']);
-            if (! self::isUnconstrainedKey($keyTypeNode) || ! self::isUnconstrained($itemTypeNode)) {
-                $result = [$keyTypeNode, $itemTypeNode];
+            [$keyTypeNode, $itemTypeNode, $sendTypeNode] = self::extractKeyAndItemTypeNodes($typeNode, $plan['aliases']);
+            if (! self::isUnconstrainedKey($keyTypeNode) || ! self::isUnconstrained($itemTypeNode) || ! self::isUnconstrained($sendTypeNode)) {
+                $result = [$keyTypeNode, $itemTypeNode, $sendTypeNode];
             }
         }
 
@@ -425,11 +435,11 @@ final class IterableWrapper
     }
 
     /**
-     * Extracts key and value TypeNodes from an iterable type node AST or type alias.
+     * Extracts key, value, and send (TSend) TypeNodes from an iterable type node AST or type alias.
      *
      * @param array<string, TypeNode|GenericTypeAlias> $aliases
      *
-     * @return array{?TypeNode, ?TypeNode}
+     * @return array{?TypeNode, ?TypeNode, ?TypeNode}
      */
     private static function extractKeyAndItemTypeNodes(?TypeNode $typeNode, array $aliases): array
     {
@@ -442,20 +452,25 @@ final class IterableWrapper
 
         $itemTypeNode = null;
         $keyTypeNode = null;
+        $sendTypeNode = null;
 
         if ($typeNode instanceof GenericTypeNode) {
             $typesCount = \count($typeNode->genericTypes);
             if ($typesCount === 1) {
                 $itemTypeNode = $typeNode->genericTypes[0];
-            } elseif ($typesCount >= 2) {
+            } elseif ($typesCount === 2) {
                 $keyTypeNode = $typeNode->genericTypes[0];
                 $itemTypeNode = $typeNode->genericTypes[1];
+            } elseif ($typesCount >= 3) {
+                $keyTypeNode = $typeNode->genericTypes[0];
+                $itemTypeNode = $typeNode->genericTypes[1];
+                $sendTypeNode = $typeNode->genericTypes[2];
             }
         } elseif ($typeNode instanceof ArrayTypeNode) {
             $itemTypeNode = $typeNode->type;
         }
 
-        return [$keyTypeNode, $itemTypeNode];
+        return [$keyTypeNode, $itemTypeNode, $sendTypeNode];
     }
 
     /**
@@ -713,13 +728,49 @@ final class IterableWrapper
     }
 
     /**
-     * Wraps an iterable generator in an interceptor generator to evaluate type checks on each yield.
-     * Advances generators using valid()/current()/next() without calling rewind() on already-started generators.
+     * Builds a validation closure to enforce TSend on values sent into a wrapped Generator.
      *
+     * @return (\Closure(mixed): void)|null
+     */
+    private static function createSendValidationCallback(
+        TypeValidatorRegistry $registry,
+        ?TypeNode $sendTypeNode,
+        string $function = ''
+    ): ?\Closure {
+        if ($sendTypeNode === null || self::isUnconstrained($sendTypeNode)) {
+            return null;
+        }
+
+        $context = ($function !== '' ? "{$function}(): " : '') . 'Generator sent value (TSend)';
+
+        return static function (mixed $sent) use ($registry, $sendTypeNode, $context, $function): void {
+            if ($sent === null) {
+                return;
+            }
+
+            $err = $registry->validate($sent, $sendTypeNode, $context);
+            if ($err !== null) {
+                if ($function !== '' ? CallerBoundaryResolver::shouldBypass($function) : (Config::isVendorBoundaryOnlyEnabled() && CallerBoundaryResolver::isCallerVendor())) {
+                    return;
+                }
+                if (IgnoreManager::isCallerIgnored()) {
+                    return;
+                }
+
+                $handled = ViolationCollector::handle($err, 'send', null, function: $function);
+                if ($handled instanceof ErrorMessage) {
+                    throw ErrorFactory::prepareException(new TypePHPTypeError($err->getMessage()));
+                }
+            }
+        };
+    }
+
+    /**
      * @param iterable<mixed, mixed> $iterable
      * @param \Closure(mixed, mixed): void $typeCheckCallback
      * @param string|int|array<int, string>|null $keyExtra
      * @param string|int|array<int, string>|null $valExtra
+     * @param (\Closure(mixed): void)|null $sendCheckCallback
      *
      * @return Generator<mixed, mixed>
      */
@@ -730,6 +781,7 @@ final class IterableWrapper
         string|int|array|null $keyExtra = null,
         int $valOp = self::OP_FALLBACK,
         string|int|array|null $valExtra = null,
+        ?\Closure $sendCheckCallback = null,
     ): Generator {
         if ($iterable instanceof Generator) {
             while ($iterable->valid()) {
@@ -820,11 +872,27 @@ final class IterableWrapper
                 if (! $valOk) {
                     $typeCheckCallback($key, $value);
                 }
-                yield $key => $value;
-                $iterable->next();
+
+                try {
+                    $sent = yield $key => $value;
+                } catch (\Throwable $e) {
+                    $iterable->throw($e);
+
+                    continue;
+                }
+
+                if ($sendCheckCallback !== null && $sent !== null) {
+                    $sendCheckCallback($sent);
+                }
+
+                $iterable->send($sent);
             }
 
-            return;
+            try {
+                return $iterable->getReturn();
+            } catch (\Exception) {
+                return null;
+            }
         }
 
         foreach ($iterable as $key => $value) {
@@ -854,13 +922,18 @@ final class IterableWrapper
         }
 
         if (\count($matches) > 1) {
-            [$firstKey, $firstItem] = self::extractKeyAndItemTypeNodes($matches[0], $aliases);
+            [$firstKey, $firstItem, $firstSend] = self::extractKeyAndItemTypeNodes($matches[0], $aliases);
             $firstKeyStr = $firstKey !== null ? (string) $firstKey : '';
             $firstItemStr = $firstItem !== null ? (string) $firstItem : '';
+            $firstSendStr = $firstSend !== null ? (string) $firstSend : '';
 
             for ($i = 1, $count = \count($matches); $i < $count; $i++) {
-                [$k, $v] = self::extractKeyAndItemTypeNodes($matches[$i], $aliases);
-                if (($k !== null ? (string) $k : '') !== $firstKeyStr || ($v !== null ? (string) $v : '') !== $firstItemStr) {
+                [$k, $v, $s] = self::extractKeyAndItemTypeNodes($matches[$i], $aliases);
+                if (
+                    ($k !== null ? (string) $k : '') !== $firstKeyStr
+                    || ($v !== null ? (string) $v : '') !== $firstItemStr
+                    || ($s !== null ? (string) $s : '') !== $firstSendStr
+                ) {
                     return null;
                 }
             }
