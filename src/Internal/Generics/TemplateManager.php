@@ -1133,6 +1133,22 @@ final class TemplateManager
             }
 
             if ($dirty && $fbMap !== null) {
+                $rawMappings = self::$classInheritedRawMappingsCache[$instance::class] ?? [];
+                if ($rawMappings !== []) {
+                    $declaredList = self::getDeclaredClassTemplateNames($instance::class);
+                    if ($declaredList !== []) {
+                        $declaredSet = array_fill_keys($declaredList, true);
+                        foreach (array_keys($fbMap) as $fbTName) {
+                            if (isset($rawMappings[$fbTName]) && $rawMappings[$fbTName] instanceof IdentifierTypeNode) {
+                                $childName = $rawMappings[$fbTName]->name;
+                                if (isset($declaredSet[$childName]) && ! isset($preExistingBindings[$childName])) {
+                                    $fbMap[$childName] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 self::$fallbackBoundTemplates ??= new WeakMap();
                 self::$fallbackBoundTemplates[$instance] = $fbMap;
                 self::$fallbackBoundClasses[$instance::class] = true;
@@ -1862,14 +1878,13 @@ final class TemplateManager
 
             $className = $thisObj::class;
             if (! isset(self::$noInheritedBindingsClasses[$className])) {
-                $rawMappings = self::$classInheritedRawMappingsCache[$className] ?? [];
-                foreach ($rawMappings as $tName => $rawNode) {
-                    if (DocblockParser::typeReferencesTemplate($rawNode, [$templateName => true])) {
-                        $bindings[$tName] = TemplateSubstitutor::substitute($rawNode, $bindings);
-                    }
+                if (! isset(self::$classInheritedRawMappingsCache[$className])) {
+                    self::getClassInheritedBindings($className);
                 }
+                self::syncMappedTemplateBindings($thisObj, $bindings, $templateName, $inferredType, false, true);
             }
 
+            self::$instanceTemplateBindings ??= new WeakMap();
             self::$instanceTemplateBindings[$thisObj] = $bindings;
             if ($prev !== null) {
                 self::invalidateInstanceCaches($thisObj);
@@ -2674,6 +2689,7 @@ final class TemplateManager
         self::$propagationStack[$oid] = true;
 
         $propIds = [];
+        $hasUninitialized = false;
 
         try {
             $className = $instance::class;
@@ -2692,12 +2708,14 @@ final class TemplateManager
 
                 if (\PHP_VERSION_ID >= 80400 && $prop->isLazy($instance)) {
                     $propIds[] = -1;
+                    $hasUninitialized = true;
 
                     continue;
                 }
 
                 if (! $prop->isInitialized($instance)) {
                     $propIds[] = -1;
+                    $hasUninitialized = true;
 
                     continue;
                 }
@@ -2763,11 +2781,13 @@ final class TemplateManager
                 }
             }
 
-            self::$propagatedBindingsCache ??= new WeakMap();
-            self::$propagatedBindingsCache[$instance] = [
-                'bindings' => $instanceBindings,
-                'propIds' => $propIds,
-            ];
+            if (! $hasUninitialized) {
+                self::$propagatedBindingsCache ??= new WeakMap();
+                self::$propagatedBindingsCache[$instance] = [
+                    'bindings' => $instanceBindings,
+                    'propIds' => $propIds,
+                ];
+            }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
         } finally {
@@ -2993,6 +3013,125 @@ final class TemplateManager
     }
 
     /**
+     * Synchronizes a bound template across the concrete instance's inherited raw
+     * template mappings in both directions:
+     * - Reverse: parent/interface template -> concrete class's declared templates (e.g. V -> E)
+     * - Forward: updated templates -> any derived ancestor/sibling templates (e.g. L -> M)
+     *
+     * @param array<string, TypeNode> $bindings
+     */
+    private static function syncMappedTemplateBindings(
+        object $instance,
+        array &$bindings,
+        string $templateName,
+        TypeNode $boundNode,
+        bool $isFallback,
+        bool $allowOverwriteExisting
+    ): void {
+        $actualClass = $instance::class;
+        $rawMappings = self::$classInheritedRawMappingsCache[$actualClass] ?? [];
+        if ($rawMappings === []) {
+            return;
+        }
+
+        /** @var list<string> $updatedNames */
+        $updatedNames = [$templateName];
+
+        if (isset($rawMappings[$templateName])) {
+            $declaredList = self::getDeclaredClassTemplateNames($actualClass);
+            if ($declaredList !== []) {
+                $declaredSet = array_fill_keys($declaredList, true);
+                /** @var array<string, TypeNode> $reverseExtracted */
+                $reverseExtracted = [];
+                self::extractReverseTemplateBindings($rawMappings[$templateName], $boundNode, $declaredSet, $reverseExtracted);
+
+                foreach ($reverseExtracted as $childTName => $childTypeNode) {
+                    if ($childTName === $templateName) {
+                        continue;
+                    }
+
+                    $canWrite = ! isset($bindings[$childTName])
+                        || $allowOverwriteExisting
+                        || self::isFallbackBound($instance, $childTName)
+                        || self::isUnspecializedType($bindings[$childTName]);
+
+                    if ($canWrite) {
+                        $bindings[$childTName] = $childTypeNode;
+                        if ($isFallback) {
+                            self::markFallbackBound($instance, $childTName);
+                        } else {
+                            self::clearFallbackBound($instance, $childTName);
+                        }
+                        $updatedNames[] = $childTName;
+                    }
+                }
+            }
+        }
+
+        $updatedSet = array_fill_keys($updatedNames, true);
+        foreach ($rawMappings as $tName => $rawNode) {
+            if (isset($updatedSet[$tName])) {
+                continue;
+            }
+
+            if (DocblockParser::typeReferencesTemplate($rawNode, $updatedSet)) {
+                $bindings[$tName] = TemplateSubstitutor::substitute($rawNode, $bindings);
+                if ($isFallback) {
+                    self::markFallbackBound($instance, $tName);
+                } elseif ($allowOverwriteExisting) {
+                    self::clearFallbackBound($instance, $tName);
+                }
+            }
+        }
+    }
+
+    /**
+     * Extracts concrete child template bindings from an ancestor mapping pattern
+     * (handles both direct renames like V -> E and structural wrappers like V -> list<E>).
+     *
+     * @param array<string, true> $declaredSet
+     * @param array<string, TypeNode> $extracted
+     */
+    private static function extractReverseTemplateBindings(
+        TypeNode $pattern,
+        TypeNode $concrete,
+        array $declaredSet,
+        array &$extracted
+    ): void {
+        if ($pattern instanceof IdentifierTypeNode) {
+            if (isset($declaredSet[$pattern->name]) && ! isset($extracted[$pattern->name])) {
+                $extracted[$pattern->name] = $concrete;
+            }
+
+            return;
+        }
+
+        if ($pattern instanceof ArrayTypeNode && $concrete instanceof ArrayTypeNode) {
+            self::extractReverseTemplateBindings($pattern->type, $concrete->type, $declaredSet, $extracted);
+
+            return;
+        }
+
+        if ($pattern instanceof NullableTypeNode && $concrete instanceof NullableTypeNode) {
+            self::extractReverseTemplateBindings($pattern->type, $concrete->type, $declaredSet, $extracted);
+
+            return;
+        }
+
+        if (
+            $pattern instanceof GenericTypeNode
+            && $concrete instanceof GenericTypeNode
+            && strtolower((string) $pattern->type) === strtolower((string) $concrete->type)
+        ) {
+            foreach ($pattern->genericTypes as $idx => $pArg) {
+                if (isset($concrete->genericTypes[$idx])) {
+                    self::extractReverseTemplateBindings($pArg, $concrete->genericTypes[$idx], $declaredSet, $extracted);
+                }
+            }
+        }
+    }
+
+    /**
      * @param array<string, string> $classVariances
      * @param array<string, TypeNode> $candidateBindings
      */
@@ -3087,6 +3226,8 @@ final class TemplateManager
                 if (! $isWildcardOrMixed && ! $refineOnly && ! $isParamContext && self::isFallbackBound($instance, $templateName)) {
                     $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                     $bindings[$templateName] = $expectedTypeNode;
+                    self::syncMappedTemplateBindings($instance, $bindings, $templateName, $expectedTypeNode, false, true);
+                    self::$instanceTemplateBindings ??= new WeakMap();
                     self::$instanceTemplateBindings[$instance] = $bindings;
                     self::invalidateInstanceCaches($instance);
                     self::clearFallbackBound($instance, $templateName);
@@ -3095,16 +3236,7 @@ final class TemplateManager
                 if (($forceBind && ! $refineOnly) || ($isReturnContext && self::isGeneratorInferred($instance))) {
                     $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                     $bindings[$templateName] = $expectedTypeNode;
-
-                    $rawMappings = self::$classInheritedRawMappingsCache[$instance::class] ?? [];
-                    foreach ($rawMappings as $tName => $rawNode) {
-                        if (DocblockParser::typeReferencesTemplate($rawNode, [$templateName => true])) {
-                            $bindings[$tName] = TemplateSubstitutor::substitute($rawNode, $bindings);
-                            if (! $isWildcardOrMixed && ! $refineOnly) {
-                                self::clearFallbackBound($instance, $tName);
-                            }
-                        }
-                    }
+                    self::syncMappedTemplateBindings($instance, $bindings, $templateName, $expectedTypeNode, $isWildcardOrMixed, ! $isWildcardOrMixed && ! $refineOnly);
 
                     self::$instanceTemplateBindings ??= new WeakMap();
                     self::$instanceTemplateBindings[$instance] = $bindings;
@@ -3131,16 +3263,7 @@ final class TemplateManager
                     if ($isFallbackOrUnspecialized || ($isReturnContext && ! $strictInvariance)) {
                         $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                         $bindings[$templateName] = $expectedTypeNode;
-
-                        $rawMappings = self::$classInheritedRawMappingsCache[$instance::class] ?? [];
-                        foreach ($rawMappings as $tName => $rawNode) {
-                            if (DocblockParser::typeReferencesTemplate($rawNode, [$templateName => true])) {
-                                $bindings[$tName] = TemplateSubstitutor::substitute($rawNode, $bindings);
-                                if (! $isWildcardOrMixed && ! $refineOnly) {
-                                    self::clearFallbackBound($instance, $tName);
-                                }
-                            }
-                        }
+                        self::syncMappedTemplateBindings($instance, $bindings, $templateName, $expectedTypeNode, $isWildcardOrMixed, ! $isWildcardOrMixed);
 
                         self::$instanceTemplateBindings ??= new WeakMap();
                         self::$instanceTemplateBindings[$instance] = $bindings;
@@ -3161,6 +3284,8 @@ final class TemplateManager
                     if ($isWrapping || $isUnwrapping) {
                         $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                         $bindings[$templateName] = $expectedTypeNode;
+                        self::syncMappedTemplateBindings($instance, $bindings, $templateName, $expectedTypeNode, $isWildcardOrMixed, ! $isWildcardOrMixed);
+                        self::$instanceTemplateBindings ??= new WeakMap();
                         self::$instanceTemplateBindings[$instance] = $bindings;
                         self::invalidateInstanceCaches($instance);
                         self::clearFallbackBound($instance, $templateName);
@@ -3208,15 +3333,14 @@ final class TemplateManager
                 self::clearFallbackBound($instance, $templateName);
             }
 
-            $rawMappings = self::$classInheritedRawMappingsCache[$instance::class] ?? [];
-            foreach ($rawMappings as $tName => $rawNode) {
-                if (DocblockParser::typeReferencesTemplate($rawNode, [$templateName => true])) {
-                    $bindings[$tName] = TemplateSubstitutor::substitute($rawNode, $bindings);
-                    if (! $isWildcardOrMixed && ! $refineOnly) {
-                        self::clearFallbackBound($instance, $tName);
-                    }
-                }
-            }
+            self::syncMappedTemplateBindings(
+                $instance,
+                $bindings,
+                $templateName,
+                $boundNode,
+                $isWildcardOrMixed,
+                ! $isWildcardOrMixed && ! $refineOnly
+            );
 
             $map[$instance] = $bindings;
             self::invalidateInstanceCaches($instance);

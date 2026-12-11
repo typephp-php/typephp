@@ -341,7 +341,8 @@ final class ParamChecker
         TypeValidatorRegistry $registry,
         string $effectiveFunction = '',
         ?array $contract = null,
-        ?string &$pushedFrameKey = null
+        ?string &$pushedFrameKey = null,
+        bool $suppressErrors = false
     ): ?ErrorMessage {
         if (! Config::isParamsEnabled()) {
             return null;
@@ -390,6 +391,10 @@ final class ParamChecker
         $sensitiveParams = $contract['sensitiveParams'] ?? [];
 
         if (! $paramsUseGenerics && ! $hasMethodTemplates && \count($aliases) === 0 && ! $paramsAreDynamic) {
+            if ($suppressErrors) {
+                return null;
+            }
+
             return self::validateSimpleParams(
                 $contract['constrainedTypes'] ?? $contract['types'],
                 $vars,
@@ -419,8 +424,8 @@ final class ParamChecker
         $selfVerifiedParams = [];
 
         if ($allTemplates !== [] && $paramsUseGenerics && ($contract['paramsNeedPreInference'] ?? true)) {
-            $preInferErr = self::preInferGenericTemplates($contract['types'], $vars, $effectiveFunction, $thisObj, $allTemplates, $classTemplates, $selfVerifiedParams);
-            if ($preInferErr !== null) {
+            $preInferErr = self::preInferGenericTemplates($contract['types'], $vars, $effectiveFunction, $thisObj, $allTemplates, $classTemplates, $selfVerifiedParams, $suppressErrors);
+            if ($preInferErr !== null && ! $suppressErrors) {
                 return $preInferErr;
             }
         }
@@ -456,7 +461,8 @@ final class ParamChecker
             $functionKind === self::KIND_CONSTRUCT,
             $contract['hasCrossReferencedBounds'] ?? true,
             $selfVerifiedParams,
-            $contract['byRefInvariantParams'] ?? []
+            $contract['byRefInvariantParams'] ?? [],
+            $suppressErrors
         );
     }
 
@@ -770,7 +776,8 @@ final class ParamChecker
         bool $isConstructor = false,
         bool $hasCrossReferencedBounds = true,
         array $selfVerifiedParams = [],
-        array $byRefInvariantParams = []
+        array $byRefInvariantParams = [],
+        bool $suppressErrors = false
     ): ?ErrorMessage {
         $templateCount = \count($allTemplates);
         $hasClassTemplates = \count($classTemplates) > 0;
@@ -783,6 +790,17 @@ final class ParamChecker
 
             if (isset($selfVerifiedParams[$paramName])) {
                 continue;
+            }
+
+            if ($suppressErrors) {
+                $baseType = $baseTypes[$paramName];
+                $val = $vars[$paramName];
+                if (
+                    ! DocblockParser::typeReferencesTemplate($baseType, $allTemplates)
+                    && ! (\is_object($val) && $baseType instanceof GenericTypeNode)
+                ) {
+                    continue;
+                }
             }
 
             if ($isFirstParam) {
@@ -820,12 +838,12 @@ final class ParamChecker
                 isset($byRefInvariantParams[$paramName])
             );
 
-            if ($err !== null) {
+            if ($err !== null && ! $suppressErrors) {
                 return $err;
             }
         }
 
-        if ($hasCrossReferencedBounds && $templateCount > 0) {
+        if (! $suppressErrors && $hasCrossReferencedBounds && $templateCount > 0) {
             return self::validateCrossReferencedTemplateBounds(
                 $contractTypes,
                 $baseTypes,
@@ -982,7 +1000,8 @@ final class ParamChecker
         ?object $thisObj,
         array $templates,
         array $classTemplates = [],
-        array &$selfVerifiedParams = []
+        array &$selfVerifiedParams = [],
+        bool $suppressErrors = false
     ): ?ErrorMessage {
         if ($types === []) {
             return null;
@@ -994,7 +1013,7 @@ final class ParamChecker
             foreach ($vars as $v) {
                 if ($v instanceof \Closure) {
                     $err = self::inferTemplatesFromClosures($types, $vars, $effectiveFunction, $thisObj, $templates, $classTemplates);
-                    if ($err !== null) {
+                    if ($err !== null && ! $suppressErrors) {
                         return $err;
                     }
 

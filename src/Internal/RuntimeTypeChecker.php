@@ -1940,9 +1940,8 @@ final class RuntimeTypeChecker
             }
         }
 
-        if (! isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction]) && CallerBoundaryResolver::shouldBypass($effectiveFunction)) {
-            return null;
-        }
+        $bypassViolations = ! isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])
+            && CallerBoundaryResolver::shouldBypass($effectiveFunction);
 
         $functionKind = ParamChecker::$functionKindCache[$effectiveFunction] ??= ParamChecker::detectFunctionKind($effectiveFunction);
 
@@ -1951,6 +1950,74 @@ final class RuntimeTypeChecker
         }
 
         if ($functionKind === ParamChecker::KIND_MAGIC_GET) {
+            return null;
+        }
+
+        if ($bypassViolations) {
+            if ($functionKind === ParamChecker::KIND_MAGIC_CALL) {
+                return null;
+            }
+
+            if (
+                isset(ParamChecker::$noParamContractCache[$effectiveFunction])
+                && ! (self::$hasMethodTemplatesCache[$effectiveFunction] ?? false)
+            ) {
+                return null;
+            }
+
+            $contract = DocblockParser::parse($effectiveFunction);
+            $needsGenericReification = ($thisObj !== null && $functionKind === ParamChecker::KIND_CONSTRUCT && $contract['classTemplates'] !== [])
+                || ($contract['returnUsesGenerics'] && ($contract['templates'] !== [] || ($thisObj === null && $contract['classTemplates'] !== [])))
+                || ($thisObj !== null && $contract['hasSelfOutContract'] && $contract['templates'] !== [])
+                || ($thisObj !== null && $contract['classTemplates'] !== [] && $contract['paramsUseGenerics'] && ! TemplateManager::hasInstanceBindings($thisObj));
+
+            if (! $needsGenericReification) {
+                return null;
+            }
+
+            $registry = self::$registry ??= new TypeValidatorRegistry();
+            $pushedFrameKey = null;
+
+            try {
+                ParamChecker::checkParams(
+                    $function,
+                    $vars,
+                    $thisOrClass,
+                    $registry,
+                    $effectiveFunction,
+                    $contract,
+                    $pushedFrameKey,
+                    suppressErrors: true
+                );
+            } catch (\Throwable $e) {
+                if ($pushedFrameKey !== null) {
+                    TemplateManager::popCallFrame($pushedFrameKey);
+                }
+
+                throw $e;
+            }
+
+            if (! isset(self::$hasMethodTemplatesCache[$effectiveFunction])) {
+                $isStaticCall = ($thisObj === null);
+                self::$hasMethodTemplatesCache[$effectiveFunction] = (
+                    ($contract['templates'] !== [])
+                    || $contract['returnUsesMethodTemplates']
+                    || ($isStaticCall && $contract['classTemplates'] !== [])
+                );
+            }
+
+            if ($pushedFrameKey !== null) {
+                $cleaner = new ScopeCleaner($pushedFrameKey);
+                if ($thisObj !== null && $contract['classTemplates'] === []) {
+                    $cleaner->boundTemplates = TemplateManager::$topCallFrame[$pushedFrameKey] ?? [];
+                } else {
+                    $allTemplates = [...$contract['classTemplates'], ...$contract['templates']];
+                    $cleaner->boundTemplates = TemplateManager::getBoundTemplates($pushedFrameKey, $thisObj, $allTemplates);
+                }
+
+                return $cleaner;
+            }
+
             return null;
         }
 
@@ -3353,10 +3420,6 @@ final class RuntimeTypeChecker
             return;
         }
 
-        if (! isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction]) && CallerBoundaryResolver::shouldBypass($effectiveFunction)) {
-            return;
-        }
-
         SelfOutChecker::checkSelfOut($function, $thisObj, $vars ?? [], self::getRegistry(), $effectiveFunction);
     }
 
@@ -3605,6 +3668,26 @@ final class RuntimeTypeChecker
         }
 
         if (! isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction]) && CallerBoundaryResolver::shouldBypass($effectiveFunction)) {
+            if (! \is_object($value) || DocblockParser::parseClassTemplates($value::class) === []) {
+                return $value;
+            }
+
+            $contract = DocblockParser::parse($effectiveFunction);
+            if ($contract['return'] === null) {
+                return $value;
+            }
+
+            ReturnChecker::checkReturn(
+                $function,
+                $value,
+                $thisOrClass,
+                $vars ?? [],
+                self::$registry ??= new TypeValidatorRegistry(),
+                static fn (string $f, string $p, mixed $v): mixed => $v,
+                $effectiveFunction,
+                $contract
+            );
+
             return $value;
         }
 
@@ -4479,6 +4562,10 @@ final class RuntimeTypeChecker
         $effectiveFunction = ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObj);
 
         if (! isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction]) && CallerBoundaryResolver::shouldBypass($effectiveFunction)) {
+            if (\is_object($value) && DocblockParser::parseClassTemplates($value::class) !== []) {
+                GeneratorChecker::checkReturn($function, $value, self::getRegistry(), $thisOrClass, $scopeCleaner, $effectiveFunction);
+            }
+
             return $value;
         }
 
