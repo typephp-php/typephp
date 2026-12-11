@@ -1296,7 +1296,7 @@ final class InlineChecker
     /**
      * Checks if a class declares any methods containing @self-out or @this-out annotations with memoization.
      */
-    private static function classHasSelfOut(string $className): bool
+    public static function classHasSelfOut(string $className): bool
     {
         if (isset(self::$classHasSelfOutCache[$className])) {
             return self::$classHasSelfOutCache[$className];

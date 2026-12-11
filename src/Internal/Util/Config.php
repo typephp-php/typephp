@@ -905,6 +905,8 @@ final class Config
         RuntimeTypeChecker::$arrayValidationHybrid = false;
         RuntimeTypeChecker::$fastPropertyDimHybrid = false;
         RuntimeTypeChecker::$eliminateStaticallyProvenChecks = true;
+        RuntimeTypeChecker::$strictReturnGenericInvariance = true;
+        RuntimeTypeChecker::$onViolationThrow = true;
 
         DocblockParser::reset();
         ContractVisitor::reset();
@@ -996,6 +998,12 @@ final class Config
         RuntimeTypeChecker::$eliminateStaticallyProvenChecks = ($envEliminate !== null && trim($envEliminate) !== '')
             ? filter_var($envEliminate, FILTER_VALIDATE_BOOLEAN)
             : self::$eliminateStaticallyProvenChecks;
+        RuntimeTypeChecker::$strictReturnGenericInvariance = self::$strictReturnGenericInvariance;
+        $envOnViolation = self::getEnvValue('TYPEPHP_ON_VIOLATION');
+        $effectiveOnViolation = ($envOnViolation !== null && trim($envOnViolation) !== '')
+            ? strtolower(trim($envOnViolation))
+            : self::$onViolation;
+        RuntimeTypeChecker::$onViolationThrow = ($effectiveOnViolation === 'throw');
     }
 
     private static function probeProcessEnvOverrides(): void

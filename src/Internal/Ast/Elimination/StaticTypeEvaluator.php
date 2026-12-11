@@ -133,9 +133,9 @@ final class StaticTypeEvaluator
      *
      * @param list<array{0: 'dim'|'prop', 1: mixed}> $chain
      */
-    public static function isUnsetSafe(TypeNode $typeNode, array $chain): bool
+    public static function isUnsetSafe(TypeNode $typeNode, array $chain, bool $skipConfigCheck = false): bool
     {
-        if (! Config::isEliminateStaticallyProvenChecksEnabled()) {
+        if (! $skipConfigCheck && ! Config::isEliminateStaticallyProvenChecksEnabled()) {
             return false;
         }
 
@@ -149,7 +149,7 @@ final class StaticTypeEvaluator
         }
 
         if ($typeNode instanceof NullableTypeNode) {
-            return self::isUnsetSafe($typeNode->type, $chain);
+            return self::isUnsetSafe($typeNode->type, $chain, true);
         }
 
         if ($typeNode instanceof UnionTypeNode) {
@@ -160,7 +160,7 @@ final class StaticTypeEvaluator
                 }
 
                 $hasArrayMember = true;
-                if (! self::isUnsetSafe($member, $chain)) {
+                if (! self::isUnsetSafe($member, $chain, true)) {
                     return false;
                 }
             }
@@ -179,7 +179,7 @@ final class StaticTypeEvaluator
                 return true;
             }
 
-            return self::isUnsetSafe($typeNode->type, \array_slice($chain, 1));
+            return self::isUnsetSafe($typeNode->type, \array_slice($chain, 1), true);
         }
 
         if ($typeNode instanceof GenericTypeNode) {
@@ -203,7 +203,7 @@ final class StaticTypeEvaluator
 
             $valueType = $genericCount >= 2 ? $typeNode->genericTypes[1] : $typeNode->genericTypes[0];
 
-            return self::isUnsetSafe($valueType, \array_slice($chain, 1));
+            return self::isUnsetSafe($valueType, \array_slice($chain, 1), true);
         }
 
         return false;

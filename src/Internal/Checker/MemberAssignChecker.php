@@ -13,8 +13,10 @@ use PHPStan\PhpDocParser\Ast\Type\TemplateDeclarationTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Ast\Type\UnionTypeNode;
 use ReflectionClass;
+use ReflectionMethod;
 use ReflectionNamedType;
 use ReflectionProperty;
+use ReflectionUnionType;
 use TypePHP\Internal\Ast\Elimination\StaticTypeEvaluator;
 use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
@@ -23,6 +25,7 @@ use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Generics\TemplateSubstitutor;
+use TypePHP\Internal\Resolver\CallerBoundaryResolver;
 use TypePHP\Internal\Resolver\HierarchyResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\RuntimeTypeChecker;
@@ -32,6 +35,7 @@ use TypePHP\Internal\Util\StructureMutator;
 use TypePHP\Internal\Util\StubManager;
 use TypePHP\Internal\Validator\GenericValidator;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
+use TypePHP\Internal\Wrapper\IterableWrapper;
 use WeakMap;
 
 /**
@@ -99,7 +103,9 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool,
+     *     singleDimUnsetSafe: bool
      * }
      *
      * @var array<string, array<string, ?array{
@@ -107,7 +113,9 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool,
+     *     singleDimUnsetSafe: bool
      * }>>
      */
     private static array $propertyMutationPlanCache = [];
@@ -150,10 +158,10 @@ final class MemberAssignChecker
 
     /**
      * Fast packed per-instance contract cache for direct property-dim mutation fast-path in RuntimeTypeChecker:
-     * [$obj] => array<string, array{0: int, 1: string|int|null, 2: int, 3: string|int|null}>
+     * [$obj] => array<string, array{0: int, 1: string|int|null, 2: int, 3: string|int|null, 4?: ?TypeNode}>
      * Invalidated by TemplateManager whenever $instanceTemplateBindings[$obj] is modified.
      *
-     * @var WeakMap<object, array<string, array{0: int, 1: string|int|null, 2: int, 3: string|int|null}>>|null
+     * @var WeakMap<object, array<string, array{0: int, 1: string|int|null, 2: int, 3: string|int|null, 4?: ?TypeNode}>>|null
      */
     public static ?WeakMap $fastObjectContractCache = null;
 
@@ -180,6 +188,27 @@ final class MemberAssignChecker
     private static array $arrayAccessPlanCache = [];
 
     /**
+     * Memoized native PHP return key-op for static methods (`Class::method` => OP_INT|OP_STRING|OP_ARRAY_KEY|OP_FALLBACK).
+     *
+     * @var array<string, int>
+     */
+    private static array $nativeReturnOpCache = [];
+
+    /**
+     * Memoized non-by-reference parameter checks for static methods (`Class::method:index` => bool).
+     *
+     * @var array<string, bool>
+     */
+    private static array $nonByRefParamCache = [];
+
+    /**
+     * Memoized safety checks for non-public/readonly native array properties whose writes are validated (`Class::$prop` => bool).
+     *
+     * @var array<string, bool>
+     */
+    private static array $trustedArrayPropSafeCache = [];
+
+    /**
      * Resets the cached reflection property and element contract registries.
      */
     public static function reset(): void
@@ -191,6 +220,9 @@ final class MemberAssignChecker
         self::$substitutedElementContractCache = [];
         self::$instanceContractCache = null;
         self::$fastObjectContractCache = null;
+        self::$nativeReturnOpCache = [];
+        self::$nonByRefParamCache = [];
+        self::$trustedArrayPropSafeCache = [];
     }
 
     /**
@@ -348,7 +380,13 @@ final class MemberAssignChecker
 
             $allSafe = true;
             foreach ($chains as $chain) {
-                if (! StaticTypeEvaluator::isUnsetSafe($propPlan['rawType'], $chain)) {
+                if (\count($chain) === 1 && $chain[0][0] === 'dim') {
+                    if (! $propPlan['singleDimUnsetSafe']) {
+                        $allSafe = false;
+
+                        break;
+                    }
+                } elseif (! StaticTypeEvaluator::isUnsetSafe($propPlan['rawType'], $chain, true)) {
                     $allSafe = false;
 
                     break;
@@ -555,7 +593,7 @@ final class MemberAssignChecker
                     self::$fastObjectContractCache ??= new WeakMap();
                     $fastEntry = self::$fastObjectContractCache[$objectOrClass] ?? [];
                     $packedKeyOp = $contract['isList'] ? self::OP_LIST : $contract['keyOp'];
-                    $fastEntry[$propName] = [$packedKeyOp, $contract['keyExtra'], $contract['valOp'], $contract['valExtra']];
+                    $fastEntry[$propName] = [$packedKeyOp, $contract['keyExtra'], $contract['valOp'], $contract['valExtra'], $contract['valueType']];
                     self::$fastObjectContractCache[$objectOrClass] = $fastEntry;
                 }
 
@@ -815,7 +853,9 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool,
+     *     singleDimUnsetSafe: bool
      * }
      */
     private static function buildPropertyMutationPlan(string $className, string $propName): ?array
@@ -832,13 +872,17 @@ final class MemberAssignChecker
 
         $isMagicOrMissing = ! property_exists($className, $propName);
         $isNativeNonNullArray = false;
+        $hasHooks = false;
         if (! $isMagicOrMissing) {
             $refProp = self::getReflectionProperty($className, $propName);
             if ($refProp !== null && ! $refProp->isStatic()) {
-                $refType = $refProp->getType();
-                $isNativeNonNullArray = $refType instanceof ReflectionNamedType
-                    && $refType->getName() === 'array'
-                    && ! $refType->allowsNull();
+                $hasHooks = \PHP_VERSION_ID >= 80400 && $refProp->hasHooks();
+                if (! $hasHooks) {
+                    $refType = $refProp->getType();
+                    $isNativeNonNullArray = $refType instanceof ReflectionNamedType
+                        && $refType->getName() === 'array'
+                        && ! $refType->allowsNull();
+                }
             }
         }
 
@@ -848,6 +892,8 @@ final class MemberAssignChecker
             'usesTemplates' => $usesTemplates,
             'isNativeNonNullArray' => $isNativeNonNullArray,
             'isMagicOrMissing' => $isMagicOrMissing,
+            'hasHooks' => $hasHooks,
+            'singleDimUnsetSafe' => StaticTypeEvaluator::isUnsetSafe($rawTypeNode, [['dim', null]], true),
         ];
     }
 
@@ -884,7 +930,9 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool,
+     *     singleDimUnsetSafe: bool
      * } $propPlan
      * @param array<string, TypeNode>|null $preFetchedBindings
      *
@@ -1128,6 +1176,35 @@ final class MemberAssignChecker
             ];
         }
 
+        if ($typeNode instanceof IdentifierTypeNode) {
+            $lowerIdent = strtolower($typeNode->name);
+            if ($lowerIdent === 'array' || $lowerIdent === 'non-empty-array' || $lowerIdent === 'iterable') {
+                return [
+                    'isList' => false,
+                    'quoteKey' => true,
+                    'keyType' => null,
+                    'valueType' => null,
+                    'keyOp' => self::OP_NONE,
+                    'keyExtra' => null,
+                    'valOp' => self::OP_NONE,
+                    'valExtra' => null,
+                ];
+            }
+
+            if ($lowerIdent === 'list' || $lowerIdent === 'non-empty-list') {
+                return [
+                    'isList' => true,
+                    'quoteKey' => false,
+                    'keyType' => null,
+                    'valueType' => null,
+                    'keyOp' => self::OP_NONE,
+                    'keyExtra' => null,
+                    'valOp' => self::OP_NONE,
+                    'valExtra' => null,
+                ];
+            }
+        }
+
         if (
             $typeNode instanceof IdentifierTypeNode
             && ClassNameValidator::isValid($typeNode->name)
@@ -1281,6 +1358,28 @@ final class MemberAssignChecker
             return [self::OP_NONE, null];
         }
 
+        if ($typeNode instanceof NullableTypeNode) {
+            $inner = $typeNode->type;
+            if ($inner instanceof IdentifierTypeNode) {
+                $bit = match (strtolower($inner->name)) {
+                    'int', 'integer' => self::BIT_INT,
+                    'string' => self::BIT_STRING,
+                    'bool', 'boolean' => self::BIT_BOOL,
+                    'float', 'double' => self::BIT_FLOAT,
+                    'object' => self::BIT_OBJECT,
+                    'array' => self::BIT_ARRAY,
+                    'array-key' => self::BIT_INT | self::BIT_STRING,
+                    default => 0,
+                };
+
+                if ($bit !== 0) {
+                    return [self::OP_MASK, $bit | self::BIT_NULL];
+                }
+            }
+
+            return [self::OP_FALLBACK, null];
+        }
+
         if ($typeNode instanceof IdentifierTypeNode) {
             $name = $typeNode->name;
             $lower = strtolower($name);
@@ -1375,7 +1474,9 @@ final class MemberAssignChecker
      *     classTemplates: array<string, TemplateTagValueNode>,
      *     usesTemplates: bool,
      *     isNativeNonNullArray: bool,
-     *     isMagicOrMissing: bool
+     *     isMagicOrMissing: bool,
+     *     hasHooks: bool,
+     *     singleDimUnsetSafe: bool
      * } $propPlan
      */
     private static function validateDependentPropertyDimMutation(
@@ -1486,5 +1587,492 @@ final class MemberAssignChecker
         }
 
         return self::$refPropertyCache[$className][$propName] = null;
+    }
+
+    /**
+     * Resolves a compact loop-hoisted inline check opcode for a 1-level property-dim write ($obj->prop[$k] = $v or $obj->prop[] = $v).
+     *
+     * Encoding:
+     * - 0: Unconditional pass (unannotated physical property or unconstrained array)
+     * - int > 0 (append): value mode (1..10)
+     * - int > 0 (keyed): ($valMode << 4) | $keyMode (keyMode: 0=any, 1=array-key, 2=int, 3=string)
+     * - string: FQCN for instanceof check (append or array-key keyed)
+     * - null: unsupported/complex contract, defer to checkPropertyDimAssign()
+     *
+     * @param ?array{0: string, 1: object|string|null, 2: ?string, 3: mixed, 4: ?string, 5: list<array{0: string, 1: string, 2: int}>, 6: array{0: string, 1: string}|string|null} $trustHint
+     */
+    public static function resolveFastPropDimOp(
+        object $object,
+        string $className,
+        string $propName,
+        bool $isAppend,
+        ?array $trustHint = null
+    ): int|string|null {
+        if (RuntimeTypeChecker::$arrayValidationHybrid && self::$fastObjectContractCache !== null) {
+            $entry = self::$fastObjectContractCache[$object] ?? null;
+            if (isset($entry[$propName])) {
+                $c = $entry[$propName];
+                $effKeyOp = $c[0];
+                $effValOp = $c[2];
+                $effValExtra = $c[3];
+
+                if ($trustHint !== null) {
+                    self::applyLoopTrustHint($effKeyOp, $effValOp, $effValExtra, $c[4] ?? null, $isAppend, $trustHint);
+                }
+
+                return self::packFastPropDimOp($effKeyOp, $effValOp, $effValExtra, $isAppend);
+            }
+        }
+
+        $propPlan = (isset(self::$propertyMutationPlanCache[$className]) && \array_key_exists($propName, self::$propertyMutationPlanCache[$className]))
+            ? self::$propertyMutationPlanCache[$className][$propName]
+            : self::buildPropertyMutationPlan($className, $propName);
+
+        if ($propPlan === null) {
+            return property_exists($className, $propName) ? 0 : null;
+        }
+
+        if ($propPlan['isMagicOrMissing'] || ! $propPlan['isNativeNonNullArray'] || $propPlan['hasHooks']) {
+            return null;
+        }
+
+        $contract = self::resolveElementContractFromPlan($object, $className, $propName, $propPlan);
+        if ($contract === null) {
+            return null;
+        }
+
+        $packedKeyOp = $contract['isList'] ? self::OP_LIST : $contract['keyOp'];
+        $effKeyOp = $packedKeyOp;
+        $effValOp = $contract['valOp'];
+        $effValExtra = $contract['valExtra'];
+
+        if ($trustHint !== null) {
+            self::applyLoopTrustHint($effKeyOp, $effValOp, $effValExtra, $contract['valueType'], $isAppend, $trustHint);
+        }
+
+        $op = self::packFastPropDimOp($effKeyOp, $effValOp, $effValExtra, $isAppend);
+        if ($op === null) {
+            return null;
+        }
+
+        if (! RuntimeTypeChecker::$arrayValidationHybrid) {
+            $refProp = self::getReflectionProperty($className, $propName);
+            if ($refProp === null) {
+                return null;
+            }
+
+            if (\PHP_VERSION_ID >= 80400 && $refProp->isLazy($object)) {
+                return null;
+            }
+
+            if (! $refProp->isInitialized($object)) {
+                return null;
+            }
+
+            $currentVal = $refProp->getValue($object);
+            if (! \is_array($currentVal)) {
+                return null;
+            }
+
+            if ($currentVal !== []) {
+                if ($contract['isList'] && ! array_is_list($currentVal)) {
+                    return null;
+                }
+
+                $existingErr = InlineChecker::checkProperty(
+                    $currentVal,
+                    $object,
+                    $propName,
+                    '',
+                    RuntimeTypeChecker::getRegistry(),
+                    wrapCallables: false
+                );
+                if ($existingErr instanceof ErrorMessage) {
+                    return null;
+                }
+            }
+        } else {
+            self::$fastObjectContractCache ??= new WeakMap();
+            $fastEntry = self::$fastObjectContractCache[$object] ?? [];
+            $fastEntry[$propName] = [$packedKeyOp, $contract['keyExtra'], $contract['valOp'], $contract['valExtra'], $contract['valueType']];
+            self::$fastObjectContractCache[$object] = $fastEntry;
+        }
+
+        return $op;
+    }
+
+    /**
+     * Resolves the validated [keyType, valueType] of a non-public (or readonly) native non-null
+     * array property on an instrumented instance, returning null if the property cannot be trusted.
+     *
+     * @return ?array{0: ?TypeNode, 1: ?TypeNode}
+     */
+    public static function resolveTrustedArrayPropertyTypes(object $object, string $propName): ?array
+    {
+        if (! RuntimeTypeChecker::$inlinePropertiesEnabled || ! RuntimeTypeChecker::$onViolationThrow) {
+            return null;
+        }
+
+        $className = $object::class;
+        if (
+            isset(TemplateManager::$fallbackBoundClasses[$className])
+            && TemplateManager::$fallbackBoundTemplates !== null
+            && isset(TemplateManager::$fallbackBoundTemplates[$object])
+        ) {
+            return null;
+        }
+
+        $propPlan = (isset(self::$propertyMutationPlanCache[$className]) && \array_key_exists($propName, self::$propertyMutationPlanCache[$className]))
+            ? self::$propertyMutationPlanCache[$className][$propName]
+            : self::buildPropertyMutationPlan($className, $propName);
+
+        if ($propPlan === null || $propPlan['isMagicOrMissing'] || ! $propPlan['isNativeNonNullArray'] || $propPlan['hasHooks']) {
+            return null;
+        }
+
+        $safeKey = $className . '::$' . $propName;
+        if (! isset(self::$trustedArrayPropSafeCache[$safeKey])) {
+            $safe = false;
+            $refProp = self::getReflectionProperty($className, $propName);
+            if ($refProp !== null && (! $refProp->isPublic() || $refProp->isReadOnly())) {
+                $declaringClass = $refProp->getDeclaringClass();
+                $declFile = $declaringClass->getFileName();
+                $defaultOk = ! $refProp->hasDefaultValue() || $refProp->getDefaultValue() === [];
+                if (
+                    $defaultOk
+                    && $declFile !== false
+                    && ! \TypePHP\Internal\Util\FileFilter::isFileExcluded($declFile)
+                    && ! \TypePHP\Internal\Util\IgnoreManager::isFileIgnored($declFile)
+                    && ! \TypePHP\Internal\Util\IgnoreManager::hasIgnoreDocTag($declaringClass->getDocComment())
+                    && ! \TypePHP\Internal\Util\IgnoreManager::hasIgnoreDocTag($refProp->getDocComment())
+                ) {
+                    $safe = true;
+                    if (! $refProp->isPrivate() && $declaringClass->getName() !== $className) {
+                        $rc = new ReflectionClass($className);
+                        $declName = $declaringClass->getName();
+                        while ($rc !== false && $rc->getName() !== $declName) {
+                            $rcFile = $rc->getFileName();
+                            if (
+                                $rcFile === false
+                                || \TypePHP\Internal\Util\FileFilter::isFileExcluded($rcFile)
+                                || \TypePHP\Internal\Util\IgnoreManager::isFileIgnored($rcFile)
+                                || \TypePHP\Internal\Util\IgnoreManager::hasIgnoreDocTag($rc->getDocComment())
+                            ) {
+                                $safe = false;
+
+                                break;
+                            }
+                            $rc = $rc->getParentClass();
+                        }
+                    }
+                }
+            }
+            self::$trustedArrayPropSafeCache[$safeKey] = $safe;
+        }
+
+        if (! self::$trustedArrayPropSafeCache[$safeKey]) {
+            return null;
+        }
+
+        $contract = self::resolveElementContractFromPlan($object, $className, $propName, $propPlan);
+        if ($contract === null) {
+            return null;
+        }
+
+        $keyType = $contract['isList']
+            ? TemplateManager::getSingletonIdentifierNode('non-negative-int')
+            : $contract['keyType'];
+
+        return [$keyType, $contract['valueType']];
+    }
+
+    /**
+     * Narrows hoisted key/value check ops using once-per-loop proofs:
+     * 1. Native PHP return type of a static call used as the array key (e.g. `int|string`).
+     * 2. Foreach source parameter element subsumption when iterating an already-validated/wrapped iterable param.
+     *
+     * @param string|int|null $effValExtra
+     * @param array{0: string, 1: object|string|null, 2: ?string, 3: mixed, 4: ?string, 5: list<array{0: string, 1: string, 2: int}>, 6: array{0: string, 1: string}|string|null} $trustHint
+     */
+    private static function applyLoopTrustHint(
+        int &$effKeyOp,
+        int &$effValOp,
+        string|int|null &$effValExtra,
+        ?TypeNode $propValType,
+        bool $isAppend,
+        array $trustHint
+    ): void {
+        $dimSource = $trustHint[6];
+        if (! $isAppend && $effKeyOp !== self::OP_NONE && \is_array($dimSource)) {
+            $nativeKeyOp = self::$nativeReturnOpCache[$dimSource[0] . '::' . $dimSource[1]]
+                ?? self::getNativeStaticReturnOp($dimSource[0], $dimSource[1]);
+            if (
+                ($nativeKeyOp === self::OP_INT && ($effKeyOp === self::OP_INT || $effKeyOp === self::OP_ARRAY_KEY))
+                || ($nativeKeyOp === self::OP_STRING && ($effKeyOp === self::OP_STRING || $effKeyOp === self::OP_ARRAY_KEY))
+                || ($nativeKeyOp === self::OP_ARRAY_KEY && $effKeyOp === self::OP_ARRAY_KEY)
+            ) {
+                $effKeyOp = self::OP_NONE;
+            }
+        }
+
+        $sourceParamName = $trustHint[2];
+        $sourceVal = $trustHint[3];
+        $valMode = $trustHint[4];
+
+        if (
+            $sourceParamName === null
+            || ! is_iterable($sourceVal)
+            || ! RuntimeTypeChecker::$paramsEnabled
+            || ! RuntimeTypeChecker::$onViolationThrow
+        ) {
+            return;
+        }
+
+        $needsValCheck = ($valMode !== null && $effValOp !== self::OP_NONE && $propValType !== null);
+        $needsKeySubsumption = (! $isAppend && $dimSource === 'key' && $effKeyOp === self::OP_ARRAY_KEY && \is_array($sourceVal));
+
+        if (! $needsValCheck && ! $needsKeySubsumption) {
+            return;
+        }
+
+        $guards = $trustHint[5];
+        if ($guards !== []) {
+            $guardsOk = \count($guards) === 1
+                ? (self::$nonByRefParamCache[$guards[0][0] . '::' . $guards[0][1] . ':' . $guards[0][2]] ?? self::areStaticCallArgsNonByRef($guards))
+                : self::areStaticCallArgsNonByRef($guards);
+            if (! $guardsOk) {
+                return;
+            }
+        }
+
+        if ($needsKeySubsumption) {
+            $effKeyOp = self::OP_NONE;
+        }
+
+        if (! $needsValCheck) {
+            return;
+        }
+
+        $rawFunc = $trustHint[0];
+        $thisOrClass = $trustHint[1];
+        $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
+        $ownerClass = $thisObj !== null ? $thisObj::class : (\is_string($thisOrClass) ? $thisOrClass : null);
+
+        if ($ownerClass !== null && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$rawFunc]) && str_starts_with($rawFunc, $ownerClass . '::')) {
+            $effectiveFunction = $rawFunc;
+        } else {
+            $effectiveFunction = ParamChecker::resolveEffectiveFunction($rawFunc, $thisOrClass, $thisObj);
+            if (! isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction])) {
+                return;
+            }
+        }
+
+        $keyAndItem = IterableWrapper::resolveKeyAndItemTypes(
+            $effectiveFunction,
+            $sourceParamName,
+            $thisObj,
+            RuntimeTypeChecker::getRegistry()
+        );
+        if ($keyAndItem === null) {
+            return;
+        }
+
+        $srcType = ($valMode === 'key') ? $keyAndItem[0] : $keyAndItem[1];
+        if ($srcType !== null) {
+            if (
+                $srcType === $propValType
+                || ($srcType instanceof IdentifierTypeNode && $propValType instanceof IdentifierTypeNode && $srcType->name === $propValType->name)
+                || TemplateManager::checkVariance($srcType, $propValType, GenericTypeNode::VARIANCE_COVARIANT)
+            ) {
+                $effValOp = self::OP_NONE;
+                $effValExtra = null;
+            }
+
+            return;
+        }
+
+        if (
+            $valMode === 'key'
+            && \is_array($sourceVal)
+            && (
+                $effValOp === self::OP_ARRAY_KEY
+                || ($effValOp === self::OP_MASK && \is_int($effValExtra) && ($effValExtra & (self::BIT_INT | self::BIT_STRING)) === (self::BIT_INT | self::BIT_STRING))
+            )
+        ) {
+            $effValOp = self::OP_NONE;
+            $effValExtra = null;
+        }
+    }
+
+    private static function getNativeStaticReturnOp(string $className, string $methodName): int
+    {
+        $cacheKey = $className . '::' . $methodName;
+        if (isset(self::$nativeReturnOpCache[$cacheKey])) {
+            return self::$nativeReturnOpCache[$cacheKey];
+        }
+
+        try {
+            if (! class_exists($className)) {
+                return self::$nativeReturnOpCache[$cacheKey] = self::OP_FALLBACK;
+            }
+
+            $ref = new ReflectionMethod($className, $methodName);
+            $retType = $ref->getReturnType();
+
+            if ($retType instanceof ReflectionNamedType && ! $retType->allowsNull()) {
+                $name = $retType->getName();
+                if ($name === 'int') {
+                    return self::$nativeReturnOpCache[$cacheKey] = self::OP_INT;
+                }
+                if ($name === 'string') {
+                    return self::$nativeReturnOpCache[$cacheKey] = self::OP_STRING;
+                }
+            } elseif ($retType instanceof ReflectionUnionType) {
+                $hasInt = false;
+                $hasString = false;
+                $onlyArrayKey = true;
+                foreach ($retType->getTypes() as $member) {
+                    if (! ($member instanceof ReflectionNamedType)) {
+                        $onlyArrayKey = false;
+
+                        break;
+                    }
+                    $mName = $member->getName();
+                    if ($mName === 'int') {
+                        $hasInt = true;
+                    } elseif ($mName === 'string') {
+                        $hasString = true;
+                    } else {
+                        $onlyArrayKey = false;
+
+                        break;
+                    }
+                }
+                if ($onlyArrayKey && ($hasInt || $hasString)) {
+                    return self::$nativeReturnOpCache[$cacheKey] = ($hasInt && $hasString)
+                        ? self::OP_ARRAY_KEY
+                        : ($hasInt ? self::OP_INT : self::OP_STRING);
+                }
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return self::$nativeReturnOpCache[$cacheKey] = self::OP_FALLBACK;
+    }
+
+    /**
+     * @param list<array{0: string, 1: string, 2: int}> $guards
+     */
+    private static function areStaticCallArgsNonByRef(array $guards): bool
+    {
+        foreach ($guards as [$className, $methodName, $argIdx]) {
+            $cacheKey = $className . '::' . $methodName . ':' . $argIdx;
+            if (! isset(self::$nonByRefParamCache[$cacheKey])) {
+                $safe = false;
+
+                try {
+                    if (class_exists($className)) {
+                        $ref = new ReflectionMethod($className, $methodName);
+                        $params = $ref->getParameters();
+                        $targetParam = $params[$argIdx] ?? null;
+                        if ($targetParam === null && $params !== []) {
+                            $lastParam = $params[\count($params) - 1];
+                            if ($lastParam->isVariadic()) {
+                                $targetParam = $lastParam;
+                            }
+                        }
+                        if ($targetParam !== null) {
+                            $safe = ! $targetParam->isPassedByReference();
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    DebugLog::swallowed($e); // @codeCoverageIgnore
+                }
+
+                self::$nonByRefParamCache[$cacheKey] = $safe;
+            }
+
+            if (! self::$nonByRefParamCache[$cacheKey]) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static function packFastPropDimOp(
+        int $keyOp,
+        int $valOp,
+        string|int|null $valExtra,
+        bool $isAppend
+    ): int|string|null {
+        if ($isAppend) {
+            if ($keyOp !== self::OP_NONE && $keyOp !== self::OP_ARRAY_KEY && $keyOp !== self::OP_INT && $keyOp !== self::OP_LIST) {
+                return null;
+            }
+
+            if ($valOp === self::OP_CLASS) {
+                return \is_string($valExtra) ? $valExtra : null;
+            }
+
+            return match ($valOp) {
+                self::OP_NONE => 0,
+                self::OP_INT => 1,
+                self::OP_STRING => 2,
+                self::OP_BOOL => 3,
+                self::OP_FLOAT => 4,
+                self::OP_OBJECT => 5,
+                self::OP_ARRAY => 6,
+                self::OP_ARRAY_KEY => 7,
+                self::OP_MASK => match ($valExtra) {
+                    self::BIT_INT | self::BIT_STRING | self::BIT_BOOL | self::BIT_FLOAT | self::BIT_OBJECT => 8,
+                    self::BIT_INT | self::BIT_NULL => 9,
+                    self::BIT_STRING | self::BIT_NULL => 10,
+                    default => null,
+                },
+                default => null,
+            };
+        }
+
+        $keyBits = match ($keyOp) {
+            self::OP_NONE => 0,
+            self::OP_ARRAY_KEY => 1,
+            self::OP_INT => 2,
+            self::OP_STRING => 3,
+            default => null,
+        };
+
+        if ($keyBits === null) {
+            return null;
+        }
+
+        if ($valOp === self::OP_CLASS) {
+            return ($keyBits <= 1 && \is_string($valExtra)) ? $valExtra : null;
+        }
+
+        $valBits = match ($valOp) {
+            self::OP_NONE => 0,
+            self::OP_INT => 1,
+            self::OP_STRING => 2,
+            self::OP_BOOL => 3,
+            self::OP_FLOAT => 4,
+            self::OP_OBJECT => 5,
+            self::OP_ARRAY => 6,
+            self::OP_ARRAY_KEY => 7,
+            self::OP_MASK => match ($valExtra) {
+                self::BIT_INT | self::BIT_STRING | self::BIT_BOOL | self::BIT_FLOAT | self::BIT_OBJECT => 8,
+                self::BIT_INT | self::BIT_NULL => 9,
+                self::BIT_STRING | self::BIT_NULL => 10,
+                default => null,
+            },
+            default => null,
+        };
+
+        if ($valBits === null) {
+            return null;
+        }
+
+        return ($valBits << 4) | $keyBits;
     }
 }

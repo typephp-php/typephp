@@ -55,6 +55,18 @@ final class TypePHPPrinter extends Standard
     }
 
     /**
+     * Prints injected inline match expressions on a single line to preserve exact line numbers.
+     */
+    protected function pExpr_Match(Node\Expr\Match_ $node): string
+    {
+        if ($node->getAttribute('typephp_inline') === true) {
+            return 'match (' . $this->p($node->cond) . ') { ' . $this->pCommaSeparated($node->arms) . ' }';
+        }
+
+        return parent::pExpr_Match($node);
+    }
+
+    /**
      * Prints a wrapped constructor StaticCall while preserving the exact start/end lines
      * of its forwarded multi-line constructor arguments.
      */

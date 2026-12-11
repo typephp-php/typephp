@@ -1822,17 +1822,17 @@ final class GenericValidator implements TypeValidatorInterface
         }
 
         $sampleKeys = [];
-        $firstKey = array_key_first($value);
-        $lastKey = array_key_last($value);
-        if ($firstKey !== null) {
-            $sampleKeys[] = $firstKey;
-        }
-        if ($lastKey !== null) {
-            $sampleKeys[] = $lastKey;
+        $seen = 0;
+        foreach ($value as $k => $_) {
+            $sampleKeys[] = $k;
+            if (++$seen >= 4) {
+                break;
+            }
         }
 
-        foreach (array_rand($value, 3) as $rk) {
-            $sampleKeys[] = $rk;
+        $lastKey = array_key_last($value);
+        if ($lastKey !== null) {
+            $sampleKeys[] = $lastKey;
         }
 
         return $sampleKeys;

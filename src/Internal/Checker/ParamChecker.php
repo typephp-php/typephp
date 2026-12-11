@@ -171,12 +171,19 @@ final class ParamChecker
     private static array $traversablePlanCache = [];
 
     /**
-     * Per-Generator-instance resolved [keyType, valueType] cache: avoids repeating ReflectionGenerator
-     * as a Generator flows across multiple collection/store constructor layers.
+     * Per-Generator-instance resolved [keyType, valueType, funcKey, genFunc] cache: avoids repeating
+     * ReflectionGenerator as a Generator flows across multiple collection/store constructor and wrapper layers.
      *
-     * @var \WeakMap<\Generator<mixed, mixed>, array{0: ?TypeNode, 1: ?TypeNode}>|null
+     * @var \WeakMap<\Generator<mixed, mixed>, array{0: ?TypeNode, 1: ?TypeNode, 2: ?string, 3: ?\ReflectionFunctionAbstract}>|null
      */
     private static ?\WeakMap $generatorItemTypesCache = null;
+
+    /**
+     * Per-Traversable-instance resolved [keyType, valueType] cache keyed on raw instance bindings identity.
+     *
+     * @var \WeakMap<object, array{rawBindings: ?array<string, TypeNode>, types: array{0: ?TypeNode, 1: ?TypeNode}}>|null
+     */
+    private static ?\WeakMap $traversableItemTypesCache = null;
 
     /**
      * Per-generator-function static contract plan cache:
@@ -290,6 +297,7 @@ final class ParamChecker
         self::$genericObjectContextCache = [];
         self::$genericObjectTargetCache = [];
         self::$traversablePlanCache = [];
+        self::$traversableItemTypesCache = null;
         self::$generatorItemTypesCache = null;
         self::$generatorContractPlanCache = [];
         self::$resolvedTemplateBoundCache = [];
@@ -1843,7 +1851,10 @@ final class ParamChecker
 
                     if ($valTName !== null && ($valMask !== 0 || $valTypes !== []) && (! $keyBoundOk || $valTName !== $keyTName)) {
                         $inferredValType = self::buildInferredValueTypeNode($valMask, $valTypes);
-                        if (self::doesInferredTypeSatisfyBound($valTName, $inferredValType, $effectiveFunction, $thisObj, $templates)) {
+                        if (
+                            $templates[$valTName]->bound === null
+                            || self::doesInferredTypeSatisfyBound($valTName, $inferredValType, $effectiveFunction, $thisObj, $templates)
+                        ) {
                             TemplateManager::bindTemplate($effectiveFunction, $valTargetObj, $valTName, $inferredValType);
                             $valBoundOk = true;
                         }
@@ -2144,7 +2155,10 @@ final class ParamChecker
             $isClassLevel = ($thisObj !== null && isset($classTemplates[$templateName]) && ! TemplateManager::isMethodTemplate($effectiveFunction, $templateName));
             $targetObj = $isClassLevel ? $thisObj : null;
 
-            if (self::doesInferredTypeSatisfyBound($templateName, $inferredType, $effectiveFunction, $thisObj, $templates)) {
+            if (
+                $templates[$templateName]->bound === null
+                || self::doesInferredTypeSatisfyBound($templateName, $inferredType, $effectiveFunction, $thisObj, $templates)
+            ) {
                 TemplateManager::bindTemplate($effectiveFunction, $targetObj, $templateName, $inferredType);
 
                 return true;
@@ -2207,19 +2221,17 @@ final class ParamChecker
             return $samples;
         }
 
-        $firstKey = array_key_first($arrVal);
-        $lastKey = array_key_last($arrVal);
         $samples = [];
-        if ($firstKey !== null) {
-            $samples[$firstKey] = $arrVal[$firstKey];
+        $seen = 0;
+        foreach ($arrVal as $k => $v) {
+            $samples[$k] = $v;
+            if (++$seen >= 4) {
+                break;
+            }
         }
+        $lastKey = array_key_last($arrVal);
         if ($lastKey !== null) {
             $samples[$lastKey] = $arrVal[$lastKey];
-        }
-
-        $randKeys = array_rand($arrVal, 3);
-        foreach ($randKeys as $k) {
-            $samples[$k] = $arrVal[$k];
         }
 
         return $samples;
@@ -2535,13 +2547,14 @@ final class ParamChecker
     }
 
     /**
-     * Resolves and caches [keyType, valueType] for a Generator instance via per-instance WeakMap + per-function plan cache.
+     * Resolves and caches [keyType, valueType, funcKey, genFunc] for a Generator instance via per-instance
+     * WeakMap + per-function plan cache so ReflectionGenerator is constructed at most once per Generator.
      *
      * @param \Generator<mixed, mixed> $generator
      *
-     * @return array{0: ?TypeNode, 1: ?TypeNode}
+     * @return array{0: ?TypeNode, 1: ?TypeNode, 2: ?string, 3: ?\ReflectionFunctionAbstract}
      */
-    private static function resolveGeneratorItemTypes(\Generator $generator): array
+    public static function resolveGeneratorInfo(\Generator $generator): array
     {
         self::$generatorItemTypesCache ??= new \WeakMap();
         if (isset(self::$generatorItemTypesCache[$generator])) {
@@ -2550,17 +2563,23 @@ final class ParamChecker
 
         $inferredKey = null;
         $inferredVal = null;
+        $funcKey = null;
+        $genFunc = null;
 
         try {
             $refGen = new \ReflectionGenerator($generator);
             $genFunc = $refGen->getFunction();
             $genDoc = $genFunc->getDocComment();
 
+            if ($genFunc instanceof \ReflectionMethod) {
+                $funcKey = $genFunc->getDeclaringClass()->getName() . '::' . $genFunc->getName();
+            } elseif (! str_contains($genFunc->getName(), '{closure')) {
+                $funcKey = $genFunc->getName();
+            }
+
             if ($genDoc !== false) {
-                if ($genFunc instanceof \ReflectionMethod) {
-                    $planKey = $genFunc->getDeclaringClass()->getName() . '::' . $genFunc->getName();
-                } elseif (! str_contains($genFunc->getName(), '{closure}')) {
-                    $planKey = $genFunc->getName();
+                if ($funcKey !== null) {
+                    $planKey = $funcKey;
                 } else {
                     $genFile = $genFunc->getFileName();
                     $genLine = $genFunc->getStartLine();
@@ -2630,7 +2649,21 @@ final class ParamChecker
             DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
-        return self::$generatorItemTypesCache[$generator] = [$inferredKey, $inferredVal];
+        return self::$generatorItemTypesCache[$generator] = [$inferredKey, $inferredVal, $funcKey, $genFunc];
+    }
+
+    /**
+     * Resolves and caches [keyType, valueType] for a Generator instance via per-instance WeakMap + per-function plan cache.
+     *
+     * @param \Generator<mixed, mixed> $generator
+     *
+     * @return array{0: ?TypeNode, 1: ?TypeNode}
+     */
+    public static function resolveGeneratorItemTypes(\Generator $generator): array
+    {
+        $info = self::resolveGeneratorInfo($generator);
+
+        return [$info[0], $info[1]];
     }
 
     /**
@@ -2728,10 +2761,24 @@ final class ParamChecker
      *
      * @return array{0: ?TypeNode, 1: ?TypeNode} [keyType, valueType]
      */
-    private static function resolveTraversableItemTypes(object $value): array
+    public static function resolveTraversableItemTypes(object $value): array
     {
+        $rawBindings = TemplateManager::$instanceTemplateBindings !== null
+            ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+            : null;
+
+        if (self::$traversableItemTypesCache !== null) {
+            $cached = self::$traversableItemTypesCache[$value] ?? null;
+            if ($cached !== null && $cached['rawBindings'] === $rawBindings) {
+                return $cached['types'];
+            }
+        }
+
         $plan = self::traversablePlan($value);
         $boundOnInstance = TemplateManager::getInstanceBindingsFast($value);
+        $resolvedRawBindings = TemplateManager::$instanceTemplateBindings !== null
+            ? (TemplateManager::$instanceTemplateBindings[$value] ?? null)
+            : null;
 
         if ($plan !== null) {
             $key = $plan['key'];
@@ -2755,14 +2802,20 @@ final class ParamChecker
                 }
             }
 
-            return [$key, $val];
+            $result = [$key, $val];
+        } elseif (\count($boundOnInstance) === 1) {
+            $result = [null, reset($boundOnInstance)];
+        } else {
+            $result = [null, null];
         }
 
-        if (\count($boundOnInstance) === 1) {
-            return [null, reset($boundOnInstance)];
-        }
+        self::$traversableItemTypesCache ??= new \WeakMap();
+        self::$traversableItemTypesCache[$value] = [
+            'rawBindings' => $resolvedRawBindings,
+            'types' => $result,
+        ];
 
-        return [null, null];
+        return $result;
     }
 
     /**
@@ -2794,21 +2847,40 @@ final class ParamChecker
             try {
                 $refClass = new \ReflectionClass($className);
                 $refMethod = $refClass->hasMethod('getIterator') ? $refClass->getMethod('getIterator') : null;
-                $doc = $refMethod?->getDocComment() ?? false;
 
-                if ($doc !== false && $refMethod !== null) {
-                    $phpDocNode = DocblockExtractor::parseDocString($doc);
-                    $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
-                    $contract = $returnTag !== null ? GeneratorEvaluator::extractContract($returnTag->type) : null;
+                if ($refMethod !== null) {
+                    $doc = $refMethod->getDocComment();
+                    $returnTypeNode = null;
+                    $fromDocblockParser = false;
+
+                    if ($doc !== false) {
+                        $phpDocNode = DocblockExtractor::parseDocString($doc);
+                        $returnTag = DocblockExtractor::getReturnTag($phpDocNode);
+                        if ($returnTag !== null) {
+                            $returnTypeNode = $returnTag->type;
+                        }
+                    }
+
+                    if ($returnTypeNode === null) {
+                        $methodContract = DocblockParser::parse($className . '::getIterator');
+                        if ($methodContract['return'] !== null) {
+                            $returnTypeNode = $methodContract['return'];
+                            $fromDocblockParser = true;
+                        }
+                    }
+
+                    $contract = $returnTypeNode !== null ? GeneratorEvaluator::extractContract($returnTypeNode) : null;
 
                     if ($contract !== null) {
-                        $aliases = DocblockParser::parseClassAliases($refClass->getName());
                         $key = $contract['key'];
                         $val = $contract['value'];
 
-                        if ($aliases !== []) {
-                            $key = $key !== null ? DocblockParser::substituteAliases($key, $aliases) : null;
-                            $val = $val !== null ? DocblockParser::substituteAliases($val, $aliases) : null;
+                        if (! $fromDocblockParser) {
+                            $aliases = DocblockParser::parseClassAliases($refClass->getName());
+                            if ($aliases !== []) {
+                                $key = $key !== null ? DocblockParser::substituteAliases($key, $aliases) : null;
+                                $val = $val !== null ? DocblockParser::substituteAliases($val, $aliases) : null;
+                            }
                         }
 
                         $plan = [
@@ -2948,7 +3020,12 @@ final class ParamChecker
             return null;
         }
 
-        $isClassStringT = ($typeNode instanceof GenericTypeNode && self::isClassStringTemplate($typeNode, $templates));
+        $isClassStringT = $typeNode instanceof GenericTypeNode
+            && $typeNode->type instanceof IdentifierTypeNode
+            && ($typeNode->type->name === 'class-string' || strtolower($typeNode->type->name) === 'class-string')
+            && isset($typeNode->genericTypes[0])
+            && $typeNode->genericTypes[0] instanceof IdentifierTypeNode
+            && isset($templates[$typeNode->genericTypes[0]->name]);
         $isBareTemplate = self::getTemplateName($typeNode, $templates) !== null;
         $shouldSkipTemplateSub = $isBareTemplate || $isClassStringT;
 
@@ -3006,7 +3083,14 @@ final class ParamChecker
             $typeNode = ConditionalChecker::resolve($typeNode, $vars, $boundTemplates, $registry, $effectiveFunction);
         }
 
-        if ($typeNode instanceof GenericTypeNode && self::isClassStringTemplate($typeNode, $templates)) {
+        if (
+            $typeNode instanceof GenericTypeNode
+            && $typeNode->type instanceof IdentifierTypeNode
+            && ($typeNode->type->name === 'class-string' || strtolower($typeNode->type->name) === 'class-string')
+            && isset($typeNode->genericTypes[0])
+            && $typeNode->genericTypes[0] instanceof IdentifierTypeNode
+            && isset($templates[$typeNode->genericTypes[0]->name])
+        ) {
             return self::resolveClassStringTemplate($typeNode, $val, $paramName, $effectiveFunction, $thisObj, $templates, $classTemplates, $isSensitive);
         }
 
