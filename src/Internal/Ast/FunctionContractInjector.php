@@ -767,7 +767,7 @@ final class FunctionContractInjector
      *
      * @return array<string, true>
      */
-    private static function findUnmutatedVariables(array $stmts, array $candidateNames): array
+    public static function findUnmutatedVariables(array $stmts, array $candidateNames): array
     {
         $unmutated = $candidateNames;
 
@@ -1395,6 +1395,137 @@ final class FunctionContractInjector
             ]);
 
             $combinedCondition = new Node\Expr\BinaryOp\BooleanOr($combinedCondition, $isAliasedOriginCheck);
+        }
+
+        if ($canUseFastCtor2) {
+            /** @var Node\Expr\Variable $p0Var */
+            $p0Var = $params[0]->var;
+            /** @var Node\Expr\Variable $p1Var */
+            $p1Var = $params[1]->var;
+            /** @var string $p0Name */
+            $p0Name = $p0Var->name;
+            /** @var string $p1Name */
+            $p1Name = $p1Var->name;
+
+            $nullConst = static fn (): Node\Expr\ConstFetch => new Node\Expr\ConstFetch(new Node\Name('null'));
+            $staticProp = static function (string $fqcn, string $prop): Node\Expr\StaticPropertyFetch {
+                $fetch = new Node\Expr\StaticPropertyFetch(new Node\Name\FullyQualified($fqcn), $prop);
+                $fetch->setAttribute('typephp_checked', true);
+
+                return $fetch;
+            };
+
+            $p0BitExpr = new Node\Expr\Ternary(
+                new Node\Expr\FuncCall(new Node\Name\FullyQualified('is_int'), [new Node\Arg(new Node\Expr\Variable($p0Name))]),
+                new Node\Scalar\LNumber(0),
+                new Node\Expr\Ternary(
+                    new Node\Expr\FuncCall(new Node\Name\FullyQualified('is_string'), [new Node\Arg(new Node\Expr\Variable($p0Name))]),
+                    new Node\Scalar\LNumber(1),
+                    new Node\Scalar\LNumber(4)
+                )
+            );
+            $p1BitExpr = new Node\Expr\Ternary(
+                new Node\Expr\FuncCall(new Node\Name\FullyQualified('is_string'), [new Node\Arg(new Node\Expr\Variable($p1Name))]),
+                new Node\Scalar\LNumber(0),
+                new Node\Expr\Ternary(
+                    new Node\Expr\FuncCall(new Node\Name\FullyQualified('is_int'), [new Node\Arg(new Node\Expr\Variable($p1Name))]),
+                    new Node\Scalar\LNumber(2),
+                    new Node\Scalar\LNumber(4)
+                )
+            );
+
+            $c2Var = new Node\Expr\Variable('__typephpC2');
+            $c2bVar = new Node\Expr\Variable('__typephpC2B');
+            $bmVar = new Node\Expr\Variable('__typephpBM');
+
+            $fastCond = new Node\Expr\BinaryOp\BooleanAnd(
+                new Node\Expr\BinaryOp\BooleanAnd(
+                    new Node\Expr\BinaryOp\BooleanAnd(
+                        new Node\Expr\BinaryOp\NotIdentical(
+                            new Node\Expr\Assign(
+                                $c2Var,
+                                new Node\Expr\BinaryOp\Coalesce(
+                                    new Node\Expr\ArrayDimFetch(
+                                        $staticProp('TypePHP\Internal\RuntimeTypeChecker', 'ctor2FastPool'),
+                                        new Node\Scalar\MagicConst\Method()
+                                    ),
+                                    $nullConst()
+                                )
+                            ),
+                            $nullConst()
+                        ),
+                        new Node\Expr\BooleanNot($staticProp('TypePHP\Internal\Generics\TemplateManager', 'hasPendingInstantiations'))
+                    ),
+                    new Node\Expr\BinaryOp\NotIdentical(
+                        new Node\Expr\Assign(
+                            $c2bVar,
+                            new Node\Expr\BinaryOp\Coalesce(
+                                new Node\Expr\ArrayDimFetch(
+                                    clone $c2Var,
+                                    new Node\Expr\BinaryOp\BitwiseOr($p0BitExpr, $p1BitExpr)
+                                ),
+                                $nullConst()
+                            )
+                        ),
+                        $nullConst()
+                    )
+                ),
+                new Node\Expr\BinaryOp\BooleanAnd(
+                    new Node\Expr\BinaryOp\NotIdentical(
+                        new Node\Expr\Assign(
+                            $bmVar,
+                            $staticProp('TypePHP\Internal\Generics\TemplateManager', 'instanceTemplateBindings')
+                        ),
+                        $nullConst()
+                    ),
+                    new Node\Expr\BooleanNot(
+                        new Node\Expr\Isset_([
+                            new Node\Expr\ArrayDimFetch(clone $bmVar, clone $thisArg),
+                        ])
+                    )
+                )
+            );
+
+            $fastAssignStmt = new Node\Stmt\Expression(
+                new Node\Expr\Assign(
+                    new Node\Expr\ArrayDimFetch(clone $bmVar, clone $thisArg),
+                    clone $c2bVar
+                )
+            );
+            $fastAssignStmt->setAttribute('typephp_injected', true);
+
+            $innerIf = new Node\Stmt\If_(
+                $fastCond,
+                [
+                    'stmts' => [$fastAssignStmt],
+                    'elseifs' => [
+                        new Node\Stmt\ElseIf_(
+                            $combinedCondition,
+                            [
+                                new Node\Stmt\If_(
+                                    new Node\Expr\Instanceof_(
+                                        new Node\Expr\Assign(new Node\Expr\Variable('__typephpScope'), $checkCall),
+                                        new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
+                                    ),
+                                    ['stmts' => [$throwStmt]]
+                                ),
+                            ]
+                        ),
+                    ],
+                ]
+            );
+            $innerIf->setAttribute('typephp_injected', true);
+
+            $outerIf = new Node\Stmt\If_(
+                new Node\Expr\BinaryOp\BooleanAnd(
+                    $staticProp('TypePHP\Internal\RuntimeTypeChecker', 'isEnabled'),
+                    $staticProp('TypePHP\Internal\RuntimeTypeChecker', 'paramsEnabled')
+                ),
+                ['stmts' => [$innerIf]]
+            );
+            $outerIf->setAttribute('typephp_injected', true);
+
+            return [$outerIf];
         }
 
         $checkIfStmt = new Node\Stmt\If_(
@@ -2462,7 +2593,9 @@ final class FunctionContractInjector
         $zero = static fn (): Node\Scalar\LNumber => new Node\Scalar\LNumber(0);
         $dim = static fn (int $idx): Node\Expr\ArrayDimFetch => new Node\Expr\ArrayDimFetch($op(), new Node\Scalar\LNumber($idx));
 
-        $keyArms = [
+        $isNonNegativeIntKeyLiteral = $keyExpr instanceof Node\Scalar\LNumber && $keyExpr->value >= 0;
+
+        $keyArms = $isNonNegativeIntKeyLiteral ? [] : [
             new Node\MatchArm([new Node\Scalar\LNumber(0)], new Node\Expr\ConstFetch(new Node\Name('true'))),
             new Node\MatchArm([new Node\Scalar\LNumber(1)], $or($is('is_int', $keyExpr), $is('is_string', $keyExpr))),
             new Node\MatchArm([new Node\Scalar\LNumber(2)], $is('is_int', $keyExpr)),
@@ -2478,11 +2611,19 @@ final class FunctionContractInjector
             new Node\MatchArm(null, new Node\Expr\ConstFetch(new Node\Name('false'))),
         ];
 
-        $intKeyMatch = new Node\Expr\Match_(
-            new Node\Expr\BinaryOp\BitwiseAnd($op(), new Node\Scalar\LNumber(7)),
-            $keyArms
-        );
-        $intKeyMatch->setAttribute('typephp_inline', true);
+        if ($isNonNegativeIntKeyLiteral) {
+            // Key bits 0 (none), 1 (array-key), 2 (int), 4 (non-negative-int), 5 (map-key) all accept non-negative int; only 3 (string) fails.
+            $intKeyCheck = new Node\Expr\BinaryOp\NotIdentical(
+                new Node\Expr\BinaryOp\BitwiseAnd($op(), new Node\Scalar\LNumber(7)),
+                new Node\Scalar\LNumber(3)
+            );
+        } else {
+            $intKeyCheck = new Node\Expr\Match_(
+                new Node\Expr\BinaryOp\BitwiseAnd($op(), new Node\Scalar\LNumber(7)),
+                $keyArms
+            );
+            $intKeyCheck->setAttribute('typephp_inline', true);
+        }
 
         $valMatch = new Node\Expr\Match_(
             new Node\Expr\BinaryOp\ShiftRight($op(), new Node\Scalar\LNumber(3)),
@@ -2512,16 +2653,19 @@ final class FunctionContractInjector
         );
         $valMatch->setAttribute('typephp_inline', true);
 
-        $strBranch = $and(
-            $is('is_object', $valExpr),
-            $and(
+        $strBranch = $isNonNegativeIntKeyLiteral
+            ? new Node\Expr\Instanceof_(clone $valExpr, $op())
+            : $and(
                 new Node\Expr\Instanceof_(clone $valExpr, $op()),
                 $or($is('is_int', $keyExpr), $is('is_string', $keyExpr))
-            )
-        );
+            );
 
-        $arrKeyMatch = new Node\Expr\Match_($dim(1), array_map(static fn (Node\MatchArm $arm): Node\MatchArm => clone $arm, $keyArms));
-        $arrKeyMatch->setAttribute('typephp_inline', true);
+        if ($isNonNegativeIntKeyLiteral) {
+            $arrKeyCheck = new Node\Expr\BinaryOp\NotIdentical($dim(1), new Node\Scalar\LNumber(3));
+        } else {
+            $arrKeyCheck = new Node\Expr\Match_($dim(1), array_map(static fn (Node\MatchArm $arm): Node\MatchArm => clone $arm, $keyArms));
+            $arrKeyCheck->setAttribute('typephp_inline', true);
+        }
 
         $fallbackClassesProp = new Node\Expr\StaticPropertyFetch(
             new Node\Name\FullyQualified('TypePHP\Internal\Generics\TemplateManager'),
@@ -2529,56 +2673,64 @@ final class FunctionContractInjector
         );
         $fallbackClassesProp->setAttribute('typephp_checked', true);
 
-        $bindingsProp = new Node\Expr\StaticPropertyFetch(
+        $fallbackTemplatesProp = new Node\Expr\StaticPropertyFetch(
             new Node\Name\FullyQualified('TypePHP\Internal\Generics\TemplateManager'),
-            'instanceTemplateBindings'
+            'fallbackBoundTemplates'
         );
-        $bindingsProp->setAttribute('typephp_checked', true);
+        $fallbackTemplatesProp->setAttribute('typephp_checked', true);
 
         $ybVar = static fn (): Node\Expr\Variable => new Node\Expr\Variable('__typephpYB');
+        $valClassExpr = new Node\Expr\ClassConstFetch(clone $valExpr, 'class');
 
-        $genericCheck = $and(
-            new Node\Expr\BooleanNot(new Node\Expr\Isset_([new Node\Expr\ArrayDimFetch($fallbackClassesProp, $dim(2))])),
+        $notFallbackCheck = $or(
+            new Node\Expr\BooleanNot(new Node\Expr\Isset_([new Node\Expr\ArrayDimFetch($fallbackClassesProp, $valClassExpr)])),
+            $or(
+                new Node\Expr\BinaryOp\Identical($fallbackTemplatesProp, $nullConst()),
+                new Node\Expr\BooleanNot(new Node\Expr\Isset_([new Node\Expr\ArrayDimFetch(clone $fallbackTemplatesProp, clone $valExpr)]))
+            )
+        );
+
+        $bindingMatch = $or(
+            new Node\Expr\BinaryOp\Identical($ybVar(), $dim(7)),
             $and(
-                new Node\Expr\BinaryOp\NotIdentical($bindingsProp, $nullConst()),
-                $and(
-                    new Node\Expr\BinaryOp\NotIdentical(
-                        new Node\Expr\Assign(
-                            $ybVar(),
-                            new Node\Expr\BinaryOp\Coalesce(
-                                new Node\Expr\ArrayDimFetch(clone $bindingsProp, clone $valExpr),
-                                $nullConst()
-                            )
-                        ),
-                        $nullConst()
-                    ),
-                    $and(
-                        new Node\Expr\BinaryOp\Identical(
-                            new Node\Expr\BinaryOp\Coalesce(new Node\Expr\ArrayDimFetch($ybVar(), $dim(3)), $nullConst()),
-                            $dim(4)
-                        ),
-                        $or(
-                            new Node\Expr\BinaryOp\Identical($dim(0), new Node\Scalar\LNumber(1)),
-                            new Node\Expr\BinaryOp\Identical(
-                                new Node\Expr\BinaryOp\Coalesce(new Node\Expr\ArrayDimFetch($ybVar(), $dim(5)), $nullConst()),
-                                $dim(6)
-                            )
-                        )
+                new Node\Expr\BinaryOp\Identical(
+                    new Node\Expr\BinaryOp\Coalesce(new Node\Expr\ArrayDimFetch($ybVar(), $dim(3)), $nullConst()),
+                    $dim(4)
+                ),
+                $or(
+                    new Node\Expr\BinaryOp\Identical($dim(0), new Node\Scalar\LNumber(1)),
+                    new Node\Expr\BinaryOp\Identical(
+                        new Node\Expr\BinaryOp\Coalesce(new Node\Expr\ArrayDimFetch($ybVar(), $dim(5)), $nullConst()),
+                        $dim(6)
                     )
                 )
+            )
+        );
+
+        $genericCheck = $and(
+            $notFallbackCheck,
+            $and(
+                new Node\Expr\BinaryOp\NotIdentical(
+                    new Node\Expr\Assign(
+                        $ybVar(),
+                        new Node\Expr\BinaryOp\Coalesce(
+                            new Node\Expr\ArrayDimFetch($dim(8), clone $valExpr),
+                            $nullConst()
+                        )
+                    ),
+                    $nullConst()
+                ),
+                $bindingMatch
             )
         );
 
         $arrBranch = $and(
             $is('is_array', $op()),
             $and(
-                $arrKeyMatch,
+                $arrKeyCheck,
                 $and(
-                    $is('is_object', $valExpr),
-                    $and(
-                        new Node\Expr\Instanceof_(clone $valExpr, $dim(2)),
-                        $or(new Node\Expr\BinaryOp\Identical($dim(0), $zero()), $genericCheck)
-                    )
+                    new Node\Expr\Instanceof_(clone $valExpr, $dim(2)),
+                    $or(new Node\Expr\BinaryOp\Identical($dim(0), $zero()), $genericCheck)
                 )
             )
         );
@@ -2587,7 +2739,7 @@ final class FunctionContractInjector
             new Node\Expr\BinaryOp\Identical($op(), $zero()),
             new Node\Expr\Ternary(
                 $is('is_int', $op()),
-                $and($intKeyMatch, $valMatch),
+                $and($intKeyCheck, $valMatch),
                 new Node\Expr\Ternary($is('is_string', $op()), $strBranch, $arrBranch)
             )
         );
@@ -2990,7 +3142,7 @@ final class FunctionContractInjector
             self::tagPrecedingAssignments($stmts, $refTaintedVars);
         }
 
-        $needsGenKeyTracker = self::needsGeneratorKeyTracker($stmts, $genContract);
+        $needsGenKeyTracker = self::needsGeneratorKeyTracker($stmts, $genContract ?? $explicitGenContract);
 
         $traverser = new NodeTraverser();
         $visitor = new class (

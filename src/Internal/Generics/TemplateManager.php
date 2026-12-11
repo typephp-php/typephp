@@ -569,9 +569,41 @@ final class TemplateManager
      * Per-class propagation plan: non-static properties whose declared type is generic.
      * Holds reusable ReflectionProperty descriptors so propagation allocates nothing per instance.
      *
-     * @var array<string, list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool, identityClass: ?string}>>
+     * @var array<string, list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool, identityClass: ?string, identityTemplateNames: list<string>}>>
      */
     private static array $propagationPlanCache = [];
+
+    /**
+     * Cached verification of whether a concrete property class maps an interface/parent
+     * declaration's template parameters 1:1 with identical names and no concrete inherited overrides:
+     * [$concreteClass][$declaredClass] => bool.
+     *
+     * @var array<string, array<string, bool>>
+     */
+    private static array $identityPropClassCache = [];
+
+    /**
+     * Canonical pooled 2-template binding arrays keyed by [$k0][$v0Name][$k1][$v1Name].
+     *
+     * @var array<string, array<string, array<string, array<string, array<string, IdentifierTypeNode>>>>>
+     */
+    private static array $pooledBindings2 = [];
+
+    /**
+     * Cached template metadata for markFallbackReturnBindings keyed by resolved class name:
+     * [$lookupClass] => array{0: list<string>, 1: bool} ([templateNames, firstIsKeyFor2]).
+     *
+     * @var array<string, array{0: list<string>, 1: bool}>
+     */
+    private static array $fallbackReturnTemplateMetaCache = [];
+
+    /**
+     * Cached resolution of raw return type class names in markFallbackReturnBindings:
+     * [$rawClass] => resolved class name or '' when the runtime instance class must be used.
+     *
+     * @var array<string, string>
+     */
+    private static array $fallbackReturnLookupClassCache = [];
 
     /**
      * Fast O(1) cache of class names with empty propagation plans.
@@ -828,6 +860,10 @@ final class TemplateManager
         self::$callStackThis = [];
         self::$propagationStack = [];
         self::$propagationPlanCache = [];
+        self::$identityPropClassCache = [];
+        self::$pooledBindings2 = [];
+        self::$fallbackReturnTemplateMetaCache = [];
+        self::$fallbackReturnLookupClassCache = [];
         self::$noPropagationClasses = [];
         self::$compiledNodeBindPlanCache = null;
         self::$compiledRelativeNodeBindPlanCache = null;
@@ -942,6 +978,24 @@ final class TemplateManager
     }
 
     /**
+     * Returns a canonical pooled 2-template binding array so identical generic bindings
+     * share a single zend_array pointer and compare equal in O(1) via `===`.
+     *
+     * @return array<string, IdentifierTypeNode>
+     */
+    public static function getPooledBindings2(
+        string $k0,
+        IdentifierTypeNode $v0,
+        string $k1,
+        IdentifierTypeNode $v1
+    ): array {
+        return self::$pooledBindings2[$k0][$v0->name][$k1][$v1->name] ??= [
+            $k0 => $v0,
+            $k1 => $v1,
+        ];
+    }
+
+    /**
      * Returns template names on an instance whose bindings came from unbound template fallbacks.
      *
      * @return array<string, true>
@@ -989,56 +1043,99 @@ final class TemplateManager
         }
 
         try {
-            $targetClass = (string) $returnNode->type;
-            $lookupClass = (
-                ! isset(self::CONTEXT_SELF_REFERENCES[strtolower($targetClass)])
-                && ClassNameValidator::isValid($targetClass)
-                && self::isRealTypeSymbol($targetClass)
-            ) ? $targetClass : $instance::class;
-
-            [$templates] = self::hierarchyTemplatesForClass($lookupClass);
-            if ($templates === []) {
-                return;
+            $targetClass = $returnNode->type instanceof IdentifierTypeNode ? $returnNode->type->name : (string) $returnNode->type;
+            $cachedLookup = self::$fallbackReturnLookupClassCache[$targetClass] ?? null;
+            if ($cachedLookup === null) {
+                $cachedLookup = (
+                    ! isset(self::CONTEXT_SELF_REFERENCES[strtolower($targetClass)])
+                    && ClassNameValidator::isValid($targetClass)
+                    && self::isRealTypeSymbol($targetClass)
+                ) ? $targetClass : '';
+                self::$fallbackReturnLookupClassCache[$targetClass] = $cachedLookup;
             }
 
-            $templateList = array_values($templates);
-            $templateCount = \count($templateList);
-
-            if ($preSubArgCount === -1) {
-                foreach ($templateList as $idx => $templateTag) {
-                    if (isset($returnNode->genericTypes[$idx]) && ! isset($preExistingBindings[$templateTag->name])) {
-                        self::markFallbackBound($instance, $templateTag->name);
-                    }
-                }
-
-                return;
-            }
-
-            if ($preSubArgCount === 1 && $templateCount === 2) {
-                $firstTemplate = $templateList[0];
-                $firstBound = $firstTemplate->bound !== null ? strtolower((string) $firstTemplate->bound) : '';
-                $firstName = strtolower($firstTemplate->name);
-                $isKeyTemplate = $firstBound === 'array-key' || isset(self::KEY_TEMPLATE_NAMES[$firstName]);
-
-                if ($isKeyTemplate) {
-                    if (! isset($preExistingBindings[$firstTemplate->name])) {
-                        self::markFallbackBound($instance, $firstTemplate->name);
-                    }
-                    if (isset($fallbackArgIndices[0]) && ! isset($preExistingBindings[$templateList[1]->name])) {
-                        self::markFallbackBound($instance, $templateList[1]->name);
-                    }
+            $lookupClass = $cachedLookup !== '' ? $cachedLookup : $instance::class;
+            $meta = self::$fallbackReturnTemplateMetaCache[$lookupClass] ?? null;
+            if ($meta === null) {
+                [$templates] = self::hierarchyTemplatesForClass($lookupClass);
+                if ($templates === []) {
+                    self::$fallbackReturnTemplateMetaCache[$lookupClass] = [[], false];
 
                     return;
                 }
+
+                $templateList = array_values($templates);
+                $names = [];
+                foreach ($templateList as $tag) {
+                    $names[] = $tag->name;
+                }
+
+                $firstIsKeyFor2 = false;
+                if (\count($templateList) === 2) {
+                    $firstTemplate = $templateList[0];
+                    $firstBound = $firstTemplate->bound !== null ? strtolower((string) $firstTemplate->bound) : '';
+                    $firstIsKeyFor2 = $firstBound === 'array-key' || isset(self::KEY_TEMPLATE_NAMES[strtolower($firstTemplate->name)]);
+                }
+
+                $meta = [$names, $firstIsKeyFor2];
+                self::$fallbackReturnTemplateMetaCache[$lookupClass] = $meta;
             }
 
-            foreach ($fallbackArgIndices as $idx => $_) {
-                if (isset($templateList[$idx])) {
-                    $tName = $templateList[$idx]->name;
-                    if (! isset($preExistingBindings[$tName])) {
-                        self::markFallbackBound($instance, $tName);
+            $templateNames = $meta[0];
+            if ($templateNames === []) {
+                return;
+            }
+
+            $fbMap = null;
+            $dirty = false;
+
+            if ($preSubArgCount === -1) {
+                foreach ($templateNames as $idx => $tName) {
+                    if (isset($returnNode->genericTypes[$idx]) && ! isset($preExistingBindings[$tName])) {
+                        if ($fbMap === null) {
+                            self::$fallbackBoundTemplates ??= new WeakMap();
+                            $fbMap = self::$fallbackBoundTemplates[$instance] ?? [];
+                        }
+                        $fbMap[$tName] = true;
+                        $dirty = true;
                     }
                 }
+            } elseif ($preSubArgCount === 1 && $meta[1] && \count($templateNames) === 2) {
+                $k0 = $templateNames[0];
+                if (! isset($preExistingBindings[$k0])) {
+                    self::$fallbackBoundTemplates ??= new WeakMap();
+                    $fbMap = self::$fallbackBoundTemplates[$instance] ?? [];
+                    $fbMap[$k0] = true;
+                    $dirty = true;
+                }
+                if (isset($fallbackArgIndices[0]) && ! isset($preExistingBindings[$templateNames[1]])) {
+                    if ($fbMap === null) {
+                        self::$fallbackBoundTemplates ??= new WeakMap();
+                        $fbMap = self::$fallbackBoundTemplates[$instance] ?? [];
+                    }
+                    $fbMap[$templateNames[1]] = true;
+                    $dirty = true;
+                }
+            } else {
+                foreach ($fallbackArgIndices as $idx => $_) {
+                    if (isset($templateNames[$idx])) {
+                        $tName = $templateNames[$idx];
+                        if (! isset($preExistingBindings[$tName])) {
+                            if ($fbMap === null) {
+                                self::$fallbackBoundTemplates ??= new WeakMap();
+                                $fbMap = self::$fallbackBoundTemplates[$instance] ?? [];
+                            }
+                            $fbMap[$tName] = true;
+                            $dirty = true;
+                        }
+                    }
+                }
+            }
+
+            if ($dirty && $fbMap !== null) {
+                self::$fallbackBoundTemplates ??= new WeakMap();
+                self::$fallbackBoundTemplates[$instance] = $fbMap;
+                self::$fallbackBoundClasses[$instance::class] = true;
             }
         } catch (\Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
@@ -2347,7 +2444,7 @@ final class TemplateManager
      * Builds the per-class propagation plan: non-static properties whose declared type is generic.
      * ReflectionProperty descriptors are reusable across instances, so propagation allocates nothing per instance.
      *
-     * @return list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool, identityClass: ?string}>
+     * @return list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool, identityClass: ?string, identityTemplateNames: list<string>}>
      */
     private static function propagationPlan(string $className): array
     {
@@ -2373,8 +2470,10 @@ final class TemplateManager
                     $propType = DocblockParser::parseProperty($className, $prop->getName());
                     if ($propType instanceof GenericTypeNode && DocblockParser::typeReferencesTemplate($propType, $classTemplates)) {
                         $identityClass = null;
-                        $declaredClass = ltrim((string) $propType->type, '\\');
-                        if (class_exists($declaredClass, false)) {
+                        /** @var list<string> $identityTemplateNames */
+                        $identityTemplateNames = [];
+                        $declaredClass = ltrim($propType->type instanceof IdentifierTypeNode ? $propType->type->name : (string) $propType->type, '\\');
+                        if (class_exists($declaredClass, false) || interface_exists($declaredClass, false)) {
                             [$propTemplates] = self::hierarchyTemplatesForClass($declaredClass);
                             $propTemplateNames = array_keys($propTemplates);
                             if ($propTemplateNames !== [] && \count($propType->genericTypes) === \count($propTemplateNames)) {
@@ -2393,6 +2492,7 @@ final class TemplateManager
                                 }
                                 if ($isIdentity) {
                                     $identityClass = $declaredClass;
+                                    $identityTemplateNames = $propTemplateNames;
                                 }
                             }
                         }
@@ -2402,6 +2502,7 @@ final class TemplateManager
                             'type' => $propType,
                             'hasHooks' => \PHP_VERSION_ID >= 80400 && $prop->hasHooks(),
                             'identityClass' => $identityClass,
+                            'identityTemplateNames' => $identityTemplateNames,
                         ];
                     }
                 }
@@ -2415,6 +2516,47 @@ final class TemplateManager
         }
 
         return self::$propagationPlanCache[$className] = $plan;
+    }
+
+    /**
+     * Checks (and caches) whether a concrete runtime property class preserves the template names
+     * of a declared class or interface 1:1 with no concrete inherited overrides or remappings.
+     *
+     * @param list<string> $templateNames
+     */
+    private static function isIdentityPropClass(string $concreteClass, string $declaredClass, array $templateNames): bool
+    {
+        if (isset(self::$identityPropClassCache[$concreteClass][$declaredClass])) {
+            return self::$identityPropClassCache[$concreteClass][$declaredClass];
+        }
+
+        if ($concreteClass === $declaredClass) {
+            return self::$identityPropClassCache[$concreteClass][$declaredClass] = true;
+        }
+
+        if (! is_a($concreteClass, $declaredClass, true)) {
+            return self::$identityPropClassCache[$concreteClass][$declaredClass] = false;
+        }
+
+        if (self::getClassInheritedBindings($concreteClass) !== []) {
+            return self::$identityPropClassCache[$concreteClass][$declaredClass] = false;
+        }
+
+        if (self::getDeclaredClassTemplateNames($concreteClass) !== $templateNames) {
+            return self::$identityPropClassCache[$concreteClass][$declaredClass] = false;
+        }
+
+        $rawMappings = self::$classInheritedRawMappingsCache[$concreteClass] ?? [];
+        foreach ($templateNames as $tName) {
+            if (isset($rawMappings[$tName])) {
+                $mapped = $rawMappings[$tName];
+                if (! ($mapped instanceof IdentifierTypeNode) || $mapped->name !== $tName) {
+                    return self::$identityPropClassCache[$concreteClass][$declaredClass] = false;
+                }
+            }
+        }
+
+        return self::$identityPropClassCache[$concreteClass][$declaredClass] = true;
     }
 
     /**
@@ -2463,12 +2605,14 @@ final class TemplateManager
             return;
         }
 
+        $checkedLazy = false;
         if ($cached === null && \PHP_VERSION_ID >= 80400) {
             $className = $instance::class;
             $refClass = self::$refClassCache[$className] ??= new \ReflectionClass($className);
             if ($refClass->isUninitializedLazyObject($instance)) {
                 return;
             }
+            $checkedLazy = true;
         }
 
         if ($cached !== null && $cached['bindings'] === $instanceBindings) {
@@ -2494,17 +2638,18 @@ final class TemplateManager
             }
         }
 
-        self::propagateBindingsToInstanceProperties($instance, $instanceBindings, $plan);
+        self::propagateBindingsToInstanceProperties($instance, $instanceBindings, $plan, $checkedLazy);
     }
 
     /**
      * @param array<string, TypeNode>|null $instanceBindings
-     * @param list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool, identityClass: ?string}>|null $plan
+     * @param list<array{prop: \ReflectionProperty, type: GenericTypeNode, hasHooks: bool, identityClass: ?string, identityTemplateNames: list<string>}>|null $plan
      */
     private static function propagateBindingsToInstanceProperties(
         object $instance,
         ?array $instanceBindings = null,
-        ?array $plan = null
+        ?array $plan = null,
+        bool $skipLazyCheck = false
     ): void {
         if ($instanceBindings === null) {
             if (self::$instanceTemplateBindings === null || ! isset(self::$instanceTemplateBindings[$instance])) {
@@ -2533,7 +2678,7 @@ final class TemplateManager
         try {
             $className = $instance::class;
 
-            if (\PHP_VERSION_ID >= 80400) {
+            if (! $skipLazyCheck && \PHP_VERSION_ID >= 80400) {
                 $refClass = self::$refClassCache[$className] ??= new \ReflectionClass($className);
                 if ($refClass->isUninitializedLazyObject($instance)) {
                     return;
@@ -2566,6 +2711,33 @@ final class TemplateManager
 
                 $propIds[] = spl_object_id($propVal);
 
+                if (
+                    $entry['identityClass'] !== null
+                    && isset(self::$propagatedPropTypeCache[$className][$idx])
+                    && self::$instanceTemplateBindings !== null
+                    && (self::$instanceTemplateBindings[$propVal] ?? null) === $instanceBindings
+                    && self::$generatorInferredCallFrames === []
+                    && (! isset(self::$fallbackBoundClasses[$propVal::class]) || self::$fallbackBoundTemplates === null || ! isset(self::$fallbackBoundTemplates[$propVal]))
+                    && self::isIdentityPropClass($propVal::class, $entry['identityClass'], $entry['identityTemplateNames'])
+                ) {
+                    $allBound = true;
+                    foreach ($entry['identityTemplateNames'] as $tName) {
+                        if (! isset($instanceBindings[$tName])) {
+                            $allBound = false;
+
+                            break;
+                        }
+                    }
+
+                    if ($allBound) {
+                        if (! isset(self::$noPropagationClasses[$propVal::class])) {
+                            self::ensurePropagatedFast($propVal, $instanceBindings);
+                        }
+
+                        continue;
+                    }
+                }
+
                 if ($bindingsSig === null) {
                     $bindingsSig = '';
                     foreach ($instanceBindings as $k => $v) {
@@ -2587,19 +2759,6 @@ final class TemplateManager
                 }
 
                 if ($resolvedPropType !== null) {
-                    if (
-                        $entry['identityClass'] !== null
-                        && $propVal::class === $entry['identityClass']
-                        && self::$instanceTemplateBindings !== null
-                        && (self::$instanceTemplateBindings[$propVal] ?? null) === $instanceBindings
-                        && ! isset(self::$fallbackBoundClasses[$propVal::class])
-                        && self::$generatorInferredCallFrames === []
-                    ) {
-                        self::ensurePropagatedFast($propVal, $instanceBindings);
-
-                        continue;
-                    }
-
                     self::bindInstanceFromNode($propVal, $resolvedPropType, forceBind: false, refineOnly: true);
                 }
             }
@@ -4295,11 +4454,31 @@ final class TemplateManager
             return true;
         }
 
+        if ($existing instanceof IdentifierTypeNode && $target instanceof IdentifierTypeNode) {
+            return $existing->name === $target->name;
+        }
+
+        if (
+            ($existing instanceof IdentifierTypeNode && $target instanceof UnionTypeNode)
+            || ($existing instanceof UnionTypeNode && $target instanceof IdentifierTypeNode)
+        ) {
+            return false;
+        }
+
         $existingStr = trim((string) $existing, '() ');
         $targetStr = trim((string) $target, '() ');
 
         if ($existingStr === $targetStr) {
             return true;
+        }
+
+        if (
+            ! str_contains($existingStr, ' ')
+            && ! str_contains($targetStr, ' ')
+            && ! str_contains($existingStr, "\t")
+            && ! str_contains($targetStr, "\t")
+        ) {
+            return false;
         }
 
         $normExisting = preg_replace('/\s*([|&()])\s*/', '$1', $existingStr);
@@ -4392,15 +4571,15 @@ final class TemplateManager
             return true;
         }
 
-        if ((str_starts_with($sub, 'int<') || is_numeric($sub)) && isset(self::INT_SUPERTYPES[$super])) {
+        if (isset(self::INT_SUPERTYPES[$super]) && (str_starts_with($sub, 'int<') || is_numeric($sub))) {
             return true;
         }
 
-        if ((str_starts_with($sub, 'float<') || str_starts_with($sub, 'double<')) && isset(self::FLOAT_SUPERTYPES[$super])) {
+        if (isset(self::FLOAT_SUPERTYPES[$super]) && (str_starts_with($sub, 'float<') || str_starts_with($sub, 'double<'))) {
             return true;
         }
 
-        if ((str_starts_with($sub, 'class-string<') || ($sub !== '' && ($sub[0] === "'" || $sub[0] === '"'))) && isset(self::STRING_SUPERTYPES[$super])) {
+        if (isset(self::STRING_SUPERTYPES[$super]) && (str_starts_with($sub, 'class-string<') || ($sub !== '' && ($sub[0] === "'" || $sub[0] === '"')))) {
             return true;
         }
 

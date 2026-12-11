@@ -261,6 +261,13 @@ final class ContractVisitor extends NodeVisitorAbstract
      */
     private array $pendingLoopHoistStmtsStack = [];
 
+    /**
+     * Stack of unmutated non-by-ref, non-variadic parameter names for the current enclosing function/method.
+     *
+     * @var list<array<string, true>>
+     */
+    private array $immutableParamNamesStack = [[]];
+
     private int $propContractCounter = 0;
 
     public function __construct(private string $currentFile = '')
@@ -549,6 +556,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             FunctionContractInjector::inject($node, $classContext, $this->currentFile, $this->currentNamespace);
         }
 
+        $closureHadDocContract = false;
         if ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             $closureDoc = $node->getDocComment();
             if ($closureDoc === null) {
@@ -559,6 +567,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
 
             if ($closureDoc !== null && self::hasClosureContractTag($closureDoc->getText())) {
+                $closureHadDocContract = true;
                 $classContext = $this->classStack !== [] ? end($this->classStack) : null;
                 $activeAliases = $this->getActiveAliases();
                 if ($classContext !== null) {
@@ -605,6 +614,13 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         if ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod || $node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             array_pop($this->byRefStack);
+        }
+
+        if ($node instanceof Node\Expr\ArrowFunction && ! $closureHadDocContract) {
+            $forwardingReplacement = $this->wrapForwardingArrowFunction($node);
+            if ($forwardingReplacement !== null) {
+                return $forwardingReplacement;
+            }
         }
 
         if ($node instanceof Node\Expr\Clone_) {
@@ -1387,6 +1403,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         ) {
             $this->enterClassLike($node);
             $this->hoistedPropContractsStack[] = ['' => ''];
+            $this->immutableParamNamesStack[] = [];
         } elseif ($node instanceof Node\Stmt\ClassMethod) {
             $methodName = $node->name->toString();
             $this->methodStack[] = ['name' => $methodName, 'isStatic' => $node->isStatic()];
@@ -1395,6 +1412,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             $initialVisited = $className !== null ? ['method:' . strtolower($className . '::' . $methodName) => true] : [];
             $this->pushCallableAliasScope($node->getDocComment(), $initialVisited);
             $this->hoistedPropContractsStack[] = ['' => ''];
+            $this->immutableParamNamesStack[] = self::computeImmutableParamNames($node);
         } elseif ($node instanceof Node\Stmt\Function_) {
             $fnName = $this->resolveQualifiedName($node->name) ?? '';
             $this->functionStack[] = $fnName;
@@ -1402,6 +1420,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             $initialVisited = $fnName !== '' ? ['fn:' . strtolower($fnName) => true] : [];
             $this->pushCallableAliasScope($node->getDocComment(), $initialVisited);
             $this->hoistedPropContractsStack[] = ['' => ''];
+            $this->immutableParamNamesStack[] = self::computeImmutableParamNames($node);
         } elseif ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             $this->thisAvailableStack[] = ! $node->static;
             $closureDoc = $node->getDocComment();
@@ -1423,7 +1442,37 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
             $this->closureOnlyAliasStack[] = $addedByClosure;
             $this->hoistedPropContractsStack[] = ['' => ''];
+            $this->immutableParamNamesStack[] = [];
         }
+    }
+
+    /**
+     * @return array<string, true>
+     */
+    private static function computeImmutableParamNames(Node\Stmt\ClassMethod|Node\Stmt\Function_ $node): array
+    {
+        if (
+            $node->stmts === null
+            || $node->stmts === []
+            || $node->params === []
+            || ! Config::isEliminateStaticallyProvenChecksEnabled()
+            || ! Config::isInlinePropertiesEnabled()
+        ) {
+            return [];
+        }
+
+        $candidates = [];
+        foreach ($node->params as $p) {
+            if (! $p->byRef && ! $p->variadic && $p->var instanceof Node\Expr\Variable && \is_string($p->var->name)) {
+                $candidates[$p->var->name] = true;
+            }
+        }
+
+        if ($candidates === []) {
+            return [];
+        }
+
+        return FunctionContractInjector::findUnmutatedVariables($node->stmts, $candidates);
     }
 
     private function trackDeclarationExit(Node $node): void
@@ -1438,21 +1487,25 @@ final class ContractVisitor extends NodeVisitorAbstract
         ) {
             array_pop($this->classStack);
             array_pop($this->hoistedPropContractsStack);
+            array_pop($this->immutableParamNamesStack);
         } elseif ($node instanceof Node\Stmt\ClassMethod) {
             array_pop($this->methodStack);
             array_pop($this->thisAvailableStack);
             array_pop($this->callableAliasStack);
             array_pop($this->hoistedPropContractsStack);
+            array_pop($this->immutableParamNamesStack);
         } elseif ($node instanceof Node\Stmt\Function_) {
             array_pop($this->functionStack);
             array_pop($this->thisAvailableStack);
             array_pop($this->callableAliasStack);
             array_pop($this->hoistedPropContractsStack);
+            array_pop($this->immutableParamNamesStack);
         } elseif ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
             array_pop($this->thisAvailableStack);
             array_pop($this->callableAliasStack);
             array_pop($this->closureOnlyAliasStack);
             array_pop($this->hoistedPropContractsStack);
+            array_pop($this->immutableParamNamesStack);
         }
     }
 
@@ -4820,7 +4873,29 @@ final class ContractVisitor extends NodeVisitorAbstract
             return;
         }
 
-        $candidates = $this->collectHoistableLoopPropDims($loop);
+        $sourceParamName = null;
+        $loopValVar = null;
+        $loopKeyVar = null;
+
+        if ($loop instanceof Node\Stmt\Foreach_ && ! $loop->byRef) {
+            $immutableParams = $this->immutableParamNamesStack !== [] ? end($this->immutableParamNamesStack) : [];
+            if (
+                $loop->expr instanceof Node\Expr\Variable
+                && \is_string($loop->expr->name)
+                && isset($immutableParams[$loop->expr->name])
+                && ($this->methodStack !== [] || $this->functionStack !== [])
+            ) {
+                $sourceParamName = $loop->expr->name;
+                $loopValVar = ($loop->valueVar instanceof Node\Expr\Variable && \is_string($loop->valueVar->name))
+                    ? $loop->valueVar->name
+                    : null;
+                $loopKeyVar = ($loop->keyVar instanceof Node\Expr\Variable && \is_string($loop->keyVar->name))
+                    ? $loop->keyVar->name
+                    : null;
+            }
+        }
+
+        $candidates = $this->collectHoistableLoopPropDims($loop, $sourceParamName, $loopValVar, $loopKeyVar);
         if ($candidates === []) {
             $this->hoistedPropContractsStack[] = [];
             $this->pendingLoopHoistStmtsStack[] = [];
@@ -4836,7 +4911,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             && $this->thisAvailableStack !== []
             && end($this->thisAvailableStack);
 
-        foreach ($candidates as $key => [$varName, $propName, $isAppend]) {
+        foreach ($candidates as $key => [$varName, $propName, $isAppend, $trustSpec]) {
             if ($this->findHoistedPropContract($varName, $propName, $isAppend) !== null) {
                 continue;
             }
@@ -4844,14 +4919,20 @@ final class ContractVisitor extends NodeVisitorAbstract
             $tempName = '__typephpPC' . $this->propContractCounter++;
             $frame[$key] = $tempName;
 
+            $callArgs = [
+                new Node\Arg(new Node\Expr\Variable($varName)),
+                new Node\Arg(new Node\Scalar\String_($propName)),
+                new Node\Arg(new Node\Expr\ConstFetch(new Node\Name($isAppend ? 'true' : 'false'))),
+            ];
+
+            if ($trustSpec !== null) {
+                $callArgs[] = new Node\Arg($this->buildLoopTrustHintAst($trustSpec, $hasThisAvailable));
+            }
+
             $opCall = new Node\Expr\StaticCall(
                 new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
                 'getFastPropDimOp',
-                [
-                    new Node\Arg(new Node\Expr\Variable($varName)),
-                    new Node\Arg(new Node\Scalar\String_($propName)),
-                    new Node\Arg(new Node\Expr\ConstFetch(new Node\Name($isAppend ? 'true' : 'false'))),
-                ]
+                $callArgs
             );
 
             $rhsExpr = ($varName === 'this' && $hasThisAvailable)
@@ -4871,6 +4952,97 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $this->hoistedPropContractsStack[] = $frame;
         $this->pendingLoopHoistStmtsStack[] = $initStmts;
+    }
+
+    /**
+     * @param array{
+     *     sourceParam: ?string,
+     *     valMode: ?string,
+     *     nonRefGuards: list<array{0: string, 1: string, 2: int}>,
+     *     dimSource: array{0: string, 1: string}|string|null
+     * } $trustSpec
+     */
+    private function buildLoopTrustHintAst(array $trustSpec, bool $hasThisAvailable): Node\Expr\Array_
+    {
+        $nullConst = static fn (): Node\Expr\ConstFetch => new Node\Expr\ConstFetch(new Node\Name('null'));
+
+        $funcExpr = $this->methodStack !== []
+            ? new Node\Scalar\MagicConst\Method()
+            : ($this->functionStack !== [] ? new Node\Scalar\MagicConst\Function_() : new Node\Scalar\String_(''));
+
+        $thisOrClassExpr = $hasThisAvailable
+            ? new Node\Expr\Variable('this')
+            : ($this->classStack !== [] && $this->methodStack !== []
+                ? new Node\Expr\ClassConstFetch(new Node\Name('static'), 'class')
+                : $nullConst());
+
+        $sourceParamExpr = $trustSpec['sourceParam'] !== null
+            ? new Node\Scalar\String_($trustSpec['sourceParam'])
+            : $nullConst();
+
+        $sourceValExpr = $trustSpec['sourceParam'] !== null
+            ? new Node\Expr\Variable($trustSpec['sourceParam'])
+            : $nullConst();
+
+        $valModeExpr = $trustSpec['valMode'] !== null
+            ? new Node\Scalar\String_($trustSpec['valMode'])
+            : $nullConst();
+
+        $guardItems = [];
+        foreach ($trustSpec['nonRefGuards'] as [$gCls, $gMethod, $gIdx]) {
+            $guardItems[] = new Node\ArrayItem(
+                new Node\Expr\Array_([
+                    new Node\ArrayItem(new Node\Scalar\String_($gCls)),
+                    new Node\ArrayItem(new Node\Scalar\String_($gMethod)),
+                    new Node\ArrayItem(new Node\Scalar\LNumber($gIdx)),
+                ])
+            );
+        }
+
+        $dimSource = $trustSpec['dimSource'];
+        if (\is_array($dimSource)) {
+            $dimSourceExpr = new Node\Expr\Array_([
+                new Node\ArrayItem(new Node\Scalar\String_($dimSource[0])),
+                new Node\ArrayItem(new Node\Scalar\String_($dimSource[1])),
+            ]);
+        } elseif (\is_string($dimSource)) {
+            $dimSourceExpr = new Node\Scalar\String_($dimSource);
+        } else {
+            $dimSourceExpr = $nullConst();
+        }
+
+        return new Node\Expr\Array_([
+            new Node\ArrayItem($funcExpr),
+            new Node\ArrayItem($thisOrClassExpr),
+            new Node\ArrayItem($sourceParamExpr),
+            new Node\ArrayItem($sourceValExpr),
+            new Node\ArrayItem($valModeExpr),
+            new Node\ArrayItem(new Node\Expr\Array_($guardItems)),
+            new Node\ArrayItem($dimSourceExpr),
+        ]);
+    }
+
+    /**
+     * @return ?array{0: string, 1: string}
+     */
+    private function resolveSafeStaticCallTarget(Node\Expr\StaticCall $call): ?array
+    {
+        if (! ($call->class instanceof Node\Name) || ! ($call->name instanceof Node\Identifier)) {
+            return null;
+        }
+
+        $rawClass = $call->class->toString();
+        $lower = strtolower($rawClass);
+        if ($lower === 'static' || $lower === 'parent') {
+            return null;
+        }
+
+        $fqcn = $this->resolveClassNameFromNode($call->class);
+        if ($fqcn === null || $fqcn === '') {
+            return null;
+        }
+
+        return [$fqcn, $call->name->toString()];
     }
 
     /**
@@ -4901,14 +5073,70 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     /**
      * Scans a loop to find loop-invariant 1-level property-dim write targets ($obj->prop[$k] = $v or $obj->prop[] = $v)
-     * safe to hoist before the loop.
+     * safe to hoist before the loop, plus optional trust metadata for foreach-source and static-call dim proofs.
      *
-     * @return array<string, array{0: string, 1: string, 2: bool}>
+     * @return array<string, array{
+     *     0: string,
+     *     1: string,
+     *     2: bool,
+     *     3: ?array{
+     *         sourceParam: ?string,
+     *         valMode: ?string,
+     *         nonRefGuards: list<array{0: string, 1: string, 2: int}>,
+     *         dimSource: array{0: string, 1: string}|string|null
+     *     }
+     * }>
      */
     private function collectHoistableLoopPropDims(
-        Node\Stmt\Foreach_|Node\Stmt\For_|Node\Stmt\While_|Node\Stmt\Do_ $loop
+        Node\Stmt\Foreach_|Node\Stmt\For_|Node\Stmt\While_|Node\Stmt\Do_ $loop,
+        ?string $sourceParamName = null,
+        ?string $loopValVar = null,
+        ?string $loopKeyVar = null
     ): array {
-        $visitor = new class () extends NodeVisitorAbstract {
+        /** @var array<string, array{0: string, 1: string, 2: int}> $topLevelStaticLocalDefs varName => [fqcn, method, stmtIdx] */
+        $topLevelStaticLocalDefs = [];
+        /** @var array<string, int> $topLevelVarWriteCount */
+        $topLevelVarWriteCount = [];
+        foreach ($loop->stmts as $stmtIdx => $stmt) {
+            if (
+                $stmt instanceof Node\Stmt\Expression
+                && $stmt->expr instanceof Node\Expr\Assign
+                && $stmt->expr->var instanceof Node\Expr\Variable
+                && \is_string($stmt->expr->var->name)
+                && $stmt->expr->expr instanceof Node\Expr\StaticCall
+            ) {
+                $defName = $stmt->expr->var->name;
+                $topLevelVarWriteCount[$defName] = ($topLevelVarWriteCount[$defName] ?? 0) + 1;
+                if ($defName !== $loopValVar && $defName !== $loopKeyVar) {
+                    $target = $this->resolveSafeStaticCallTarget($stmt->expr->expr);
+                    if ($target !== null) {
+                        $topLevelStaticLocalDefs[$defName] = [$target[0], $target[1], (int) $stmtIdx];
+                    }
+                }
+            }
+        }
+        foreach ($topLevelVarWriteCount as $defName => $cnt) {
+            if ($cnt > 1) {
+                unset($topLevelStaticLocalDefs[$defName]);
+            }
+        }
+
+        $resolveStaticTarget = fn (Node\Expr\StaticCall $c): ?array => $this->resolveSafeStaticCallTarget($c);
+        /** @var \SplObjectStorage<Node\Expr\Assign, int> $topLevelStmtIndexByAssign */
+        $topLevelStmtIndexByAssign = new \SplObjectStorage();
+        foreach ($loop->stmts as $stmtIdx => $stmt) {
+            if ($stmt instanceof Node\Stmt\Expression && $stmt->expr instanceof Node\Expr\Assign) {
+                $topLevelStmtIndexByAssign[$stmt->expr] = (int) $stmtIdx;
+            }
+        }
+
+        $visitor = new class (
+            $loopValVar,
+            $loopKeyVar,
+            $topLevelStaticLocalDefs,
+            $topLevelStmtIndexByAssign,
+            $resolveStaticTarget
+        ) extends NodeVisitorAbstract {
             /**
              * @var array<string, array{0: string, 1: string, 2: bool}>
              */
@@ -4929,9 +5157,43 @@ final class ContractVisitor extends NodeVisitorAbstract
              */
             public array $unsetDimProps = [];
 
+            /**
+             * @var array<string, true>
+             */
+            public array $loopVarDisqualified = [];
+
+            /**
+             * @var array<string, array<string, array{0: string, 1: string, 2: int}>>
+             */
+            public array $loopVarCallGuards = [];
+
+            /**
+             * @var array<string, true>
+             */
+            public array $invalidLocalDimDefs = [];
+
+            /**
+             * @var array<string, list<array{val: ?string, dim: array{0: string, 1: string}|string|null, dimDefVar: ?string}>>
+             */
+            public array $candidateWrites = [];
+
             public bool $disqualifyAll = false;
 
             public bool $hasNonStaticClosure = false;
+
+            /**
+             * @param array<string, array{0: string, 1: string, 2: int}> $topLevelStaticLocalDefs
+             * @param \SplObjectStorage<Node\Expr\Assign, int> $topLevelStmtIndexByAssign
+             * @param \Closure(Node\Expr\StaticCall): ?array{0: string, 1: string} $resolveStaticTarget
+             */
+            public function __construct(
+                private ?string $loopValVar,
+                private ?string $loopKeyVar,
+                private array $topLevelStaticLocalDefs,
+                private \SplObjectStorage $topLevelStmtIndexByAssign,
+                private \Closure $resolveStaticTarget
+            ) {
+            }
 
             public function enterNode(Node $n): ?int
             {
@@ -4951,6 +5213,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                         foreach ($n->uses as $u) {
                             if ($u->byRef && \is_string($u->var->name)) {
                                 $this->disqualifiedVars[$u->var->name] = true;
+                                $this->markTrackedVarMutated($u->var->name);
                             }
                         }
                     }
@@ -4964,8 +5227,16 @@ final class ContractVisitor extends NodeVisitorAbstract
                     return NodeTraverser::STOP_TRAVERSAL;
                 }
 
-                if ($n instanceof Node\Expr\Assign || $n instanceof Node\Expr\AssignOp) {
-                    $this->recordWriteTarget($n->var);
+                if ($n instanceof Node\Expr\Assign) {
+                    $topLevelIdx = isset($this->topLevelStmtIndexByAssign[$n]) ? $this->topLevelStmtIndexByAssign[$n] : null;
+                    $isTopLevelDef = $n->var instanceof Node\Expr\Variable
+                        && \is_string($n->var->name)
+                        && isset($this->topLevelStaticLocalDefs[$n->var->name])
+                        && $topLevelIdx === $this->topLevelStaticLocalDefs[$n->var->name][2];
+
+                    $this->recordWriteTarget($n->var, $n->expr, true, $isTopLevelDef, $topLevelIdx);
+                } elseif ($n instanceof Node\Expr\AssignOp) {
+                    $this->recordWriteTarget($n->var, $n->expr, false, false, null);
                 } elseif ($n instanceof Node\Expr\AssignRef) {
                     $this->recordRefTarget($n->var);
                     $this->recordRefTarget($n->expr);
@@ -4975,7 +5246,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                     || $n instanceof Node\Expr\PreDec
                     || $n instanceof Node\Expr\PostDec
                 ) {
-                    $this->recordWriteTarget($n->var);
+                    $this->recordWriteTarget($n->var, null, false, false, null);
                 } elseif ($n instanceof Node\Stmt\Unset_) {
                     foreach ($n->vars as $v) {
                         if ($v instanceof Node\Expr\Variable) {
@@ -5013,11 +5284,13 @@ final class ContractVisitor extends NodeVisitorAbstract
                 } elseif ($n instanceof Node\Stmt\Catch_) {
                     if ($n->var !== null && \is_string($n->var->name)) {
                         $this->disqualifiedVars[$n->var->name] = true;
+                        $this->markTrackedVarMutated($n->var->name);
                     }
                 } elseif ($n instanceof Node\Stmt\Static_) {
                     foreach ($n->vars as $sv) {
                         if (\is_string($sv->var->name)) {
                             $this->disqualifiedVars[$sv->var->name] = true;
+                            $this->markTrackedVarMutated($sv->var->name);
                         }
                     }
                 } elseif ($n instanceof Node\Stmt\Global_) {
@@ -5056,15 +5329,35 @@ final class ContractVisitor extends NodeVisitorAbstract
                     if ($n instanceof Node\Expr\MethodCall || $n instanceof Node\Expr\NullsafeMethodCall) {
                         if ($n->var instanceof Node\Expr\Variable && \is_string($n->var->name)) {
                             $this->disqualifiedVars[$n->var->name] = true;
+                            $this->markTrackedVarMutated($n->var->name);
                         }
                     }
 
+                    $staticCallTarget = ($n instanceof Node\Expr\StaticCall)
+                        ? ($this->resolveStaticTarget)($n)
+                        : null;
+
                     if (! $n->isFirstClassCallable()) {
+                        $argIdx = 0;
                         foreach ($n->getArgs() as $arg) {
                             if ($arg instanceof Node\Arg) {
                                 $val = $arg->value;
                                 if ($val instanceof Node\Expr\Variable && \is_string($val->name)) {
-                                    $this->disqualifiedVars[$val->name] = true;
+                                    $vName = $val->name;
+                                    $this->disqualifiedVars[$vName] = true;
+
+                                    if (isset($this->topLevelStaticLocalDefs[$vName])) {
+                                        $this->invalidLocalDimDefs[$vName] = true;
+                                    }
+
+                                    if ($vName === $this->loopValVar || $vName === $this->loopKeyVar) {
+                                        if ($staticCallTarget !== null && ! $arg->unpack && $arg->name === null) {
+                                            $gKey = $staticCallTarget[0] . '::' . $staticCallTarget[1] . ':' . $argIdx;
+                                            $this->loopVarCallGuards[$vName][$gKey] = [$staticCallTarget[0], $staticCallTarget[1], $argIdx];
+                                        } else {
+                                            $this->loopVarDisqualified[$vName] = true;
+                                        }
+                                    }
                                 } elseif (
                                     $val instanceof Node\Expr\PropertyFetch
                                     && $val->var instanceof Node\Expr\Variable
@@ -5074,6 +5367,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                                     $this->disqualifiedProps[$val->var->name . '->' . $val->name->toString()] = true;
                                 }
                             }
+                            $argIdx++;
                         }
                     }
                 }
@@ -5081,8 +5375,23 @@ final class ContractVisitor extends NodeVisitorAbstract
                 return null;
             }
 
-            private function recordWriteTarget(Node\Expr $target): void
+            private function markTrackedVarMutated(string $varName): void
             {
+                if ($varName === $this->loopValVar || $varName === $this->loopKeyVar) {
+                    $this->loopVarDisqualified[$varName] = true;
+                }
+                if (isset($this->topLevelStaticLocalDefs[$varName])) {
+                    $this->invalidLocalDimDefs[$varName] = true;
+                }
+            }
+
+            private function recordWriteTarget(
+                Node\Expr $target,
+                ?Node\Expr $rhsExpr,
+                bool $isPlainAssign,
+                bool $isTopLevelDef,
+                ?int $topLevelStmtIdx
+            ): void {
                 if (
                     $target instanceof Node\Expr\ArrayDimFetch
                     && $target->var instanceof Node\Expr\PropertyFetch
@@ -5096,6 +5405,44 @@ final class ContractVisitor extends NodeVisitorAbstract
                     $key = $varName . '->' . $propName . ':' . ($isAppend ? '1' : '0');
                     $this->candidates[$key] = [$varName, $propName, $isAppend];
 
+                    $valMode = null;
+                    if ($isPlainAssign && $rhsExpr instanceof Node\Expr\Variable && \is_string($rhsExpr->name)) {
+                        if ($this->loopValVar !== null && $rhsExpr->name === $this->loopValVar) {
+                            $valMode = 'val';
+                        } elseif ($this->loopKeyVar !== null && $rhsExpr->name === $this->loopKeyVar) {
+                            $valMode = 'key';
+                        }
+                    }
+
+                    $dimSource = null;
+                    $dimDefVar = null;
+                    if (! $isAppend && $target->dim !== null) {
+                        if ($target->dim instanceof Node\Expr\StaticCall) {
+                            $dimSource = ($this->resolveStaticTarget)($target->dim);
+                        } elseif ($target->dim instanceof Node\Expr\Variable && \is_string($target->dim->name)) {
+                            $dimVarName = $target->dim->name;
+                            if (
+                                isset($this->topLevelStaticLocalDefs[$dimVarName])
+                                && $topLevelStmtIdx !== null
+                                && $this->topLevelStaticLocalDefs[$dimVarName][2] < $topLevelStmtIdx
+                            ) {
+                                $dimSource = [
+                                    $this->topLevelStaticLocalDefs[$dimVarName][0],
+                                    $this->topLevelStaticLocalDefs[$dimVarName][1],
+                                ];
+                                $dimDefVar = $dimVarName;
+                            } elseif ($this->loopKeyVar !== null && $dimVarName === $this->loopKeyVar) {
+                                $dimSource = 'key';
+                            }
+                        }
+                    }
+
+                    $this->candidateWrites[$key][] = [
+                        'val' => $valMode,
+                        'dim' => $dimSource,
+                        'dimDefVar' => $dimDefVar,
+                    ];
+
                     return;
                 }
 
@@ -5106,6 +5453,14 @@ final class ContractVisitor extends NodeVisitorAbstract
                     && $target->name instanceof Node\Identifier
                 ) {
                     $this->disqualifiedProps[$target->var->name . '->' . $target->name->toString()] = true;
+
+                    return;
+                }
+
+                if ($isTopLevelDef) {
+                    if ($target instanceof Node\Expr\Variable && \is_string($target->name)) {
+                        $this->disqualifiedVars[$target->name] = true;
+                    }
 
                     return;
                 }
@@ -5146,6 +5501,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             {
                 if (\is_string($var->name)) {
                     $this->disqualifiedVars[$var->name] = true;
+                    $this->markTrackedVarMutated($var->name);
                 } else {
                     $this->disqualifyAll = true;
                 }
@@ -5183,7 +5539,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             return [];
         }
 
-        /** @var array<string, array{0: string, 1: string, 2: bool}> $filtered */
+        /** @var array<string, array{0: string, 1: string, 2: bool, 3: ?array{sourceParam: ?string, valMode: ?string, nonRefGuards: list<array{0: string, 1: string, 2: int}>, dimSource: array{0: string, 1: string}|string|null}}> $filtered */
         $filtered = [];
         foreach ($visitor->candidates as $key => [$varName, $propName, $isAppend]) {
             if (isset($visitor->disqualifiedVars[$varName])) {
@@ -5220,7 +5576,59 @@ final class ContractVisitor extends NodeVisitorAbstract
                 continue;
             }
 
-            $filtered[$key] = [$varName, $propName, $isAppend];
+            $trustSpec = null;
+            $writes = $visitor->candidateWrites[$key] ?? [];
+            if ($writes !== []) {
+                $agreedValMode = $writes[0]['val'];
+                $agreedDimSource = $writes[0]['dim'];
+                foreach ($writes as $w) {
+                    if ($w['val'] !== $agreedValMode) {
+                        $agreedValMode = null;
+                    }
+                    if ($w['dimDefVar'] !== null && isset($visitor->invalidLocalDimDefs[$w['dimDefVar']])) {
+                        $agreedDimSource = null;
+                    } elseif ($w['dim'] !== $agreedDimSource) {
+                        $agreedDimSource = null;
+                    }
+                }
+
+                if ($sourceParamName === null) {
+                    $agreedValMode = null;
+                    if ($agreedDimSource === 'key') {
+                        $agreedDimSource = null;
+                    }
+                }
+
+                /** @var array<string, array{0: string, 1: string, 2: int}> $guards */
+                $guards = [];
+                if ($agreedValMode !== null) {
+                    $valTrackedVar = ($agreedValMode === 'val') ? $loopValVar : $loopKeyVar;
+                    if ($valTrackedVar === null || isset($visitor->loopVarDisqualified[$valTrackedVar])) {
+                        $agreedValMode = null;
+                    } elseif (isset($visitor->loopVarCallGuards[$valTrackedVar])) {
+                        $guards += $visitor->loopVarCallGuards[$valTrackedVar];
+                    }
+                }
+
+                if ($agreedDimSource === 'key') {
+                    if ($loopKeyVar === null || isset($visitor->loopVarDisqualified[$loopKeyVar])) {
+                        $agreedDimSource = null;
+                    } elseif (isset($visitor->loopVarCallGuards[$loopKeyVar])) {
+                        $guards += $visitor->loopVarCallGuards[$loopKeyVar];
+                    }
+                }
+
+                if ($agreedValMode !== null || $agreedDimSource !== null) {
+                    $trustSpec = [
+                        'sourceParam' => ($agreedValMode !== null || $agreedDimSource === 'key') ? $sourceParamName : null,
+                        'valMode' => $agreedValMode,
+                        'nonRefGuards' => array_values($guards),
+                        'dimSource' => $agreedDimSource,
+                    ];
+                }
+            }
+
+            $filtered[$key] = [$varName, $propName, $isAppend, $trustSpec];
         }
 
         return $filtered;
@@ -5374,31 +5782,39 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $classCheck = $and(
             $is('is_string', $c()),
-            $and($is('is_object', $valExpr), new Node\Expr\Instanceof_(clone $valExpr, $c()))
+            new Node\Expr\Instanceof_(clone $valExpr, $c())
         );
 
         if ($dimExpr === null) {
-            $intBranch = $valMatch;
-            $elseBranch = $classCheck;
-        } else {
-            $keyMatch = new Node\Expr\Match_(
-                new Node\Expr\BinaryOp\BitwiseAnd($c(), new Node\Scalar\LNumber(3)),
-                [
-                    new Node\MatchArm([new Node\Scalar\LNumber(0)], new Node\Expr\ConstFetch(new Node\Name('true'))),
-                    new Node\MatchArm([new Node\Scalar\LNumber(1)], $or($is('is_int', $dimExpr), $is('is_string', $dimExpr))),
-                    new Node\MatchArm([new Node\Scalar\LNumber(2)], $is('is_int', $dimExpr)),
-                    new Node\MatchArm([new Node\Scalar\LNumber(3)], $is('is_string', $dimExpr)),
-                ]
+            return $or(
+                new Node\Expr\BinaryOp\Identical($c(), new Node\Scalar\LNumber(0)),
+                new Node\Expr\Ternary($is('is_int', $c()), $valMatch, $classCheck)
             );
-            $keyMatch->setAttribute('typephp_inline', true);
-
-            $intBranch = $and($keyMatch, $valMatch);
-            $elseBranch = $and($classCheck, $or($is('is_int', $dimExpr), $is('is_string', $dimExpr)));
         }
+
+        $isArrayKeyDim = $or($is('is_int', $dimExpr), $is('is_string', $dimExpr));
+
+        $keyMatch = new Node\Expr\Match_(
+            new Node\Expr\BinaryOp\BitwiseAnd($c(), new Node\Scalar\LNumber(3)),
+            [
+                new Node\MatchArm([new Node\Scalar\LNumber(0)], new Node\Expr\ConstFetch(new Node\Name('true'))),
+                new Node\MatchArm([new Node\Scalar\LNumber(1)], clone $isArrayKeyDim),
+                new Node\MatchArm([new Node\Scalar\LNumber(2)], $is('is_int', $dimExpr)),
+                new Node\MatchArm([new Node\Scalar\LNumber(3)], $is('is_string', $dimExpr)),
+            ]
+        );
+        $keyMatch->setAttribute('typephp_inline', true);
+
+        $intBranch = $and($keyMatch, $valMatch);
+        $elseBranch = $and($classCheck, clone $isArrayKeyDim);
 
         return $or(
             new Node\Expr\BinaryOp\Identical($c(), new Node\Scalar\LNumber(0)),
-            new Node\Expr\Ternary($is('is_int', $c()), $intBranch, $elseBranch)
+            new Node\Expr\Ternary(
+                new Node\Expr\BinaryOp\Identical($c(), new Node\Scalar\LNumber(1)),
+                $isArrayKeyDim,
+                new Node\Expr\Ternary($is('is_int', $c()), $intBranch, $elseBranch)
+            )
         );
     }
 
@@ -5517,6 +5933,99 @@ final class ContractVisitor extends NodeVisitorAbstract
         $checkCall = NodeBuilder::createPropertyCheckCall($valueExpr, $targetExpr, $propName);
 
         return NodeBuilder::createTernaryThrowExpr($checkCall, $line);
+    }
+
+    private function wrapForwardingArrowFunction(Node\Expr\ArrowFunction $node): ?Node\Expr\StaticCall
+    {
+        if (
+            ! Config::isEliminateStaticallyProvenChecksEnabled()
+            || ($this->methodStack === [] && $this->functionStack === [])
+            || $node->getAttribute('typephp_forwarding_wrapped') === true
+            || $node->getAttribute('typephp_injected') === true
+            || $node->byRef
+            || $node->returnType !== null
+            || $node->params === []
+            || ! ($node->expr instanceof Node\Expr\FuncCall)
+            || $node->expr->isFirstClassCallable()
+            || ! ($node->expr->name instanceof Node\Expr\Variable)
+            || ! \is_string($node->expr->name->name)
+        ) {
+            return null;
+        }
+
+        $targetVarName = $node->expr->name->name;
+        if (
+            $targetVarName === 'this'
+            || str_starts_with($targetVarName, '__typephp')
+            || str_starts_with($targetVarName, '_typephp')
+        ) {
+            return null;
+        }
+
+        /** @var array<string, int> $paramIndexByName */
+        $paramIndexByName = [];
+        foreach ($node->params as $idx => $param) {
+            if (
+                $param->byRef
+                || $param->variadic
+                || $param->type !== null
+                || $param->default !== null
+                || ! ($param->var instanceof Node\Expr\Variable)
+                || ! \is_string($param->var->name)
+            ) {
+                return null;
+            }
+            $paramIndexByName[$param->var->name] = $idx;
+        }
+
+        if (isset($paramIndexByName[$targetVarName])) {
+            return null;
+        }
+
+        $argMapItems = [];
+        foreach ($node->expr->args as $arg) {
+            if (
+                ! ($arg instanceof Node\Arg)
+                || $arg->byRef
+                || $arg->unpack
+                || $arg->name !== null
+                || ! ($arg->value instanceof Node\Expr\Variable)
+                || ! \is_string($arg->value->name)
+                || ! isset($paramIndexByName[$arg->value->name])
+            ) {
+                return null;
+            }
+
+            $argMapItems[] = new Node\ArrayItem(new Node\Scalar\LNumber($paramIndexByName[$arg->value->name]));
+        }
+
+        if ($argMapItems === []) {
+            return null;
+        }
+
+        $comments = $node->getComments();
+        if ($comments !== []) {
+            $node->setAttribute('comments', []);
+        }
+        $node->setAttribute('typephp_forwarding_wrapped', true);
+
+        $call = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\Wrapper\CallableWrapper'),
+            'registerForwardingClosure',
+            [
+                new Node\Arg($node),
+                new Node\Arg(new Node\Expr\BinaryOp\Coalesce(
+                    new Node\Expr\Variable($targetVarName),
+                    new Node\Expr\ConstFetch(new Node\Name('null'))
+                )),
+                new Node\Arg(new Node\Expr\Array_($argMapItems)),
+            ]
+        );
+        if ($comments !== []) {
+            $call->setAttribute('comments', $comments);
+        }
+
+        return $call;
     }
 
     private function wrapClone(Node\Expr\Clone_ $node): ?Node\Expr\FuncCall

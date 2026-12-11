@@ -96,6 +96,14 @@ final class CallableWrapper
     private static ?\WeakMap $wrappedClosures = null;
 
     /**
+     * Tracks pure forwarding arrow functions (e.g. `fn ($v, $k) => $transform($v, $k)`) pointing to an
+     * already-wrapped closure along with their outer-to-inner parameter index map.
+     *
+     * @var \WeakMap<Closure, array{0: Closure, 1: list<int>}>|null
+     */
+    private static ?\WeakMap $forwardingClosures = null;
+
+    /**
      * Cache for monomorphized callable AST nodes by function, parameter name, and argument signature:
      * [$function][$paramName][$argTypesSignature] => CallableTypeNode.
      *
@@ -123,12 +131,49 @@ final class CallableWrapper
      */
     private static array $wrappedNodeCache = [];
 
+    /**
+     * Compiled dispatcher plan cache per CallableTypeNode to avoid repeating parameter loops
+     * and compileFastCallableOp() calls on every wrapCallable() invocation.
+     *
+     * @var \WeakMap<CallableTypeNode, array{
+     *     hasAnyRef: bool,
+     *     isVariadicRef: bool,
+     *     refMode: int,
+     *     hasVariadic: bool,
+     *     paramChecks: list<array{0: int, 1: TypeNode, 2: string, 3: int, 4: string|int|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null}>,
+     *     isVoidOrMixedReturn: bool,
+     *     retIsCallable: bool,
+     *     retOp: int,
+     *     retExtra: string|int|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null
+     * }>|null
+     */
+    private static ?\WeakMap $dispatcherPlanCache = null;
+
     public static function reset(): void
     {
         self::$specializedCallableCache = [];
         self::$callablePlanCache = [];
         self::$wrappedNodeCache = [];
         self::$wrappedClosures = null;
+        self::$forwardingClosures = null;
+        self::$dispatcherPlanCache = null;
+    }
+
+    /**
+     * Registers a pure forwarding arrow function (`fn ($a, $b) => $target($a, $b)`) when `$target`
+     * is already wrapped by CallableWrapper, allowing downstream wrapTypeNode() calls to skip
+     * redundant outer dispatcher closures when the inner contract subsumes the outer one.
+     *
+     * @param list<int> $argMap
+     */
+    public static function registerForwardingClosure(Closure $wrapper, mixed $target, array $argMap): Closure
+    {
+        if ($target instanceof Closure && self::$wrappedClosures !== null && isset(self::$wrappedClosures[$target])) {
+            self::$forwardingClosures ??= new \WeakMap();
+            self::$forwardingClosures[$wrapper] = [$target, $argMap];
+        }
+
+        return $wrapper;
     }
 
     /**
@@ -171,16 +216,24 @@ final class CallableWrapper
     /**
      * Resolves callable contract metadata for a function parameter or return value and wraps the callable.
      */
-    public static function wrap(string $function, string $paramName, mixed $callable, TypeValidatorRegistry $registry, object|string|null $thisOrClass = null): mixed
-    {
+    public static function wrap(
+        string $function,
+        string $paramName,
+        mixed $callable,
+        TypeValidatorRegistry $registry,
+        object|string|null $thisOrClass = null,
+        ?string $effectiveFunction = null
+    ): mixed {
         if ($callable === null || (! \is_array($callable) && ! self::isCallable($callable))) {
             return $callable;
         }
 
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
-        $effectiveFunction = $thisOrClass !== null
-            ? \TypePHP\Internal\Checker\ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObj)
-            : $function;
+        if ($effectiveFunction === null) {
+            $effectiveFunction = $thisOrClass !== null
+                ? \TypePHP\Internal\Checker\ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObj)
+                : $function;
+        }
 
         $typeNode = self::resolveCallableParamTypeNode($effectiveFunction, $paramName, $thisObj, $registry);
         if ($typeNode === null) {
@@ -449,10 +502,28 @@ final class CallableWrapper
         $identifierName = strtolower(ltrim((string) $typeNode->identifier, '\\'));
         self::enforceClosureConstraints($identifierName, $callable, $prefix);
 
-        if ($callable instanceof Closure && self::$wrappedClosures !== null && isset(self::$wrappedClosures[$callable])) {
-            $existing = self::$wrappedClosures[$callable];
-            if ($existing[0] === $typeNode || $existing[1] === (string) $typeNode) {
-                return $callable;
+        if ($callable instanceof Closure) {
+            if (self::$wrappedClosures !== null && isset(self::$wrappedClosures[$callable])) {
+                $existing = self::$wrappedClosures[$callable];
+                if (
+                    $existing[0] === $typeNode
+                    || $existing[1] === (string) $typeNode
+                    || self::isCallableContractSubsumed($existing[0], $typeNode)
+                ) {
+                    return $callable;
+                }
+            } elseif (self::$forwardingClosures !== null && isset(self::$forwardingClosures[$callable])) {
+                [$targetClosure, $argMap] = self::$forwardingClosures[$callable];
+                if (self::$wrappedClosures !== null && isset(self::$wrappedClosures[$targetClosure])) {
+                    $existing = self::$wrappedClosures[$targetClosure];
+                    if (self::isCallableContractSubsumed($existing[0], $typeNode, $argMap)) {
+                        if (self::canUnwrapIdentityForwarding($existing[0], $typeNode, $argMap)) {
+                            return $targetClosure;
+                        }
+
+                        return $callable;
+                    }
+                }
             }
         }
 
@@ -468,6 +539,236 @@ final class CallableWrapper
     }
 
     /**
+     * Checks whether an already-enforced callable contract guarantees every parameter and return
+     * constraint required by `$newNode` (optionally through a forwarding parameter index map).
+     *
+     * @param ?list<int> $argMap
+     */
+    private static function isCallableContractSubsumed(
+        CallableTypeNode $existing,
+        CallableTypeNode $newNode,
+        ?array $argMap = null
+    ): bool {
+        if ($existing->templateTypes !== [] || $newNode->templateTypes !== []) {
+            return false;
+        }
+
+        foreach ($existing->parameters as $p) {
+            if ($p->isVariadic || $p->isReference) {
+                return false;
+            }
+        }
+
+        foreach ($newNode->parameters as $p) {
+            if ($p->isVariadic || $p->isReference) {
+                return false;
+            }
+        }
+
+        if ($argMap === null) {
+            if (\count($existing->parameters) !== \count($newNode->parameters)) {
+                return false;
+            }
+
+            foreach ($newNode->parameters as $idx => $newParam) {
+                if ($newParam->type instanceof IdentifierTypeNode && strtolower($newParam->type->name) === 'mixed') {
+                    continue;
+                }
+
+                $exParam = $existing->parameters[$idx];
+                if ($exParam->isOptional && ! $newParam->isOptional) {
+                    return false;
+                }
+
+                if (
+                    $exParam->type !== $newParam->type
+                    && (string) $exParam->type !== (string) $newParam->type
+                    && ! TemplateManager::checkVariance($exParam->type, $newParam->type, GenericTypeNode::VARIANCE_COVARIANT)
+                ) {
+                    return false;
+                }
+            }
+        } else {
+            if (\count($existing->parameters) < \count($argMap)) {
+                return false;
+            }
+
+            $outerToInner = [];
+            foreach ($argMap as $innerIdx => $outerIdx) {
+                $outerToInner[$outerIdx] = $innerIdx;
+            }
+
+            foreach ($newNode->parameters as $outerIdx => $newParam) {
+                if ($newParam->type instanceof IdentifierTypeNode && strtolower($newParam->type->name) === 'mixed') {
+                    continue;
+                }
+
+                if (! isset($outerToInner[$outerIdx])) {
+                    return false;
+                }
+
+                $innerIdx = $outerToInner[$outerIdx];
+                if (! isset($existing->parameters[$innerIdx])) {
+                    return false;
+                }
+
+                $exParam = $existing->parameters[$innerIdx];
+                if ($exParam->isOptional && ! $newParam->isOptional) {
+                    return false;
+                }
+
+                if (
+                    $exParam->type !== $newParam->type
+                    && (string) $exParam->type !== (string) $newParam->type
+                    && ! TemplateManager::checkVariance($exParam->type, $newParam->type, GenericTypeNode::VARIANCE_COVARIANT)
+                ) {
+                    return false;
+                }
+            }
+        }
+
+        $newRet = $newNode->returnType;
+        if ($newRet instanceof IdentifierTypeNode && \in_array(strtolower($newRet->name), ['void', 'mixed'], true)) {
+            return true;
+        }
+
+        $exRet = $existing->returnType;
+        if ($exRet instanceof IdentifierTypeNode && \in_array(strtolower($exRet->name), ['void', 'mixed'], true)) {
+            return false;
+        }
+
+        return $exRet === $newRet
+            || (string) $exRet === (string) $newRet
+            || TemplateManager::checkVariance($exRet, $newRet, GenericTypeNode::VARIANCE_COVARIANT);
+    }
+
+    /**
+     * Checks whether a forwarding arrow function (`fn ($a, $b) => $target($a, $b)`) forwards
+     * parameters in exact identity order with matching non-optional, non-variadic, non-reference
+     * arity so `$target` can be returned directly without keeping the trampoline closure.
+     *
+     * @param list<int> $argMap
+     */
+    private static function canUnwrapIdentityForwarding(
+        CallableTypeNode $existing,
+        CallableTypeNode $newNode,
+        array $argMap
+    ): bool {
+        $arity = \count($argMap);
+        if ($arity === 0 || \count($existing->parameters) !== $arity || \count($newNode->parameters) !== $arity) {
+            return false;
+        }
+
+        for ($i = 0; $i < $arity; $i++) {
+            if ($argMap[$i] !== $i || ! isset($existing->parameters[$i], $newNode->parameters[$i])) {
+                return false;
+            }
+            $exParam = $existing->parameters[$i];
+            $newParam = $newNode->parameters[$i];
+            if (
+                $exParam->isOptional || $exParam->isVariadic || $exParam->isReference
+                || $newParam->isOptional || $newParam->isVariadic || $newParam->isReference
+            ) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Compiles reusable parameter/return check metadata for a CallableTypeNode.
+     *
+     * @return array{
+     *     hasAnyRef: bool,
+     *     isVariadicRef: bool,
+     *     refMode: int,
+     *     hasVariadic: bool,
+     *     paramChecks: list<array{0: int, 1: TypeNode, 2: string, 3: int, 4: string|int|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null}>,
+     *     isVoidOrMixedReturn: bool,
+     *     retIsCallable: bool,
+     *     retOp: int,
+     *     retExtra: string|int|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null
+     * }
+     */
+    private static function compileDispatcherPlan(CallableTypeNode $typeNode): array
+    {
+        $hasAnyRef = false;
+        $isVariadicRef = false;
+        $paramIdx = 0;
+        $refMask = 0;
+
+        foreach ($typeNode->parameters as $p) {
+            if ($p->isReference) {
+                $hasAnyRef = true;
+                if ($p->isVariadic) {
+                    $isVariadicRef = true;
+                } elseif ($paramIdx < 2) {
+                    $refMask |= (1 << $paramIdx);
+                }
+            }
+            $paramIdx++;
+        }
+
+        $refMode = 0;
+        if ($hasAnyRef && ! $isVariadicRef) {
+            if ($paramIdx === 1 && $refMask === 1) {
+                $refMode = 1;
+            } elseif ($paramIdx === 2) {
+                $refMode = match ($refMask) {
+                    1 => 2,
+                    2 => 3,
+                    3 => 4,
+                    default => 0,
+                };
+            }
+        }
+
+        $hasVariadic = false;
+        /** @var list<array{0: int, 1: TypeNode, 2: string, 3: int, 4: string|int|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null}> $paramChecks */
+        $paramChecks = [];
+        $isVoidOrMixedReturn = false;
+        $retIsCallable = false;
+        $retOp = self::OP_FALLBACK;
+        $retExtra = null;
+
+        if (! $hasAnyRef && $typeNode->templateTypes === []) {
+            foreach ($typeNode->parameters as $idx => $p) {
+                if ($p->isVariadic) {
+                    $hasVariadic = true;
+
+                    break;
+                }
+                if ($p->type instanceof IdentifierTypeNode && strtolower($p->type->name) === 'mixed') {
+                    continue;
+                }
+                $rawName = ltrim($p->parameterName ?? '', '$');
+                $label = $rawName !== '' ? "\$$rawName" : ('argument #' . ($idx + 1));
+                [$pOp, $pExtra] = self::compileFastCallableOp($p->type);
+                $paramChecks[] = [$idx, $p->type, $label, $pOp, $pExtra];
+            }
+
+            $retType = $typeNode->returnType;
+            $isVoidOrMixedReturn = $retType instanceof IdentifierTypeNode
+                && \in_array(strtolower($retType->name), ['void', 'mixed'], true);
+            $retIsCallable = $retType instanceof CallableTypeNode;
+            [$retOp, $retExtra] = $isVoidOrMixedReturn ? [self::OP_FALLBACK, null] : self::compileFastCallableOp($retType);
+        }
+
+        return [
+            'hasAnyRef' => $hasAnyRef,
+            'isVariadicRef' => $isVariadicRef,
+            'refMode' => $refMode,
+            'hasVariadic' => $hasVariadic,
+            'paramChecks' => $paramChecks,
+            'isVoidOrMixedReturn' => $isVoidOrMixedReturn,
+            'retIsCallable' => $retIsCallable,
+            'retOp' => $retOp,
+            'retExtra' => $retExtra,
+        ];
+    }
+
+    /**
      * Dispatches to a closure matching the exact by-reference signature of the callable.
      */
     private static function createDispatcherClosure(
@@ -478,44 +779,44 @@ final class CallableWrapper
         string $function = '',
         string $paramName = 'callback'
     ): Closure {
-        $hasAnyRef = false;
-        $isVariadicRef = false;
-        $refPattern = [];
-
-        foreach ($typeNode->parameters as $p) {
-            $refPattern[] = $p->isReference;
-            if ($p->isReference) {
-                $hasAnyRef = true;
-                if ($p->isVariadic) {
-                    $isVariadicRef = true;
-                }
-            }
+        $cache = self::$dispatcherPlanCache;
+        if ($cache === null) {
+            /**
+             * @var \WeakMap<CallableTypeNode, array{
+             *     hasAnyRef: bool,
+             *     isVariadicRef: bool,
+             *     refMode: int,
+             *     hasVariadic: bool,
+             *     paramChecks: list<array{0: int, 1: TypeNode, 2: string, 3: int, 4: string|int|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null}>,
+             *     isVoidOrMixedReturn: bool,
+             *     retIsCallable: bool,
+             *     retOp: int,
+             *     retExtra: string|int|array{0: string, 1: string, 2: string}|array{0: string, 1: string, 2: string, 3: string, 4: string}|null
+             * }> $cache
+             */
+            $cache = new \WeakMap();
+            self::$dispatcherPlanCache = $cache;
         }
+
+        $plan = $cache[$typeNode] ?? null;
+        if ($plan === null) {
+            $plan = self::compileDispatcherPlan($typeNode);
+            $cache[$typeNode] = $plan;
+        }
+
+        $hasAnyRef = $plan['hasAnyRef'];
+        $isVariadicRef = $plan['isVariadicRef'];
+        $refMode = $plan['refMode'];
 
         if (! $hasAnyRef) {
             if ($typeNode->templateTypes === []) {
-                $hasVariadic = false;
-                $paramChecks = [];
-                foreach ($typeNode->parameters as $idx => $p) {
-                    if ($p->isVariadic) {
-                        $hasVariadic = true;
-
-                        break;
-                    }
-                    if ($p->type instanceof IdentifierTypeNode && strtolower($p->type->name) === 'mixed') {
-                        continue;
-                    }
-                    $rawName = ltrim($p->parameterName ?? '', '$');
-                    $label = $rawName !== '' ? "\$$rawName" : ('argument #' . ($idx + 1));
-                    [$pOp, $pExtra] = self::compileFastCallableOp($p->type);
-                    $paramChecks[] = [$idx, $p->type, $label, $pOp, $pExtra];
-                }
-
+                $hasVariadic = $plan['hasVariadic'];
+                $paramChecks = $plan['paramChecks'];
                 $retType = $typeNode->returnType;
-                $isVoidOrMixedReturn = $retType instanceof IdentifierTypeNode
-                    && \in_array(strtolower($retType->name), ['void', 'mixed'], true);
-                $retIsCallable = $retType instanceof CallableTypeNode;
-                [$retOp, $retExtra] = $isVoidOrMixedReturn ? [self::OP_FALLBACK, null] : self::compileFastCallableOp($retType);
+                $isVoidOrMixedReturn = $plan['isVoidOrMixedReturn'];
+                $retIsCallable = $plan['retIsCallable'];
+                $retOp = $plan['retOp'];
+                $retExtra = $plan['retExtra'];
 
                 if (! $hasVariadic) {
                     if ($paramChecks === [] && $isVoidOrMixedReturn) {
@@ -539,6 +840,8 @@ final class CallableWrapper
                         $e0Node = TemplateManager::getSingletonIdentifierNode($paramChecks[0][4][2]);
                         $k1 = $paramChecks[0][4][3];
                         $e1Node = TemplateManager::getSingletonIdentifierNode($paramChecks[0][4][4]);
+                        $expectedBindings = TemplateManager::getPooledBindings2($k0, $e0Node, $k1, $e1Node);
+                        $bindingsMap = TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
                         $p1Op = $paramChecks[1][3];
                         $p1Mask = \is_int($paramChecks[1][4]) ? $paramChecks[1][4] : 0;
 
@@ -547,18 +850,14 @@ final class CallableWrapper
                                 mixed $__tp0 = self::UNSET_ARG,
                                 mixed $__tp1 = self::UNSET_ARG,
                                 mixed ...$__tpExtra
-                            ) use ($callable, $typeNode, $registry, $prefix, $gClass, $k0, $e0Node, $k1, $e1Node) {
+                            ) use ($callable, $typeNode, $registry, $prefix, $gClass, $expectedBindings, $bindingsMap, $k0, $e0Node, $k1, $e1Node) {
                                 if (
                                     $__tpExtra === []
-                                    && $__tp1 !== self::UNSET_ARG
                                     && \is_int($__tp1)
-                                    && \is_object($__tp0)
                                     && ($__tp0 instanceof $gClass)
-                                    && ! isset(TemplateManager::$fallbackBoundClasses[$gClass])
-                                    && TemplateManager::$instanceTemplateBindings !== null
-                                    && ($b = TemplateManager::$instanceTemplateBindings[$__tp0] ?? null) !== null
-                                    && ($b[$k0] ?? null) === $e0Node
-                                    && ($b[$k1] ?? null) === $e1Node
+                                    && ($b = $bindingsMap[$__tp0] ?? null) !== null
+                                    && ($b === $expectedBindings || (($b[$k0] ?? null) === $e0Node && ($b[$k1] ?? null) === $e1Node))
+                                    && (! isset(TemplateManager::$fallbackBoundClasses[$__tp0::class]) || TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$__tp0]))
                                 ) {
                                     try {
                                         return $callable($__tp0, $__tp1);
@@ -585,18 +884,14 @@ final class CallableWrapper
                                 mixed $__tp0 = self::UNSET_ARG,
                                 mixed $__tp1 = self::UNSET_ARG,
                                 mixed ...$__tpExtra
-                            ) use ($callable, $typeNode, $registry, $prefix, $gClass, $k0, $e0Node, $k1, $e1Node, $allowAllMapKeys) {
+                            ) use ($callable, $typeNode, $registry, $prefix, $gClass, $expectedBindings, $bindingsMap, $k0, $e0Node, $k1, $e1Node, $allowAllMapKeys) {
                                 if (
                                     $__tpExtra === []
-                                    && $__tp1 !== self::UNSET_ARG
-                                    && (\is_int($__tp1) || \is_string($__tp1) || ($allowAllMapKeys && (\is_bool($__tp1) || \is_float($__tp1) || \is_object($__tp1))))
-                                    && \is_object($__tp0)
+                                    && (\is_int($__tp1) || (\is_string($__tp1) && $__tp1 !== self::UNSET_ARG) || ($allowAllMapKeys && (\is_bool($__tp1) || \is_float($__tp1) || \is_object($__tp1))))
                                     && ($__tp0 instanceof $gClass)
-                                    && ! isset(TemplateManager::$fallbackBoundClasses[$gClass])
-                                    && TemplateManager::$instanceTemplateBindings !== null
-                                    && ($b = TemplateManager::$instanceTemplateBindings[$__tp0] ?? null) !== null
-                                    && ($b[$k0] ?? null) === $e0Node
-                                    && ($b[$k1] ?? null) === $e1Node
+                                    && ($b = $bindingsMap[$__tp0] ?? null) !== null
+                                    && ($b === $expectedBindings || (($b[$k0] ?? null) === $e0Node && ($b[$k1] ?? null) === $e1Node))
+                                    && (! isset(TemplateManager::$fallbackBoundClasses[$__tp0::class]) || TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$__tp0]))
                                 ) {
                                     try {
                                         return $callable($__tp0, $__tp1);
@@ -620,7 +915,7 @@ final class CallableWrapper
                             mixed $__tp0 = self::UNSET_ARG,
                             mixed $__tp1 = self::UNSET_ARG,
                             mixed ...$__tpExtra
-                        ) use ($callable, $typeNode, $retType, $isVoidOrMixedReturn, $retOp, $registry, $prefix, $gClass, $k0, $e0Node, $k1, $e1Node, $p1Op, $p1Mask) {
+                        ) use ($callable, $typeNode, $retType, $isVoidOrMixedReturn, $retOp, $registry, $prefix, $gClass, $expectedBindings, $bindingsMap, $k0, $e0Node, $k1, $e1Node, $p1Op, $p1Mask) {
                             if ($__tpExtra === [] && $__tp1 !== self::UNSET_ARG) {
                                 $p1Ok = match ($p1Op) {
                                     self::OP_INT => \is_int($__tp1),
@@ -635,13 +930,10 @@ final class CallableWrapper
                                 };
                                 if (
                                     $p1Ok
-                                    && \is_object($__tp0)
                                     && ($__tp0 instanceof $gClass)
-                                    && ! isset(TemplateManager::$fallbackBoundClasses[$gClass])
-                                    && TemplateManager::$instanceTemplateBindings !== null
-                                    && ($b = TemplateManager::$instanceTemplateBindings[$__tp0] ?? null) !== null
-                                    && ($b[$k0] ?? null) === $e0Node
-                                    && ($b[$k1] ?? null) === $e1Node
+                                    && ($b = $bindingsMap[$__tp0] ?? null) !== null
+                                    && ($b === $expectedBindings || (($b[$k0] ?? null) === $e0Node && ($b[$k1] ?? null) === $e1Node))
+                                    && (! isset(TemplateManager::$fallbackBoundClasses[$__tp0::class]) || TemplateManager::$fallbackBoundTemplates === null || ! isset(TemplateManager::$fallbackBoundTemplates[$__tp0]))
                                 ) {
                                     try {
                                         $result = $callable($__tp0, $__tp1);
@@ -1100,7 +1392,7 @@ final class CallableWrapper
             };
         }
 
-        if ($refPattern === [true]) {
+        if ($refMode === 1) {
             return function (mixed &$a = null) use ($callable, $typeNode, $registry, $prefix, $function, $paramName) {
                 $args = [&$a];
                 $effectiveTypeNode = self::resolveEffectiveCallableTypeNode($typeNode, $args, $prefix, $registry, $callable, $function, $paramName);
@@ -1119,7 +1411,7 @@ final class CallableWrapper
             };
         }
 
-        if ($refPattern === [true, false]) {
+        if ($refMode === 2) {
             return function (mixed &$a = null, mixed $b = null) use ($callable, $typeNode, $registry, $prefix, $function, $paramName) {
                 $args = [&$a, $b];
                 $effectiveTypeNode = self::resolveEffectiveCallableTypeNode($typeNode, $args, $prefix, $registry, $callable, $function, $paramName);
@@ -1138,7 +1430,7 @@ final class CallableWrapper
             };
         }
 
-        if ($refPattern === [false, true]) {
+        if ($refMode === 3) {
             return function (mixed $a = null, mixed &$b = null) use ($callable, $typeNode, $registry, $prefix, $function, $paramName) {
                 $args = [$a, &$b];
                 $effectiveTypeNode = self::resolveEffectiveCallableTypeNode($typeNode, $args, $prefix, $registry, $callable, $function, $paramName);
@@ -1157,7 +1449,7 @@ final class CallableWrapper
             };
         }
 
-        if ($refPattern === [true, true]) {
+        if ($refMode === 4) {
             return function (mixed &$a = null, mixed &$b = null) use ($callable, $typeNode, $registry, $prefix, $function, $paramName) {
                 $args = [&$a, &$b];
                 $effectiveTypeNode = self::resolveEffectiveCallableTypeNode($typeNode, $args, $prefix, $registry, $callable, $function, $paramName);

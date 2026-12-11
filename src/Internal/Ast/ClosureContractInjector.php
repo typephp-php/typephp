@@ -944,7 +944,7 @@ final class ClosureContractInjector
             FunctionContractInjector::tagPrecedingAssignments($stmts, $refTaintedVars);
         }
 
-        $needsGenKeyTracker = FunctionContractInjector::needsGeneratorKeyTracker($stmts, $genContract);
+        $needsGenKeyTracker = FunctionContractInjector::needsGeneratorKeyTracker($stmts, $genContract ?? $explicitGenContract);
 
         $traverser = new NodeTraverser();
         $visitor = new class (

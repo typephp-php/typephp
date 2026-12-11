@@ -743,7 +743,7 @@ final class GeneratorChecker
      *     [2, $keyBits, $gClass, $k0, $e0Node, $k1, $e1Node]
      * - null: complex contract, defer to RuntimeTypeChecker::checkYield()
      *
-     * @return int|string|list<int|string|TypeNode>|null
+     * @return int|string|list<int|string|TypeNode|array<string, IdentifierTypeNode>|WeakMap<object, array<string, TypeNode>>|null>|null
      */
     public static function resolveFastYieldOp(
         string $function,
@@ -776,7 +776,7 @@ final class GeneratorChecker
      * @param string|int|array<int, string>|null $keyExtra
      * @param string|int|array<int, string>|null $valExtra
      *
-     * @return int|string|list<int|string|TypeNode>|null
+     * @return int|string|list<int|string|TypeNode|array<string, IdentifierTypeNode>|WeakMap<object, array<string, TypeNode>>|null>|null
      */
     private static function packFastYieldOp(
         int $keyOp,
@@ -807,24 +807,38 @@ final class GeneratorChecker
         }
 
         if ($valOp === self::OP_GENERIC_1 && \is_array($valExtra) && isset($valExtra[0], $valExtra[1], $valExtra[2])) {
+            $e0Node = TemplateManager::getSingletonIdentifierNode($valExtra[2]);
+            $bindingsMap = TemplateManager::$instanceTemplateBindings ??= new WeakMap();
+
             return [
                 1,
                 $keyBits,
                 $valExtra[0],
                 $valExtra[1],
-                TemplateManager::getSingletonIdentifierNode($valExtra[2]),
+                $e0Node,
+                null,
+                null,
+                null,
+                $bindingsMap,
             ];
         }
 
         if ($valOp === self::OP_GENERIC_2 && \is_array($valExtra) && isset($valExtra[0], $valExtra[1], $valExtra[2], $valExtra[3], $valExtra[4])) {
+            $e0Node = TemplateManager::getSingletonIdentifierNode($valExtra[2]);
+            $e1Node = TemplateManager::getSingletonIdentifierNode($valExtra[4]);
+            $expectedPair = TemplateManager::getPooledBindings2($valExtra[1], $e0Node, $valExtra[3], $e1Node);
+            $bindingsMap = TemplateManager::$instanceTemplateBindings ??= new WeakMap();
+
             return [
                 2,
                 $keyBits,
                 $valExtra[0],
                 $valExtra[1],
-                TemplateManager::getSingletonIdentifierNode($valExtra[2]),
+                $e0Node,
                 $valExtra[3],
-                TemplateManager::getSingletonIdentifierNode($valExtra[4]),
+                $e1Node,
+                $expectedPair,
+                $bindingsMap,
             ];
         }
 

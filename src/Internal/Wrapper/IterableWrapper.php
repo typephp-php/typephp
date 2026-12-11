@@ -422,18 +422,9 @@ final class IterableWrapper
             return false;
         }
 
-        try {
-            $refGen = new \ReflectionGenerator($generator);
-            $genFunc = $refGen->getFunction();
-        } catch (\Throwable) {
-            return false;
-        }
+        [$actualKey, $actualVal, $funcKey, $genFunc] = \TypePHP\Internal\Checker\ParamChecker::resolveGeneratorInfo($generator);
 
-        if ($genFunc instanceof \ReflectionMethod) {
-            $funcKey = $genFunc->getDeclaringClass()->getName() . '::' . $genFunc->getName();
-        } elseif (! str_contains($genFunc->getName(), '{closure')) {
-            $funcKey = $genFunc->getName();
-        } else {
+        if ($funcKey === null || $genFunc === null) {
             return false;
         }
 
@@ -459,8 +450,6 @@ final class IterableWrapper
         if (! self::$instrumentedGeneratorFuncCache[$funcKey]) {
             return false;
         }
-
-        [$actualKey, $actualVal] = \TypePHP\Internal\Checker\ParamChecker::resolveGeneratorItemTypes($generator);
 
         if ($keyOp !== self::OP_NONE && $keyTypeNode !== null) {
             if ($actualKey === null || ! TemplateManager::checkVariance($actualKey, $keyTypeNode, GenericTypeNode::VARIANCE_COVARIANT)) {
@@ -650,7 +639,7 @@ final class IterableWrapper
     /**
      * @return array{0: ?TypeNode, 1: ?TypeNode, 2: ?TypeNode}|null
      */
-    private static function resolveKeyAndItemTypes(
+    public static function resolveKeyAndItemTypes(
         string $effectiveFunction,
         string $paramName,
         ?object $thisObj,

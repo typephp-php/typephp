@@ -227,6 +227,8 @@ final class RuntimeTypeChecker
 
     public static bool $strictReturnGenericInvariance = true;
 
+    public static bool $onViolationThrow = true;
+
     /**
      * @var array<string, true>
      */
@@ -418,6 +420,14 @@ final class RuntimeTypeChecker
     private static array $ctorBindingsPool = [];
 
     /**
+     * Pre-validated 4-slot scalar binding pool for inlined 2-parameter final class constructors:
+     * [$function] => array{0: ?array<string, IdentifierTypeNode>, 1: ?array<string, IdentifierTypeNode>, 2: ?array<string, IdentifierTypeNode>, 3: ?array<string, IdentifierTypeNode>}.
+     *
+     * @var array<string, array{0: ?array<string, IdentifierTypeNode>, 1: ?array<string, IdentifierTypeNode>, 2: ?array<string, IdentifierTypeNode>, 3: ?array<string, IdentifierTypeNode>}>
+     */
+    public static array $ctor2FastPool = [];
+
+    /**
      * COW-shared single-template bindings pool for iterable constructors: [$templateName][$typeKey] => array<string, TypeNode>.
      *
      * @var array<string, array<string, array<string, TypeNode>>>
@@ -455,6 +465,7 @@ final class RuntimeTypeChecker
         self::$traitClassTemplateScopePlanCache = [];
         self::$simpleCtorTemplatePlanCache = [];
         self::$ctorBindingsPool = [];
+        self::$ctor2FastPool = [];
         self::$singleTemplatePool = [];
         self::$ctor2ParamNamesCache = [];
         self::$simpleReturnPlanCache = [];
@@ -1025,9 +1036,15 @@ final class RuntimeTypeChecker
 
     /**
      * Resolves a loop-hoisted inline property-dim check opcode once before a loop executes.
+     *
+     * @param ?array{0: string, 1: object|string|null, 2: ?string, 3: mixed, 4: ?string, 5: list<array{0: string, 1: string, 2: int}>, 6: array{0: string, 1: string}|string|null} $trustHint
      */
-    public static function getFastPropDimOp(mixed $objectOrClass, string $propName, bool $isAppend = false): int|string|null
-    {
+    public static function getFastPropDimOp(
+        mixed $objectOrClass,
+        string $propName,
+        bool $isAppend = false,
+        ?array $trustHint = null
+    ): int|string|null {
         if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
             return 0;
         }
@@ -1041,7 +1058,7 @@ final class RuntimeTypeChecker
             return property_exists($className, $propName) ? 0 : null;
         }
 
-        return MemberAssignChecker::resolveFastPropDimOp($objectOrClass, $className, $propName, $isAppend);
+        return MemberAssignChecker::resolveFastPropDimOp($objectOrClass, $className, $propName, $isAppend, $trustHint);
     }
 
     /**
@@ -1980,6 +1997,41 @@ final class RuntimeTypeChecker
                 ? ['class' => $thisObj::class, 'items' => $ctorPlanItems]
                 : false;
 
+            if ($ctorPlanItems !== null && \count($ctorPlanItems) === 2) {
+                $refCtorClass = new \ReflectionClass($thisObj::class);
+                $refCtor = $refCtorClass->isFinal() ? $refCtorClass->getConstructor() : null;
+                if ($refCtor !== null && $refCtor->getNumberOfParameters() === 2) {
+                    $pNames = self::$ctor2ParamNamesCache[$effectiveFunction] ??= self::resolveCtor2ParamNames($effectiveFunction);
+                    $i0 = null;
+                    $i1 = null;
+                    foreach ($ctorPlanItems as $item) {
+                        if ($item[0] === $pNames[0]) {
+                            $i0 = $item;
+                        } elseif ($item[0] === $pNames[1]) {
+                            $i1 = $item;
+                        }
+                    }
+                    if ($i0 !== null && $i1 !== null) {
+                        $m0 = $i0[2];
+                        $m1 = $i1[2];
+                        $v0Int = ($m0 === 0 || ($m0 & 9) !== 0);
+                        $v0Str = ($m0 === 0 || ($m0 & 2) !== 0);
+                        $v1Str = ($m1 === 0 || ($m1 & 2) !== 0);
+                        $v1Int = ($m1 === 0 || ($m1 & 9) !== 0);
+                        if (($v0Int || $v0Str) && ($v1Str || $v1Int)) {
+                            $intNode = TemplateManager::getSingletonIdentifierNode('int');
+                            $strNode = TemplateManager::getSingletonIdentifierNode('string');
+                            self::$ctor2FastPool[$effectiveFunction] = [
+                                0 => ($v0Int && $v1Str) ? TemplateManager::getPooledBindings2($i0[1], $intNode, $i1[1], $strNode) : null,
+                                1 => ($v0Str && $v1Str) ? TemplateManager::getPooledBindings2($i0[1], $strNode, $i1[1], $strNode) : null,
+                                2 => ($v0Int && $v1Int) ? TemplateManager::getPooledBindings2($i0[1], $intNode, $i1[1], $intNode) : null,
+                                3 => ($v0Str && $v1Int) ? TemplateManager::getPooledBindings2($i0[1], $strNode, $i1[1], $intNode) : null,
+                            ];
+                        }
+                    }
+                }
+            }
+
             if ($ctorPlanItems === null) {
                 $ctorIterCompiled = self::compileSimpleCtorIterablePlan(
                     $thisObj::class,
@@ -2332,14 +2384,16 @@ final class RuntimeTypeChecker
 
                 if ($k0Bit >= 0 && $k1Bit >= 0) {
                     $pairKey = $k0Bit | $k1Bit;
-                    $bindings = self::$ctorBindingsPool[$function][$pairKey] ??= [
-                        $i0[1] => $k0Bit === 0
+                    $bindings = self::$ctorBindingsPool[$function][$pairKey] ??= TemplateManager::getPooledBindings2(
+                        $i0[1],
+                        $k0Bit === 0
                             ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int'))
                             : (TemplateManager::$stringNode ??= new IdentifierTypeNode('string')),
-                        $i1[1] => $k1Bit === 0
+                        $i1[1],
+                        $k1Bit === 0
                             ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
-                            : (TemplateManager::$intNode ??= new IdentifierTypeNode('int')),
-                    ];
+                            : (TemplateManager::$intNode ??= new IdentifierTypeNode('int'))
+                    );
                 } else {
                     $bindings = [
                         $i0[1] => \is_string($v0) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
@@ -4457,7 +4511,7 @@ final class RuntimeTypeChecker
     /**
      * Resolves a hoisted inline yield-check descriptor once when a generator starts executing.
      *
-     * @return int|string|list<int|string|TypeNode>|null
+     * @return int|string|list<int|string|TypeNode|array<string, IdentifierTypeNode>|\WeakMap<object, array<string, TypeNode>>|null>|null
      */
     public static function getFastYieldOp(
         string $function,
@@ -4671,13 +4725,16 @@ final class RuntimeTypeChecker
         }
 
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
-        $effectiveFunction = ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObj);
-
-        if (CallerBoundaryResolver::shouldBypass($effectiveFunction)) {
-            return $callable;
+        if ($thisObj !== null && isset(CallerBoundaryResolver::$nonBypassCalleeCache[$function]) && str_starts_with($function, $thisObj::class . '::')) {
+            $effectiveFunction = $function;
+        } else {
+            $effectiveFunction = ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObj);
+            if (! isset(CallerBoundaryResolver::$nonBypassCalleeCache[$effectiveFunction]) && CallerBoundaryResolver::shouldBypass($effectiveFunction)) {
+                return $callable;
+            }
         }
 
-        return CallableWrapper::wrap($function, $paramName, $callable, self::getRegistry(), $thisOrClass);
+        return CallableWrapper::wrap($function, $paramName, $callable, self::$registry ??= new TypeValidatorRegistry(), $thisOrClass, $effectiveFunction);
     }
 
     /**
@@ -4938,7 +4995,7 @@ final class RuntimeTypeChecker
     /**
      * @param array{0: string, 1: string, 2: int, 3: string, 4: ?string, 5: list<array{0: string, 1: bool, 2: bool, 3: bool, 4: bool, 5: bool, 6?: bool}>, 6: bool, 7: bool, 8?: ?string} $descriptor
      *
-     * @return int|string|list<int|string|TypeNode>|null
+     * @return int|string|list<int|string|TypeNode|array<string, IdentifierTypeNode>|\WeakMap<object, array<string, TypeNode>>|null>|null
      */
     public static function getFastClosureYieldOp(
         string $closureKey,
