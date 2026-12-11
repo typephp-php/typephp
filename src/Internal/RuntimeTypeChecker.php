@@ -4511,12 +4511,15 @@ final class RuntimeTypeChecker
     /**
      * Resolves a hoisted inline yield-check descriptor once when a generator starts executing.
      *
+     * @param ?array{0: ?string, 1: ?string, 2: ?string, 3: ?string} $yieldTrustHint
+     *
      * @return int|string|list<int|string|TypeNode|array<string, IdentifierTypeNode>|\WeakMap<object, array<string, TypeNode>>|null>|null
      */
     public static function getFastYieldOp(
         string $function,
         object|string|null $thisOrClass = null,
-        ?ScopeCleaner $scopeCleaner = null
+        ?ScopeCleaner $scopeCleaner = null,
+        ?array $yieldTrustHint = null
     ): int|string|array|null {
         if (! self::$isEnabled) {
             return 0;
@@ -4537,7 +4540,8 @@ final class RuntimeTypeChecker
             $thisOrClass,
             self::$registry ??= new TypeValidatorRegistry(),
             $scopeCleaner,
-            $effectiveFunction
+            $effectiveFunction,
+            $yieldTrustHint
         );
     }
 
@@ -4717,9 +4721,16 @@ final class RuntimeTypeChecker
 
     /**
      * Wraps a callable parameter to intercept calls and validate inputs/returns dynamically.
+     *
+     * @param ?array{0: string, 1: list<'key'|'val'>} $loopArgTrust
      */
-    public static function wrapCallable(string $function, string $paramName, mixed $callable, object|string|null $thisOrClass = null): mixed
-    {
+    public static function wrapCallable(
+        string $function,
+        string $paramName,
+        mixed $callable,
+        object|string|null $thisOrClass = null,
+        ?array $loopArgTrust = null
+    ): mixed {
         if (! self::$isEnabled) {
             return $callable;
         }
@@ -4734,7 +4745,7 @@ final class RuntimeTypeChecker
             }
         }
 
-        return CallableWrapper::wrap($function, $paramName, $callable, self::$registry ??= new TypeValidatorRegistry(), $thisOrClass, $effectiveFunction);
+        return CallableWrapper::wrap($function, $paramName, $callable, self::$registry ??= new TypeValidatorRegistry(), $thisOrClass, $effectiveFunction, $loopArgTrust);
     }
 
     /**

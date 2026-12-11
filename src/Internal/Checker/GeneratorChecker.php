@@ -743,6 +743,8 @@ final class GeneratorChecker
      *     [2, $keyBits, $gClass, $k0, $e0Node, $k1, $e1Node]
      * - null: complex contract, defer to RuntimeTypeChecker::checkYield()
      *
+     * @param ?array{0: ?string, 1: ?string, 2: ?string, 3: ?string} $yieldTrustHint
+     *
      * @return int|string|list<int|string|TypeNode|array<string, IdentifierTypeNode>|WeakMap<object, array<string, TypeNode>>|null>|null
      */
     public static function resolveFastYieldOp(
@@ -750,7 +752,8 @@ final class GeneratorChecker
         object|string|null $thisOrClass,
         TypeValidatorRegistry $registry,
         ?ScopeCleaner $scopeCleaner = null,
-        string $effectiveFunction = ''
+        string $effectiveFunction = '',
+        ?array $yieldTrustHint = null
     ): int|string|array|null {
         if (\is_object($thisOrClass) && InlineChecker::classHasSelfOut($thisOrClass::class)) {
             return null;
@@ -769,7 +772,87 @@ final class GeneratorChecker
             return null;
         }
 
-        return self::packFastYieldOp($types[4], $types[5], $types[6], $types[7]);
+        $keyOp = $types[4];
+        $keyExtra = $types[5];
+        $valOp = $types[6];
+        $valExtra = $types[7];
+
+        if ($yieldTrustHint !== null && \is_object($thisOrClass) && ($keyOp !== self::OP_NONE || $valOp !== self::OP_NONE)) {
+            self::applyYieldTrustHint($thisOrClass, $types[0], $types[1], $keyOp, $keyExtra, $valOp, $valExtra, $yieldTrustHint);
+        }
+
+        return self::packFastYieldOp($keyOp, $keyExtra, $valOp, $valExtra);
+    }
+
+    /**
+     * Narrows hoisted generator yield key/value ops when all yields come directly from
+     * validated non-public/readonly array properties on `$this`.
+     *
+     * @param string|int|array<int, string>|null $keyExtra
+     * @param string|int|array<int, string>|null $valExtra
+     * @param array{0: ?string, 1: ?string, 2: ?string, 3: ?string} $yieldTrustHint
+     */
+    private static function applyYieldTrustHint(
+        object $thisObj,
+        ?TypeNode $yieldKeyType,
+        ?TypeNode $yieldValType,
+        int &$keyOp,
+        string|int|array|null &$keyExtra,
+        int &$valOp,
+        string|int|array|null &$valExtra,
+        array $yieldTrustHint
+    ): void {
+        [$keyProp, $keyPart, $valProp, $valPart] = $yieldTrustHint;
+
+        /** @var array<string, ?array{0: ?TypeNode, 1: ?TypeNode}> $propCache */
+        $propCache = [];
+
+        if ($keyOp !== self::OP_NONE && $yieldKeyType !== null && $keyPart !== null) {
+            $srcKeyType = null;
+            if ($keyPart === 'non-neg-int') {
+                $srcKeyType = TemplateManager::getSingletonIdentifierNode('non-negative-int');
+            } elseif ($keyProp !== null) {
+                if (! \array_key_exists($keyProp, $propCache)) {
+                    $propCache[$keyProp] = MemberAssignChecker::resolveTrustedArrayPropertyTypes($thisObj, $keyProp);
+                }
+                $propTypes = $propCache[$keyProp];
+                if ($propTypes !== null) {
+                    $srcKeyType = $keyPart === 'key' ? $propTypes[0] : $propTypes[1];
+                }
+            }
+
+            if (
+                $srcKeyType !== null
+                && (
+                    $srcKeyType === $yieldKeyType
+                    || ($srcKeyType instanceof IdentifierTypeNode && $yieldKeyType instanceof IdentifierTypeNode && $srcKeyType->name === $yieldKeyType->name)
+                    || TemplateManager::checkVariance($srcKeyType, $yieldKeyType, GenericTypeNode::VARIANCE_COVARIANT)
+                )
+            ) {
+                $keyOp = self::OP_NONE;
+                $keyExtra = null;
+            }
+        }
+
+        if ($valOp !== self::OP_NONE && $yieldValType !== null && $valProp !== null && $valPart !== null) {
+            if (! \array_key_exists($valProp, $propCache)) {
+                $propCache[$valProp] = MemberAssignChecker::resolveTrustedArrayPropertyTypes($thisObj, $valProp);
+            }
+            $propTypes = $propCache[$valProp];
+            $srcValType = $propTypes !== null ? ($valPart === 'key' ? $propTypes[0] : $propTypes[1]) : null;
+
+            if (
+                $srcValType !== null
+                && (
+                    $srcValType === $yieldValType
+                    || ($srcValType instanceof IdentifierTypeNode && $yieldValType instanceof IdentifierTypeNode && $srcValType->name === $yieldValType->name)
+                    || TemplateManager::checkVariance($srcValType, $yieldValType, GenericTypeNode::VARIANCE_COVARIANT)
+                )
+            ) {
+                $valOp = self::OP_NONE;
+                $valExtra = null;
+            }
+        }
     }
 
     /**

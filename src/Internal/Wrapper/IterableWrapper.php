@@ -133,6 +133,22 @@ final class IterableWrapper
      */
     private static array $instrumentedGeneratorFuncCache = [];
 
+    /**
+     * Memoizes whether a generator function/method only contains unkeyed `yield` expressions
+     * (no keyed `yield $k => $v` and no `yield from`), guaranteeing PHP-enforced `non-negative-int` keys.
+     *
+     * @var array<string, bool>
+     */
+    private static array $unkeyedGeneratorCache = [];
+
+    /**
+     * Cached ReflectionProperty metadata for resolveTrustedIterablePropTypes:
+     * [$className][$propName] => ?\ReflectionProperty (non-static, non-virtual, non-hooked, non-public/readonly).
+     *
+     * @var array<string, array<string, ?\ReflectionProperty>>
+     */
+    private static array $trustedPropRefCache = [];
+
     public static function reset(): void
     {
         self::$iterablePlanCache = [];
@@ -141,6 +157,8 @@ final class IterableWrapper
         self::$wrappedGenerators = null;
         self::$instrumentedTraversableClassCache = [];
         self::$instrumentedGeneratorFuncCache = [];
+        self::$unkeyedGeneratorCache = [];
+        self::$trustedPropRefCache = [];
     }
 
     /**
@@ -452,7 +470,11 @@ final class IterableWrapper
         }
 
         if ($keyOp !== self::OP_NONE && $keyTypeNode !== null) {
-            if ($actualKey === null || ! TemplateManager::checkVariance($actualKey, $keyTypeNode, GenericTypeNode::VARIANCE_COVARIANT)) {
+            $effectiveKey = $actualKey;
+            if ($effectiveKey === null && self::isUnkeyedGeneratorReflection($genFunc, $funcKey)) {
+                $effectiveKey = TemplateManager::getSingletonIdentifierNode('non-negative-int');
+            }
+            if ($effectiveKey === null || ! TemplateManager::checkVariance($effectiveKey, $keyTypeNode, GenericTypeNode::VARIANCE_COVARIANT)) {
                 return false;
             }
         }
@@ -572,7 +594,11 @@ final class IterableWrapper
         [$actualKey, $actualVal] = \TypePHP\Internal\Checker\ParamChecker::resolveTraversableItemTypes($iterable);
 
         if ($keyOp !== self::OP_NONE && $keyTypeNode !== null) {
-            if ($actualKey === null || ! TemplateManager::checkVariance($actualKey, $keyTypeNode, GenericTypeNode::VARIANCE_COVARIANT)) {
+            $effectiveKey = $actualKey;
+            if ($effectiveKey === null && self::isUnkeyedGeneratorTraversableClass($className)) {
+                $effectiveKey = TemplateManager::getSingletonIdentifierNode('non-negative-int');
+            }
+            if ($effectiveKey === null || ! TemplateManager::checkVariance($effectiveKey, $keyTypeNode, GenericTypeNode::VARIANCE_COVARIANT)) {
                 return false;
             }
         }
@@ -584,6 +610,315 @@ final class IterableWrapper
         }
 
         return true;
+    }
+
+    private static function isUnkeyedGeneratorTraversableClass(string $className): bool
+    {
+        $cacheKey = $className . '::getIterator';
+        if (isset(self::$unkeyedGeneratorCache[$cacheKey])) {
+            return self::$unkeyedGeneratorCache[$cacheKey];
+        }
+
+        try {
+            /** @var class-string<object> $className */
+            $ref = new \ReflectionClass($className);
+            if (! $ref->implementsInterface(\IteratorAggregate::class) || ! $ref->hasMethod('getIterator')) {
+                return self::$unkeyedGeneratorCache[$cacheKey] = false;
+            }
+
+            return self::isUnkeyedGeneratorReflection($ref->getMethod('getIterator'), $cacheKey);
+        } catch (\Throwable) {
+            return self::$unkeyedGeneratorCache[$cacheKey] = false;
+        }
+    }
+
+    private static function isUnkeyedGeneratorReflection(\ReflectionFunctionAbstract $func, string $cacheKey): bool
+    {
+        if (isset(self::$unkeyedGeneratorCache[$cacheKey])) {
+            return self::$unkeyedGeneratorCache[$cacheKey];
+        }
+
+        if (! $func->isGenerator()) {
+            return self::$unkeyedGeneratorCache[$cacheKey] = false;
+        }
+
+        $file = $func->getFileName();
+        $start = $func->getStartLine();
+        $end = $func->getEndLine();
+
+        if ($file === false || $start === false || $end === false || $start < 1 || $end < $start || ! is_file($file)) {
+            return self::$unkeyedGeneratorCache[$cacheKey] = false;
+        }
+
+        $lines = @file($file);
+        if ($lines === false) {
+            return self::$unkeyedGeneratorCache[$cacheKey] = false;
+        }
+
+        $slice = implode('', \array_slice($lines, $start - 1, $end - $start + 1));
+        $tokens = @token_get_all("<?php\n" . $slice);
+
+        $isClosure = $func->isClosure();
+        if ($isClosure) {
+            $funcTokenCount = 0;
+            foreach ($tokens as $tok) {
+                if (\is_array($tok) && $tok[0] === \T_FUNCTION) {
+                    $funcTokenCount++;
+                    if ($funcTokenCount > 1) {
+                        return self::$unkeyedGeneratorCache[$cacheKey] = false;
+                    }
+                }
+            }
+        }
+
+        $expectedName = $isClosure ? '' : strtolower($func->getShortName());
+        $matchedFunc = false;
+        $expectingName = false;
+        $inBody = false;
+        $braceDepth = 0;
+        $sawYield = false;
+        $inYield = false;
+        $yieldDepth = 0;
+
+        foreach ($tokens as $tok) {
+            if (\is_string($tok)) {
+                if (! $inBody) {
+                    if ($expectingName) {
+                        if ($tok !== '&') {
+                            $expectingName = false;
+                        }
+
+                        continue;
+                    }
+
+                    if ($matchedFunc && $tok === '{') {
+                        $inBody = true;
+                        $braceDepth = 1;
+                    }
+
+                    continue;
+                }
+
+                if ($tok === '{') {
+                    $braceDepth++;
+                } elseif ($tok === '}') {
+                    $braceDepth--;
+                    if ($braceDepth <= 0) {
+                        break;
+                    }
+                }
+
+                if ($inYield) {
+                    if ($tok === '(' || $tok === '[' || $tok === '{') {
+                        $yieldDepth++;
+                    } elseif ($tok === ')' || $tok === ']' || $tok === '}') {
+                        if ($yieldDepth === 0) {
+                            $inYield = false;
+                        } else {
+                            $yieldDepth--;
+                        }
+                    } elseif (($tok === ';' || $tok === ',') && $yieldDepth === 0) {
+                        $inYield = false;
+                    }
+                }
+
+                continue;
+            }
+
+            $tokId = $tok[0];
+            if (! $inBody) {
+                if (! $matchedFunc) {
+                    if ($expectingName) {
+                        if ($tokId === \T_WHITESPACE || $tokId === \T_COMMENT || $tokId === \T_DOC_COMMENT) {
+                            continue;
+                        }
+                        if (strtolower($tok[1]) === $expectedName) {
+                            $matchedFunc = true;
+                        }
+                        $expectingName = false;
+                    } elseif ($tokId === \T_FUNCTION) {
+                        if ($isClosure) {
+                            $matchedFunc = true;
+                        } else {
+                            $expectingName = true;
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            if ($tokId === \T_CURLY_OPEN || $tokId === \T_DOLLAR_OPEN_CURLY_BRACES) {
+                $braceDepth++;
+                if ($inYield) {
+                    $yieldDepth++;
+                }
+
+                continue;
+            }
+
+            if ($tokId === \T_YIELD_FROM || $tokId === \T_FUNCTION || $tokId === \T_FN || $tokId === \T_CLASS) {
+                return self::$unkeyedGeneratorCache[$cacheKey] = false;
+            }
+
+            if ($tokId === \T_YIELD) {
+                if ($inYield) {
+                    return self::$unkeyedGeneratorCache[$cacheKey] = false;
+                }
+                $sawYield = true;
+                $inYield = true;
+                $yieldDepth = 0;
+
+                continue;
+            }
+
+            if ($inYield) {
+                if ($tokId === \T_DOUBLE_ARROW && $yieldDepth === 0) {
+                    return self::$unkeyedGeneratorCache[$cacheKey] = false;
+                } elseif ($tokId === \T_CLOSE_TAG && $yieldDepth === 0) {
+                    $inYield = false;
+                }
+            }
+        }
+
+        return self::$unkeyedGeneratorCache[$cacheKey] = $sawYield;
+    }
+
+    /**
+     * Resolves runtime-proven [keyType, valueType] for an iterable property `$object->$propName`
+     * when its yielded keys/values are guaranteed to be validated by TypePHP.
+     *
+     * @return ?array{0: ?TypeNode, 1: ?TypeNode}
+     */
+    public static function resolveTrustedIterablePropTypes(object $object, string $propName): ?array
+    {
+        if (! \TypePHP\Internal\RuntimeTypeChecker::$onViolationThrow) {
+            return null;
+        }
+
+        $className = $object::class;
+        if (! isset(self::$trustedPropRefCache[$className]) || ! \array_key_exists($propName, self::$trustedPropRefCache[$className])) {
+            $entry = null;
+
+            try {
+                $ref = new \ReflectionClass($className);
+                while ($ref !== false) {
+                    if ($ref->hasProperty($propName)) {
+                        $prop = $ref->getProperty($propName);
+                        if (
+                            ! $prop->isStatic()
+                            && ! (\PHP_VERSION_ID >= 80400 && $prop->isVirtual())
+                            && ! (\PHP_VERSION_ID >= 80400 && $prop->hasHooks())
+                            && (! $prop->isPublic() || $prop->isReadOnly())
+                        ) {
+                            $entry = $prop;
+                        }
+
+                        break;
+                    }
+                    $ref = $ref->getParentClass();
+                }
+            } catch (\Throwable) {
+                $entry = null;
+            }
+            self::$trustedPropRefCache[$className][$propName] = $entry;
+        }
+
+        $prop = self::$trustedPropRefCache[$className][$propName];
+        if ($prop === null) {
+            return null;
+        }
+
+        if ((\PHP_VERSION_ID >= 80400 && $prop->isLazy($object)) || ! $prop->isInitialized($object)) {
+            return null;
+        }
+
+        $propVal = $prop->getValue($object);
+        if (\is_array($propVal)) {
+            return \TypePHP\Internal\Checker\MemberAssignChecker::resolveTrustedArrayPropertyTypes($object, $propName);
+        }
+
+        if ($propVal instanceof IteratorProxy) {
+            return [$propVal->keyType, $propVal->valType];
+        }
+
+        if ($propVal instanceof Generator) {
+            if (self::$wrappedGenerators !== null && isset(self::$wrappedGenerators[$propVal])) {
+                $meta = self::$wrappedGenerators[$propVal];
+
+                return [$meta[2], $meta[5]];
+            }
+
+            if (! \TypePHP\Internal\RuntimeTypeChecker::$returnsEnabled) {
+                return null;
+            }
+
+            [$actualKey, $actualVal, $funcKey, $genFunc] = \TypePHP\Internal\Checker\ParamChecker::resolveGeneratorInfo($propVal);
+            if ($funcKey === null || $genFunc === null) {
+                return null;
+            }
+
+            if (! isset(self::$instrumentedGeneratorFuncCache[$funcKey])) {
+                $file = $genFunc->getFileName();
+                $isInst = false;
+                if (
+                    $file !== false
+                    && ! \TypePHP\Internal\Util\FileFilter::isFileExcluded($file)
+                    && ! IgnoreManager::isFileIgnored($file)
+                    && ! IgnoreManager::hasIgnoreDocTag($genFunc->getDocComment())
+                ) {
+                    $classIgnored = $genFunc instanceof \ReflectionMethod
+                        && IgnoreManager::hasIgnoreDocTag($genFunc->getDeclaringClass()->getDocComment());
+                    if (! $classIgnored) {
+                        $contract = DocblockParser::parse($funcKey);
+                        $isInst = ($contract['return'] !== null);
+                    }
+                }
+                self::$instrumentedGeneratorFuncCache[$funcKey] = $isInst;
+            }
+
+            if (! self::$instrumentedGeneratorFuncCache[$funcKey]) {
+                return null;
+            }
+
+            if ($actualKey === null && self::isUnkeyedGeneratorReflection($genFunc, $funcKey)) {
+                $actualKey = TemplateManager::getSingletonIdentifierNode('non-negative-int');
+            }
+
+            return [$actualKey, $actualVal];
+        }
+
+        if ($propVal instanceof Traversable) {
+            if (
+                ! \TypePHP\Internal\RuntimeTypeChecker::$returnsEnabled
+                || TemplateManager::$instanceTemplateBindings === null
+                || ! isset(TemplateManager::$instanceTemplateBindings[$propVal])
+            ) {
+                return null;
+            }
+
+            $valClass = $propVal::class;
+            if (
+                isset(TemplateManager::$fallbackBoundClasses[$valClass])
+                && TemplateManager::$fallbackBoundTemplates !== null
+                && isset(TemplateManager::$fallbackBoundTemplates[$propVal])
+            ) {
+                return null;
+            }
+
+            if (! self::isInstrumentedTraversableClass($valClass)) {
+                return null;
+            }
+
+            [$actualKey, $actualVal] = \TypePHP\Internal\Checker\ParamChecker::resolveTraversableItemTypes($propVal);
+            if ($actualKey === null && self::isUnkeyedGeneratorTraversableClass($valClass)) {
+                $actualKey = TemplateManager::getSingletonIdentifierNode('non-negative-int');
+            }
+
+            return [$actualKey, $actualVal];
+        }
+
+        return null;
     }
 
     private static function isInstrumentedTraversableClass(string $className): bool

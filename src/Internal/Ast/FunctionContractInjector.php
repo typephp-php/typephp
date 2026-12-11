@@ -223,6 +223,37 @@ final class FunctionContractInjector
         $useDynamicMethodKey = $isClassMethod && ! $isPrivate && ! $isFinalClass;
         $isTrait = $classContext['isTrait'] ?? false;
 
+        /** @var ?list<string> $lazySelfOutParamNames */
+        $lazySelfOutParamNames = null;
+        if (
+            $needsReturnVars
+            && $isConstructor
+            && $isFinalClass
+            && ! $isTrait
+            && ! $hasMethodTemplates
+            && $hasClassTemplates
+            && ! $hasReturn
+            && ! $hasParamOut
+            && ! $hasSelfOutDoc
+            && $paramCount === 2
+            && ! $node->params[0]->variadic
+            && ! $node->params[1]->variadic
+            && ! $node->params[0]->byRef
+            && ! $node->params[1]->byRef
+            && $node->params[0]->var instanceof Node\Expr\Variable
+            && \is_string($node->params[0]->var->name)
+            && $node->params[1]->var instanceof Node\Expr\Variable
+            && \is_string($node->params[1]->var->name)
+        ) {
+            $p0Name = $node->params[0]->var->name;
+            $p1Name = $node->params[1]->var->name;
+            $unmutated = self::findUnmutatedVariables($node->stmts ?? [], [$p0Name => true, $p1Name => true]);
+            if (isset($unmutated[$p0Name], $unmutated[$p1Name])) {
+                $needsReturnVars = false;
+                $lazySelfOutParamNames = [$p0Name, $p1Name];
+            }
+        }
+
         if (
             $hasParam
             && ! $isConstructor
@@ -313,7 +344,8 @@ final class FunctionContractInjector
                     $currentNamespace,
                     $effectiveAliases,
                     $isMagicGet,
-                    $isTrait
+                    $isTrait,
+                    $lazySelfOutParamNames
                 );
         }
 
@@ -913,15 +945,30 @@ final class FunctionContractInjector
         return $visitor->unmutated;
     }
 
+    /**
+     * @param ?list<string> $lazyParamNames
+     */
     public static function buildSelfOutCheckStmt(
         Node\Expr $thisArg,
         bool $needsReturnVars = false,
         bool $useDynamicMethodKey = false,
-        bool $isTrait = false
+        bool $isTrait = false,
+        ?array $lazyParamNames = null
     ): Node\Stmt\If_ {
-        $varsArg = $needsReturnVars
-            ? new Node\Expr\Variable('_typephpArgs')
-            : new Node\Expr\Array_();
+        if ($needsReturnVars) {
+            $varsArg = new Node\Expr\Variable('_typephpArgs');
+        } elseif ($lazyParamNames !== null && $lazyParamNames !== []) {
+            $lazyItems = [];
+            foreach ($lazyParamNames as $pName) {
+                $lazyItems[] = new Node\ArrayItem(
+                    new Node\Expr\Variable($pName),
+                    new Node\Scalar\String_($pName)
+                );
+            }
+            $varsArg = new Node\Expr\Array_($lazyItems);
+        } else {
+            $varsArg = new Node\Expr\Array_();
+        }
 
         $checkCall = new Node\Expr\FuncCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker::checkSelfOut'),
@@ -1738,16 +1785,37 @@ final class FunctionContractInjector
             $paramTypeNode = $resolvedParamTypes[$paramName] ?? null;
 
             if ($predicate($param, $paramTypeNode, $effectiveTemplates)) {
+                $wrapArgs = [
+                    new Node\Arg(new Node\Scalar\MagicConst\Method()),
+                    new Node\Arg(new Node\Scalar\String_($paramName)),
+                    new Node\Arg(new Node\Expr\Variable($paramName)),
+                    new Node\Arg($thisArg),
+                ];
+
+                if (
+                    $wrapperMethod === 'wrapCallable'
+                    && $thisArg instanceof Node\Expr\Variable
+                    && $thisArg->name === 'this'
+                    && $fnBodyStmts !== []
+                ) {
+                    $callbackTrust = self::detectTrustedCallbackLoopSource($paramName, $fnBodyStmts);
+                    if ($callbackTrust !== null) {
+                        $partItems = [];
+                        foreach ($callbackTrust[1] as $part) {
+                            $partItems[] = new Node\ArrayItem(new Node\Scalar\String_($part));
+                        }
+                        $wrapArgs[] = new Node\Arg(new Node\Expr\Array_([
+                            new Node\ArrayItem(new Node\Scalar\String_($callbackTrust[0])),
+                            new Node\ArrayItem(new Node\Expr\Array_($partItems)),
+                        ]));
+                    }
+                }
+
                 $assignExpr = new Node\Expr\Assign(
                     new Node\Expr\Variable($paramName),
                     new Node\Expr\FuncCall(
                         new Node\Name\FullyQualified("TypePHP\Internal\RuntimeTypeChecker::{$wrapperMethod}"),
-                        [
-                            new Node\Arg(new Node\Scalar\MagicConst\Method()),
-                            new Node\Arg(new Node\Scalar\String_($paramName)),
-                            new Node\Arg(new Node\Expr\Variable($paramName)),
-                            new Node\Arg($thisArg),
-                        ]
+                        $wrapArgs
                     )
                 );
 
@@ -3414,24 +3482,40 @@ final class FunctionContractInjector
         };
         $traverser->addVisitor($visitor);
 
+        $yieldTrustHint = ($thisArg instanceof Node\Expr\Variable && $thisArg->name === 'this')
+            ? self::detectTrustedPropYieldSources($stmts)
+            : null;
+
         /** @var array<Node\Stmt> $newStmts */
         $newStmts = $traverser->traverse($stmts);
 
         if ($visitor->usedHoistedYieldOp) {
+            $yieldOpArgs = [
+                new Node\Arg(new Node\Scalar\MagicConst\Method()),
+                new Node\Arg($thisArg),
+                new Node\Arg(new Node\Expr\BinaryOp\Coalesce(
+                    new Node\Expr\Variable('__typephpScope'),
+                    new Node\Expr\ConstFetch(new Node\Name('null'))
+                )),
+            ];
+
+            if ($yieldTrustHint !== null) {
+                $hintItems = [];
+                foreach ($yieldTrustHint as $part) {
+                    $hintItems[] = new Node\ArrayItem(
+                        $part !== null ? new Node\Scalar\String_($part) : new Node\Expr\ConstFetch(new Node\Name('null'))
+                    );
+                }
+                $yieldOpArgs[] = new Node\Arg(new Node\Expr\Array_($hintItems));
+            }
+
             $yieldOpInitStmt = new Node\Stmt\Expression(
                 new Node\Expr\Assign(
                     new Node\Expr\Variable('__typephpYldOp'),
                     new Node\Expr\StaticCall(
                         new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
                         'getFastYieldOp',
-                        [
-                            new Node\Arg(new Node\Scalar\MagicConst\Method()),
-                            new Node\Arg($thisArg),
-                            new Node\Arg(new Node\Expr\BinaryOp\Coalesce(
-                                new Node\Expr\Variable('__typephpScope'),
-                                new Node\Expr\ConstFetch(new Node\Name('null'))
-                            )),
-                        ]
+                        $yieldOpArgs
                     )
                 )
             );
@@ -3503,11 +3587,439 @@ final class FunctionContractInjector
     }
 
     /**
+     * Detects simple property-backed generator bodies consisting solely of optional snapshot assignments
+     * (`$snap = $this->prop`) followed by a single `foreach ($this->propA as [$idx =>] $val) { yield ...; }`
+     * so `getFastYieldOp()` can safely elide redundant yield checks against validated array properties.
+     *
+     * @param array<Node\Stmt> $stmts
+     *
+     * @return ?array{0: ?string, 1: ?string, 2: ?string, 3: ?string}
+     */
+    private static function detectTrustedPropYieldSources(array $stmts): ?array
+    {
+        /** @var array<string, string> $snapshots localVar => propName */
+        $snapshots = [];
+        /** @var ?Node\Stmt\Foreach_ $foreach */
+        $foreach = null;
+
+        foreach ($stmts as $stmt) {
+            if ($stmt instanceof Node\Stmt\Nop) {
+                continue;
+            }
+
+            if ($foreach !== null) {
+                return null;
+            }
+
+            if (
+                $stmt instanceof Node\Stmt\Expression
+                && $stmt->expr instanceof Node\Expr\Assign
+                && $stmt->expr->var instanceof Node\Expr\Variable
+                && \is_string($stmt->expr->var->name)
+                && ! isset($snapshots[$stmt->expr->var->name])
+                && $stmt->expr->expr instanceof Node\Expr\PropertyFetch
+                && $stmt->expr->expr->var instanceof Node\Expr\Variable
+                && $stmt->expr->expr->var->name === 'this'
+                && $stmt->expr->expr->name instanceof Node\Identifier
+            ) {
+                $snapshots[$stmt->expr->var->name] = $stmt->expr->expr->name->toString();
+
+                continue;
+            }
+
+            if ($stmt instanceof Node\Stmt\Foreach_) {
+                $foreach = $stmt;
+
+                continue;
+            }
+
+            return null;
+        }
+
+        if ($foreach === null || $foreach->byRef) {
+            return null;
+        }
+
+        $iterProp = null;
+        if (
+            $foreach->expr instanceof Node\Expr\PropertyFetch
+            && $foreach->expr->var instanceof Node\Expr\Variable
+            && $foreach->expr->var->name === 'this'
+            && $foreach->expr->name instanceof Node\Identifier
+        ) {
+            $iterProp = $foreach->expr->name->toString();
+        } elseif (
+            $foreach->expr instanceof Node\Expr\Variable
+            && \is_string($foreach->expr->name)
+            && isset($snapshots[$foreach->expr->name])
+        ) {
+            $iterProp = $snapshots[$foreach->expr->name];
+        }
+
+        if ($iterProp === null) {
+            return null;
+        }
+
+        if (! ($foreach->valueVar instanceof Node\Expr\Variable) || ! \is_string($foreach->valueVar->name)) {
+            return null;
+        }
+        $valVar = $foreach->valueVar->name;
+
+        $idxVar = null;
+        if ($foreach->keyVar !== null) {
+            if (! ($foreach->keyVar instanceof Node\Expr\Variable) || ! \is_string($foreach->keyVar->name)) {
+                return null;
+            }
+            $idxVar = $foreach->keyVar->name;
+        }
+
+        /** @var ?Node\Expr\Yield_ $yieldExpr */
+        $yieldExpr = null;
+        foreach ($foreach->stmts as $loopStmt) {
+            if ($loopStmt instanceof Node\Stmt\Nop) {
+                continue;
+            }
+            if ($yieldExpr === null && $loopStmt instanceof Node\Stmt\Expression && $loopStmt->expr instanceof Node\Expr\Yield_) {
+                $yieldExpr = $loopStmt->expr;
+
+                continue;
+            }
+
+            return null;
+        }
+
+        if ($yieldExpr === null || $yieldExpr->value === null) {
+            return null;
+        }
+
+        $keyProp = null;
+        $keyPart = null;
+        if ($yieldExpr->key === null) {
+            $keyPart = 'non-neg-int';
+        } elseif ($yieldExpr->key instanceof Node\Expr\Variable && \is_string($yieldExpr->key->name)) {
+            if ($yieldExpr->key->name === $valVar) {
+                $keyProp = $iterProp;
+                $keyPart = 'val';
+            } elseif ($idxVar !== null && $yieldExpr->key->name === $idxVar) {
+                $keyProp = $iterProp;
+                $keyPart = 'key';
+            }
+        }
+
+        $valProp = null;
+        $valPart = null;
+        if ($yieldExpr->value instanceof Node\Expr\Variable && \is_string($yieldExpr->value->name)) {
+            if ($yieldExpr->value->name === $valVar) {
+                $valProp = $iterProp;
+                $valPart = 'val';
+            } elseif ($idxVar !== null && $yieldExpr->value->name === $idxVar) {
+                $valProp = $iterProp;
+                $valPart = 'key';
+            }
+        } elseif (
+            $idxVar !== null
+            && $yieldExpr->value instanceof Node\Expr\ArrayDimFetch
+            && $yieldExpr->value->dim instanceof Node\Expr\Variable
+            && $yieldExpr->value->dim->name === $idxVar
+        ) {
+            if (
+                $yieldExpr->value->var instanceof Node\Expr\PropertyFetch
+                && $yieldExpr->value->var->var instanceof Node\Expr\Variable
+                && $yieldExpr->value->var->var->name === 'this'
+                && $yieldExpr->value->var->name instanceof Node\Identifier
+            ) {
+                $valProp = $yieldExpr->value->var->name->toString();
+                $valPart = 'val';
+            } elseif (
+                $yieldExpr->value->var instanceof Node\Expr\Variable
+                && \is_string($yieldExpr->value->var->name)
+                && $yieldExpr->value->var->name !== $valVar
+                && $yieldExpr->value->var->name !== $idxVar
+                && isset($snapshots[$yieldExpr->value->var->name])
+            ) {
+                $valProp = $snapshots[$yieldExpr->value->var->name];
+                $valPart = 'val';
+            }
+        }
+
+        if ($keyPart === null && $valPart === null) {
+            return null;
+        }
+
+        return [$keyProp, $keyPart, $valProp, $valPart];
+    }
+
+    /**
+     * Detects method bodies consisting solely of a single `foreach ($this->prop as [$k =>] $v)`
+     * where `$paramName` is only ever directly invoked with `$v`/`$k` loop variables and no mutations
+     * or escaping uses occur, allowing `wrapCallable()` to unwrap proven-safe unconstrained callbacks.
+     *
+     * @param array<Node\Stmt> $stmts
+     *
+     * @return ?array{0: string, 1: list<'key'|'val'>}
+     */
+    private static function detectTrustedCallbackLoopSource(string $paramName, array $stmts): ?array
+    {
+        /** @var ?Node\Stmt\Foreach_ $foreach */
+        $foreach = null;
+        foreach ($stmts as $stmt) {
+            if ($stmt instanceof Node\Stmt\Nop) {
+                continue;
+            }
+            if ($foreach === null && $stmt instanceof Node\Stmt\Foreach_) {
+                $foreach = $stmt;
+
+                continue;
+            }
+
+            return null;
+        }
+
+        if ($foreach === null || $foreach->byRef) {
+            return null;
+        }
+
+        if (
+            ! ($foreach->expr instanceof Node\Expr\PropertyFetch)
+            || ! ($foreach->expr->var instanceof Node\Expr\Variable)
+            || $foreach->expr->var->name !== 'this'
+            || ! ($foreach->expr->name instanceof Node\Identifier)
+        ) {
+            return null;
+        }
+
+        $propName = $foreach->expr->name->toString();
+
+        if (! ($foreach->valueVar instanceof Node\Expr\Variable) || ! \is_string($foreach->valueVar->name)) {
+            return null;
+        }
+        $valVar = $foreach->valueVar->name;
+
+        $keyVar = null;
+        if ($foreach->keyVar !== null) {
+            if (! ($foreach->keyVar instanceof Node\Expr\Variable) || ! \is_string($foreach->keyVar->name)) {
+                return null;
+            }
+            $keyVar = $foreach->keyVar->name;
+        }
+
+        if ($valVar === $paramName || $keyVar === $paramName) {
+            return null;
+        }
+
+        $visitor = new class ($paramName, $valVar, $keyVar, $propName) extends NodeVisitorAbstract {
+            public bool $disqualified = false;
+
+            /**
+             * @var ?list<'key'|'val'>
+             */
+            public ?array $callPattern = null;
+
+            /**
+             * @var \SplObjectStorage<Node\Expr\Variable, true>
+             */
+            private \SplObjectStorage $allowedCalleeVars;
+
+            public function __construct(
+                private string $paramName,
+                private string $valVar,
+                private ?string $keyVar,
+                private string $propName
+            ) {
+                /** @var \SplObjectStorage<Node\Expr\Variable, true> $storage */
+                $storage = new \SplObjectStorage();
+                $this->allowedCalleeVars = $storage;
+            }
+
+            public function enterNode(Node $n): ?int
+            {
+                if ($this->disqualified) {
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                if (
+                    $n instanceof Node\Expr\Closure
+                    || $n instanceof Node\Expr\ArrowFunction
+                    || $n instanceof Node\Stmt\Function_
+                    || $n instanceof Node\Stmt\ClassMethod
+                    || $n instanceof Node\Stmt\Class_
+                    || $n instanceof Node\Expr\Eval_
+                    || $n instanceof Node\Expr\Include_
+                    || $n instanceof Node\Stmt\Global_
+                    || $n instanceof Node\Stmt\Static_
+                    || $n instanceof Node\Stmt\Foreach_
+                ) {
+                    $this->disqualified = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                if (
+                    $n instanceof Node\Expr\Assign
+                    || $n instanceof Node\Expr\AssignOp
+                    || $n instanceof Node\Expr\AssignRef
+                    || $n instanceof Node\Expr\PreInc
+                    || $n instanceof Node\Expr\PostInc
+                    || $n instanceof Node\Expr\PreDec
+                    || $n instanceof Node\Expr\PostDec
+                ) {
+                    if ($this->targetsTracked($n->var)) {
+                        $this->disqualified = true;
+
+                        return NodeTraverser::STOP_TRAVERSAL;
+                    }
+                    if ($n instanceof Node\Expr\AssignRef && $this->targetsTracked($n->expr)) {
+                        $this->disqualified = true;
+
+                        return NodeTraverser::STOP_TRAVERSAL;
+                    }
+                } elseif ($n instanceof Node\Stmt\Unset_) {
+                    foreach ($n->vars as $uVar) {
+                        if ($this->targetsTracked($uVar)) {
+                            $this->disqualified = true;
+
+                            return NodeTraverser::STOP_TRAVERSAL;
+                        }
+                    }
+                } elseif ($n instanceof Node\Expr\FuncCall) {
+                    if ($n->name instanceof Node\Expr\Variable && $n->name->name === $this->paramName) {
+                        if ($n->isFirstClassCallable()) {
+                            $this->disqualified = true;
+
+                            return NodeTraverser::STOP_TRAVERSAL;
+                        }
+
+                        /** @var list<'key'|'val'> $pattern */
+                        $pattern = [];
+                        foreach ($n->getArgs() as $arg) {
+                            if ($arg->unpack || $arg->name !== null || $arg->byRef) {
+                                $this->disqualified = true;
+
+                                return NodeTraverser::STOP_TRAVERSAL;
+                            }
+
+                            if (! ($arg->value instanceof Node\Expr\Variable) || ! \is_string($arg->value->name)) {
+                                $this->disqualified = true;
+
+                                return NodeTraverser::STOP_TRAVERSAL;
+                            }
+
+                            if ($arg->value->name === $this->valVar) {
+                                $pattern[] = 'val';
+                            } elseif ($this->keyVar !== null && $arg->value->name === $this->keyVar) {
+                                $pattern[] = 'key';
+                            } else {
+                                $this->disqualified = true;
+
+                                return NodeTraverser::STOP_TRAVERSAL;
+                            }
+                        }
+
+                        if ($pattern === [] || ($this->callPattern !== null && $this->callPattern !== $pattern)) {
+                            $this->disqualified = true;
+
+                            return NodeTraverser::STOP_TRAVERSAL;
+                        }
+
+                        $this->callPattern = $pattern;
+                        $this->allowedCalleeVars[$n->name] = true;
+
+                        return null;
+                    }
+
+                    if (! $n->isFirstClassCallable()) {
+                        foreach ($n->getArgs() as $arg) {
+                            if ($arg->value instanceof Node\Expr\Variable && \is_string($arg->value->name)) {
+                                if ($arg->value->name === $this->valVar || ($this->keyVar !== null && $arg->value->name === $this->keyVar)) {
+                                    $this->disqualified = true;
+
+                                    return NodeTraverser::STOP_TRAVERSAL;
+                                }
+                            }
+                        }
+                    }
+                } elseif ($n instanceof Node\Expr\Variable && $n->name === $this->paramName) {
+                    if (! isset($this->allowedCalleeVars[$n])) {
+                        $this->disqualified = true;
+
+                        return NodeTraverser::STOP_TRAVERSAL;
+                    }
+                } elseif ($n instanceof Node\Expr\CallLike) {
+                    if (
+                        ($n instanceof Node\Expr\MethodCall || $n instanceof Node\Expr\NullsafeMethodCall)
+                        && $n->var instanceof Node\Expr\Variable
+                        && $n->var->name === 'this'
+                    ) {
+                        $this->disqualified = true;
+
+                        return NodeTraverser::STOP_TRAVERSAL;
+                    }
+
+                    if (! $n->isFirstClassCallable()) {
+                        foreach ($n->getArgs() as $arg) {
+                            if ($arg->value instanceof Node\Expr\Variable && \is_string($arg->value->name)) {
+                                if ($arg->value->name === $this->valVar || ($this->keyVar !== null && $arg->value->name === $this->keyVar)) {
+                                    $this->disqualified = true;
+
+                                    return NodeTraverser::STOP_TRAVERSAL;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                return null;
+            }
+
+            private function targetsTracked(Node\Expr $expr): bool
+            {
+                while ($expr instanceof Node\Expr\ArrayDimFetch) {
+                    $expr = $expr->var;
+                }
+
+                if ($expr instanceof Node\Expr\Variable) {
+                    if (! \is_string($expr->name)) {
+                        return true;
+                    }
+
+                    return $expr->name === $this->paramName
+                        || $expr->name === $this->valVar
+                        || ($this->keyVar !== null && $expr->name === $this->keyVar)
+                        || $expr->name === 'this';
+                }
+
+                if (
+                    $expr instanceof Node\Expr\PropertyFetch
+                    && $expr->var instanceof Node\Expr\Variable
+                    && $expr->var->name === 'this'
+                    && $expr->name instanceof Node\Identifier
+                    && $expr->name->toString() === $this->propName
+                ) {
+                    return true;
+                }
+
+                return false;
+            }
+        };
+
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $traverser->traverse($foreach->stmts);
+
+        if ($visitor->disqualified || $visitor->callPattern === null) {
+            return null;
+        }
+
+        return [$propName, $visitor->callPattern];
+    }
+
+    /**
      * @param array<Node\Stmt> $stmts
      * @param array<string> $byRefParams
      * @param array{name?: ?string, hasInheritance?: bool, hasRealInheritance?: bool, hasPropertyWithDoc?: bool, isReadonly?: bool, isFinal?: bool, hasTemplates?: bool}|null $classContext
      * @param array<string, TypeNode> $trustedParamTypes
      * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
+     * @param ?list<string> $lazySelfOutParamNames
      *
      * @return array<Node\Stmt>
      */
@@ -3530,7 +4042,8 @@ final class FunctionContractInjector
         ?string $currentNamespace = null,
         array $effectiveAliases = [],
         bool $isMagicGet = false,
-        bool $isTrait = false
+        bool $isTrait = false,
+        ?array $lazySelfOutParamNames = null
     ): array {
         $refTaintedVars = self::collectReferenceTaintedVariables($stmts, $functionNode !== null ? $functionNode->params : []);
         self::tagPrecedingAssignments($stmts, $refTaintedVars);
@@ -3555,7 +4068,8 @@ final class FunctionContractInjector
             $effectiveAliases,
             $isMagicGet,
             $isTrait,
-            $refTaintedVars
+            $refTaintedVars,
+            $lazySelfOutParamNames
         ) extends NodeVisitorAbstract {
             /**
              * @param array<string> $byRefParams
@@ -3563,6 +4077,7 @@ final class FunctionContractInjector
              * @param array<string, TypeNode> $trustedParamTypes
              * @param array<string, TypeNode|GenericTypeAlias> $effectiveAliases
              * @param array<string, true> $refTaintedVars
+             * @param ?list<string> $lazySelfOutParamNames
              */
             public function __construct(
                 private Node\Expr $thisArg,
@@ -3583,7 +4098,8 @@ final class FunctionContractInjector
                 private array $effectiveAliases,
                 private bool $isMagicGet,
                 private bool $isTrait,
-                private array $refTaintedVars
+                private array $refTaintedVars,
+                private ?array $lazySelfOutParamNames = null
             ) {
             }
 
@@ -3618,7 +4134,7 @@ final class FunctionContractInjector
                     if ($this->isNativeVoid || $this->isByRefReturn || ($n->expr === null && ! $this->hasReturn)) {
                         $exitStmts = [];
                         if ($this->hasSelfOut) {
-                            $exitStmts[] = FunctionContractInjector::buildSelfOutCheckStmt($this->thisArg, $this->needsReturnVars, $this->useDynamicMethodKey, $this->isTrait);
+                            $exitStmts[] = FunctionContractInjector::buildSelfOutCheckStmt($this->thisArg, $this->needsReturnVars, $this->useDynamicMethodKey, $this->isTrait, $this->lazySelfOutParamNames);
                         }
                         if ($this->byRefParams !== []) {
                             $exitStmts = [...$exitStmts, ...FunctionContractInjector::buildParamOutCheckStmts($this->byRefParams, $this->thisArg, $this->needsReturnVars)];
@@ -3743,7 +4259,7 @@ final class FunctionContractInjector
         if (! $lastStmt instanceof Node\Stmt\Return_ && ! ($lastStmt instanceof Node\Stmt\Expression && $lastStmt->expr instanceof Node\Expr\Throw_)) {
             $exitStmts = [];
             if ($hasSelfOut) {
-                $exitStmts[] = self::buildSelfOutCheckStmt($thisArg, $needsReturnVars, $useDynamicMethodKey, $isTrait);
+                $exitStmts[] = self::buildSelfOutCheckStmt($thisArg, $needsReturnVars, $useDynamicMethodKey, $isTrait, $lazySelfOutParamNames);
             }
 
             $paramOutStmts = $byRefParams !== []

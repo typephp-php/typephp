@@ -202,6 +202,13 @@ final class MemberAssignChecker
     private static array $nonByRefParamCache = [];
 
     /**
+     * Memoized safety checks for non-public/readonly native array properties whose writes are validated (`Class::$prop` => bool).
+     *
+     * @var array<string, bool>
+     */
+    private static array $trustedArrayPropSafeCache = [];
+
+    /**
      * Resets the cached reflection property and element contract registries.
      */
     public static function reset(): void
@@ -215,6 +222,7 @@ final class MemberAssignChecker
         self::$fastObjectContractCache = null;
         self::$nativeReturnOpCache = [];
         self::$nonByRefParamCache = [];
+        self::$trustedArrayPropSafeCache = [];
     }
 
     /**
@@ -1691,6 +1699,91 @@ final class MemberAssignChecker
         }
 
         return $op;
+    }
+
+    /**
+     * Resolves the validated [keyType, valueType] of a non-public (or readonly) native non-null
+     * array property on an instrumented instance, returning null if the property cannot be trusted.
+     *
+     * @return ?array{0: ?TypeNode, 1: ?TypeNode}
+     */
+    public static function resolveTrustedArrayPropertyTypes(object $object, string $propName): ?array
+    {
+        if (! RuntimeTypeChecker::$inlinePropertiesEnabled || ! RuntimeTypeChecker::$onViolationThrow) {
+            return null;
+        }
+
+        $className = $object::class;
+        if (
+            isset(TemplateManager::$fallbackBoundClasses[$className])
+            && TemplateManager::$fallbackBoundTemplates !== null
+            && isset(TemplateManager::$fallbackBoundTemplates[$object])
+        ) {
+            return null;
+        }
+
+        $propPlan = (isset(self::$propertyMutationPlanCache[$className]) && \array_key_exists($propName, self::$propertyMutationPlanCache[$className]))
+            ? self::$propertyMutationPlanCache[$className][$propName]
+            : self::buildPropertyMutationPlan($className, $propName);
+
+        if ($propPlan === null || $propPlan['isMagicOrMissing'] || ! $propPlan['isNativeNonNullArray'] || $propPlan['hasHooks']) {
+            return null;
+        }
+
+        $safeKey = $className . '::$' . $propName;
+        if (! isset(self::$trustedArrayPropSafeCache[$safeKey])) {
+            $safe = false;
+            $refProp = self::getReflectionProperty($className, $propName);
+            if ($refProp !== null && (! $refProp->isPublic() || $refProp->isReadOnly())) {
+                $declaringClass = $refProp->getDeclaringClass();
+                $declFile = $declaringClass->getFileName();
+                $defaultOk = ! $refProp->hasDefaultValue() || $refProp->getDefaultValue() === [];
+                if (
+                    $defaultOk
+                    && $declFile !== false
+                    && ! \TypePHP\Internal\Util\FileFilter::isFileExcluded($declFile)
+                    && ! \TypePHP\Internal\Util\IgnoreManager::isFileIgnored($declFile)
+                    && ! \TypePHP\Internal\Util\IgnoreManager::hasIgnoreDocTag($declaringClass->getDocComment())
+                    && ! \TypePHP\Internal\Util\IgnoreManager::hasIgnoreDocTag($refProp->getDocComment())
+                ) {
+                    $safe = true;
+                    if (! $refProp->isPrivate() && $declaringClass->getName() !== $className) {
+                        $rc = new ReflectionClass($className);
+                        $declName = $declaringClass->getName();
+                        while ($rc !== false && $rc->getName() !== $declName) {
+                            $rcFile = $rc->getFileName();
+                            if (
+                                $rcFile === false
+                                || \TypePHP\Internal\Util\FileFilter::isFileExcluded($rcFile)
+                                || \TypePHP\Internal\Util\IgnoreManager::isFileIgnored($rcFile)
+                                || \TypePHP\Internal\Util\IgnoreManager::hasIgnoreDocTag($rc->getDocComment())
+                            ) {
+                                $safe = false;
+
+                                break;
+                            }
+                            $rc = $rc->getParentClass();
+                        }
+                    }
+                }
+            }
+            self::$trustedArrayPropSafeCache[$safeKey] = $safe;
+        }
+
+        if (! self::$trustedArrayPropSafeCache[$safeKey]) {
+            return null;
+        }
+
+        $contract = self::resolveElementContractFromPlan($object, $className, $propName, $propPlan);
+        if ($contract === null) {
+            return null;
+        }
+
+        $keyType = $contract['isList']
+            ? TemplateManager::getSingletonIdentifierNode('non-negative-int')
+            : $contract['keyType'];
+
+        return [$keyType, $contract['valueType']];
     }
 
     /**

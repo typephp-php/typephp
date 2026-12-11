@@ -91,7 +91,7 @@ final class CallableWrapper
     /**
      * Tracks closures already created by CallableWrapper to prevent redundant nested wrapping.
      *
-     * @var \WeakMap<Closure, array{0: CallableTypeNode, 1: string}>|null
+     * @var \WeakMap<Closure, array{0: CallableTypeNode, 1: string, 2: callable}>|null
      */
     private static ?\WeakMap $wrappedClosures = null;
 
@@ -215,6 +215,8 @@ final class CallableWrapper
 
     /**
      * Resolves callable contract metadata for a function parameter or return value and wraps the callable.
+     *
+     * @param ?array{0: string, 1: list<'key'|'val'>} $loopArgTrust
      */
     public static function wrap(
         string $function,
@@ -222,7 +224,8 @@ final class CallableWrapper
         mixed $callable,
         TypeValidatorRegistry $registry,
         object|string|null $thisOrClass = null,
-        ?string $effectiveFunction = null
+        ?string $effectiveFunction = null,
+        ?array $loopArgTrust = null
     ): mixed {
         if ($callable === null || (! \is_array($callable) && ! self::isCallable($callable))) {
             return $callable;
@@ -243,7 +246,28 @@ final class CallableWrapper
         $prefix = ($paramName === 'return') ? "$function(): Return value" : "$function(): Callback \$$paramName";
 
         if (self::isCallable($callable)) {
-            return self::wrapTypeNode($typeNode, $callable, $prefix, $registry, $function, $paramName);
+            $provenArgTypes = null;
+            if ($loopArgTrust !== null && $thisObj !== null) {
+                $propTypes = IterableWrapper::resolveTrustedIterablePropTypes($thisObj, $loopArgTrust[0]);
+                if ($propTypes !== null) {
+                    $resolvedArgs = [];
+                    $allKnown = true;
+                    foreach ($loopArgTrust[1] as $part) {
+                        $t = $part === 'key' ? $propTypes[0] : $propTypes[1];
+                        if ($t === null) {
+                            $allKnown = false;
+
+                            break;
+                        }
+                        $resolvedArgs[] = $t;
+                    }
+                    if ($allKnown && $resolvedArgs !== []) {
+                        $provenArgTypes = $resolvedArgs;
+                    }
+                }
+            }
+
+            return self::wrapTypeNode($typeNode, $callable, $prefix, $registry, $function, $paramName, $provenArgTypes);
         }
 
         if (\is_array($callable)) {
@@ -465,6 +489,8 @@ final class CallableWrapper
 
     /**
      * Wraps a callable with runtime argument and return value type validation based on a CallableTypeNode AST.
+     *
+     * @param ?list<TypeNode> $provenArgTypes
      */
     public static function wrapTypeNode(
         ?TypeNode $typeNode,
@@ -472,7 +498,8 @@ final class CallableWrapper
         string $prefix,
         TypeValidatorRegistry $registry,
         string $function = '',
-        string $paramName = 'callback'
+        string $paramName = 'callback',
+        ?array $provenArgTypes = null
     ): mixed {
         while ($typeNode instanceof NullableTypeNode) {
             $typeNode = $typeNode->type;
@@ -502,9 +529,18 @@ final class CallableWrapper
         $identifierName = strtolower(ltrim((string) $typeNode->identifier, '\\'));
         self::enforceClosureConstraints($identifierName, $callable, $prefix);
 
+        $outerProvenUnconstrained = $provenArgTypes !== null
+            && self::areCallbackParamsProvenAndReturnUnconstrained($typeNode, $provenArgTypes);
+
         if ($callable instanceof Closure) {
             if (self::$wrappedClosures !== null && isset(self::$wrappedClosures[$callable])) {
                 $existing = self::$wrappedClosures[$callable];
+                if ($outerProvenUnconstrained && $provenArgTypes !== null && self::areCallbackParamsProvenAndReturnUnconstrained($existing[0], $provenArgTypes)) {
+                    $raw = $existing[2];
+                    if ($raw instanceof Closure || $identifierName !== 'closure') {
+                        return $raw;
+                    }
+                }
                 if (
                     $existing[0] === $typeNode
                     || $existing[1] === (string) $typeNode
@@ -518,6 +554,13 @@ final class CallableWrapper
                     $existing = self::$wrappedClosures[$targetClosure];
                     if (self::isCallableContractSubsumed($existing[0], $typeNode, $argMap)) {
                         if (self::canUnwrapIdentityForwarding($existing[0], $typeNode, $argMap)) {
+                            if ($outerProvenUnconstrained && $provenArgTypes !== null && self::areCallbackParamsProvenAndReturnUnconstrained($existing[0], $provenArgTypes)) {
+                                $raw = $existing[2];
+                                if ($raw instanceof Closure || $identifierName !== 'closure') {
+                                    return $raw;
+                                }
+                            }
+
                             return $targetClosure;
                         }
 
@@ -527,15 +570,72 @@ final class CallableWrapper
             }
         }
 
+        if ($outerProvenUnconstrained) {
+            return $callable;
+        }
+
         /** @var callable $callable */
         $wrapped = self::createDispatcherClosure($typeNode, $callable, $prefix, $registry, $function, $paramName);
 
         if ($wrapped !== $callable) {
-            self::$wrappedClosures ??= new \WeakMap();
-            self::$wrappedClosures[$wrapped] = [$typeNode, (string) $typeNode];
+            if (self::$wrappedClosures === null) {
+                /** @var \WeakMap<Closure, array{0: CallableTypeNode, 1: string, 2: callable}> $wc */
+                $wc = new \WeakMap();
+                self::$wrappedClosures = $wc;
+            }
+            self::$wrappedClosures[$wrapped] = [$typeNode, (string) $typeNode, $callable];
         }
 
         return $wrapped;
+    }
+
+    /**
+     * Checks whether a callable contract has an unconstrained return (`mixed`/`void`) and
+     * every parameter type is covariantly satisfied by the caller's statically proven loop arguments.
+     *
+     * @param list<TypeNode> $provenArgTypes
+     */
+    private static function areCallbackParamsProvenAndReturnUnconstrained(
+        CallableTypeNode $node,
+        array $provenArgTypes
+    ): bool {
+        if ($node->templateTypes !== []) {
+            return false;
+        }
+
+        $ret = $node->returnType;
+        if (! ($ret instanceof IdentifierTypeNode) || ! \in_array(strtolower($ret->name), ['void', 'mixed'], true)) {
+            return false;
+        }
+
+        $arity = \count($provenArgTypes);
+        if (\count($node->parameters) !== $arity) {
+            return false;
+        }
+
+        for ($i = 0; $i < $arity; $i++) {
+            if (! isset($node->parameters[$i])) {
+                return false;
+            }
+            $param = $node->parameters[$i];
+            if ($param->isVariadic || $param->isReference) {
+                return false;
+            }
+            if ($param->type instanceof IdentifierTypeNode && strtolower($param->type->name) === 'mixed') {
+                continue;
+            }
+
+            $actual = $provenArgTypes[$i];
+            if (
+                $actual !== $param->type
+                && (string) $actual !== (string) $param->type
+                && ! TemplateManager::checkVariance($actual, $param->type, GenericTypeNode::VARIANCE_COVARIANT)
+            ) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
