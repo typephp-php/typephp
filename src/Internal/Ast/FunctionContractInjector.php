@@ -3231,6 +3231,8 @@ final class FunctionContractInjector
         ) extends NodeVisitorAbstract {
             public bool $usedHoistedYieldOp = false;
 
+            public bool $usedWrapSend = false;
+
             private int $yieldKeyCounter = 0;
 
             /**
@@ -3318,6 +3320,9 @@ final class FunctionContractInjector
                         && Config::isEliminateStaticallyProvenChecksEnabled();
                     if ($useHoistedYieldOp) {
                         $this->usedHoistedYieldOp = true;
+                    }
+                    if ($wrapSend) {
+                        $this->usedWrapSend = true;
                     }
 
                     return FunctionContractInjector::buildWrappedYieldNode(
@@ -3482,9 +3487,18 @@ final class FunctionContractInjector
         };
         $traverser->addVisitor($visitor);
 
-        $yieldTrustHint = ($thisArg instanceof Node\Expr\Variable && $thisArg->name === 'this')
+        $yieldTrustInfo = ($thisArg instanceof Node\Expr\Variable && $thisArg->name === 'this')
             ? self::detectTrustedPropYieldSources($stmts)
             : null;
+
+        /** @var ?Node\Stmt\Foreach_ $cleanGenForeach */
+        $cleanGenForeach = null;
+        if ($yieldTrustInfo !== null && $byRefParams === [] && ! $needsGenKeyTracker) {
+            $origForeach = $stmts[$yieldTrustInfo['foreachIndex']] ?? null;
+            if ($origForeach instanceof Node\Stmt\Foreach_ && self::hasNoTypephpCalls($origForeach)) {
+                $cleanGenForeach = self::cloneForeachClean($origForeach);
+            }
+        }
 
         /** @var array<Node\Stmt> $newStmts */
         $newStmts = $traverser->traverse($stmts);
@@ -3499,14 +3513,62 @@ final class FunctionContractInjector
                 )),
             ];
 
-            if ($yieldTrustHint !== null) {
-                $hintItems = [];
-                foreach ($yieldTrustHint as $part) {
-                    $hintItems[] = new Node\ArrayItem(
-                        $part !== null ? new Node\Scalar\String_($part) : new Node\Expr\ConstFetch(new Node\Name('null'))
+            if ($yieldTrustInfo !== null) {
+                $hint = $yieldTrustInfo['hint'];
+                $hintItems = [
+                    new Node\ArrayItem($hint[0] !== null ? new Node\Scalar\String_($hint[0]) : new Node\Expr\ConstFetch(new Node\Name('null'))),
+                    new Node\ArrayItem($hint[1] !== null ? new Node\Scalar\String_($hint[1]) : new Node\Expr\ConstFetch(new Node\Name('null'))),
+                    new Node\ArrayItem($hint[2] !== null ? new Node\Scalar\String_($hint[2]) : new Node\Expr\ConstFetch(new Node\Name('null'))),
+                ];
+
+                if ($yieldTrustInfo['ctorClass'] !== null && $yieldTrustInfo['ctorArgs'] !== null) {
+                    $ctorExpr = new Node\Expr\BinaryOp\Concat(
+                        new Node\Scalar\String_('new:'),
+                        new Node\Expr\BinaryOp\Concat(
+                            new Node\Expr\ClassConstFetch(clone $yieldTrustInfo['ctorClass'], 'class'),
+                            new Node\Scalar\String_(':' . $yieldTrustInfo['ctorArgs'])
+                        )
                     );
+                    $hintItems[] = new Node\ArrayItem($ctorExpr);
+                } else {
+                    $hintItems[] = new Node\ArrayItem($hint[3] !== null ? new Node\Scalar\String_($hint[3]) : new Node\Expr\ConstFetch(new Node\Name('null')));
                 }
+
                 $yieldOpArgs[] = new Node\Arg(new Node\Expr\Array_($hintItems));
+
+                if ($cleanGenForeach !== null && $visitor->usedWrapSend) {
+                    $yieldOpArgs[] = new Node\Arg(new Node\Expr\ConstFetch(new Node\Name('true')));
+                }
+            }
+
+            if ($cleanGenForeach !== null && $yieldTrustInfo !== null) {
+                $targetIdx = $yieldTrustInfo['foreachIndex'];
+                if (isset($newStmts[$targetIdx]) && $newStmts[$targetIdx] instanceof Node\Stmt\Foreach_) {
+                    $fastIf = new Node\Stmt\If_(
+                        new Node\Expr\BinaryOp\Identical(
+                            new Node\Expr\Variable('__typephpYldOp'),
+                            new Node\Scalar\LNumber(0)
+                        ),
+                        ['stmts' => [$cleanGenForeach, new Node\Stmt\Goto_('__typephpGFL0')]]
+                    );
+                    $fastIf->setAttribute('typephp_injected', true);
+
+                    $labelStmt = new Node\Stmt\Label('__typephpGFL0');
+                    $labelStmt->setAttribute('typephp_injected', true);
+
+                    /** @var array<Node\Stmt> $spliced */
+                    $spliced = [];
+                    foreach ($newStmts as $idx => $s) {
+                        if ($idx === $targetIdx) {
+                            $spliced[] = $fastIf;
+                            $spliced[] = $s;
+                            $spliced[] = $labelStmt;
+                        } else {
+                            $spliced[] = $s;
+                        }
+                    }
+                    $newStmts = $spliced;
+                }
             }
 
             $yieldOpInitStmt = new Node\Stmt\Expression(
@@ -3587,13 +3649,82 @@ final class FunctionContractInjector
     }
 
     /**
+     * Checks that a Foreach_ subtree contains no injected TypePHP runtime calls before cloning it for a fast loop.
+     */
+    private static function hasNoTypephpCalls(Node\Stmt\Foreach_ $loop): bool
+    {
+        $visitor = new class () extends NodeVisitorAbstract {
+            public bool $hasTypephp = false;
+
+            public function enterNode(Node $n): ?int
+            {
+                if ($this->hasTypephp) {
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                if ($n instanceof Node\Expr\FuncCall && $n->name instanceof Node\Name) {
+                    if (str_starts_with(ltrim($n->name->toString(), '\\'), 'TypePHP\\')) {
+                        $this->hasTypephp = true;
+
+                        return NodeTraverser::STOP_TRAVERSAL;
+                    }
+                } elseif (($n instanceof Node\Expr\StaticCall || $n instanceof Node\Expr\New_) && $n->class instanceof Node\Name) {
+                    if (str_starts_with(ltrim($n->class->toString(), '\\'), 'TypePHP\\')) {
+                        $this->hasTypephp = true;
+
+                        return NodeTraverser::STOP_TRAVERSAL;
+                    }
+                }
+
+                return null;
+            }
+        };
+
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $traverser->traverse([$loop]);
+
+        return ! $visitor->hasTypephp;
+    }
+
+    /**
+     * Deep-clones a Foreach_ statement and clears AST attributes/comments for clean single-line fast-loop emission.
+     */
+    private static function cloneForeachClean(Node\Stmt\Foreach_ $loop): Node\Stmt\Foreach_
+    {
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor(new \PhpParser\NodeVisitor\CloningVisitor());
+        $traverser->addVisitor(new class () extends NodeVisitorAbstract {
+            public function enterNode(Node $n): ?int
+            {
+                $n->setAttributes([]);
+
+                return null;
+            }
+        });
+
+        /** @var array<Node> $cloned */
+        $cloned = $traverser->traverse([$loop]);
+        /** @var Node\Stmt\Foreach_ $result */
+        $result = $cloned[0];
+
+        return $result;
+    }
+
+    /**
      * Detects simple property-backed generator bodies consisting solely of optional snapshot assignments
      * (`$snap = $this->prop`) followed by a single `foreach ($this->propA as [$idx =>] $val) { yield ...; }`
-     * so `getFastYieldOp()` can safely elide redundant yield checks against validated array properties.
+     * so `getFastYieldOp()` can safely elide redundant yield checks against validated array properties
+     * or trusted iterable-backed constructor yields.
      *
      * @param array<Node\Stmt> $stmts
      *
-     * @return ?array{0: ?string, 1: ?string, 2: ?string, 3: ?string}
+     * @return ?array{
+     *     hint: array{0: ?string, 1: ?string, 2: ?string, 3: ?string},
+     *     ctorClass: ?Node\Name,
+     *     ctorArgs: ?string,
+     *     foreachIndex: int|string
+     * }
      */
     private static function detectTrustedPropYieldSources(array $stmts): ?array
     {
@@ -3601,8 +3732,10 @@ final class FunctionContractInjector
         $snapshots = [];
         /** @var ?Node\Stmt\Foreach_ $foreach */
         $foreach = null;
+        /** @var int|string|null $foreachIndex */
+        $foreachIndex = null;
 
-        foreach ($stmts as $stmt) {
+        foreach ($stmts as $stmtIdx => $stmt) {
             if ($stmt instanceof Node\Stmt\Nop) {
                 continue;
             }
@@ -3629,6 +3762,7 @@ final class FunctionContractInjector
 
             if ($stmt instanceof Node\Stmt\Foreach_) {
                 $foreach = $stmt;
+                $foreachIndex = $stmtIdx;
 
                 continue;
             }
@@ -3636,7 +3770,7 @@ final class FunctionContractInjector
             return null;
         }
 
-        if ($foreach === null || $foreach->byRef) {
+        if ($foreach === null || $foreachIndex === null || $foreach->byRef) {
             return null;
         }
 
@@ -3708,6 +3842,11 @@ final class FunctionContractInjector
 
         $valProp = null;
         $valPart = null;
+        /** @var ?Node\Name $ctorClass */
+        $ctorClass = null;
+        /** @var ?string $ctorArgs */
+        $ctorArgs = null;
+
         if ($yieldExpr->value instanceof Node\Expr\Variable && \is_string($yieldExpr->value->name)) {
             if ($yieldExpr->value->name === $valVar) {
                 $valProp = $iterProp;
@@ -3740,13 +3879,54 @@ final class FunctionContractInjector
                 $valProp = $snapshots[$yieldExpr->value->var->name];
                 $valPart = 'val';
             }
+        } elseif (
+            $yieldExpr->value instanceof Node\Expr\New_
+            && $yieldExpr->value->class instanceof Node\Name
+            && ! \in_array(strtolower($yieldExpr->value->class->toString()), ['static', 'parent'], true)
+            && ! $yieldExpr->value->isFirstClassCallable()
+        ) {
+            /** @var list<string> $argParts */
+            $argParts = [];
+            $allArgsOk = true;
+            foreach ($yieldExpr->value->getArgs() as $arg) {
+                if ($arg->unpack || $arg->name !== null || $arg->byRef) {
+                    $allArgsOk = false;
+
+                    break;
+                }
+                if (! ($arg->value instanceof Node\Expr\Variable) || ! \is_string($arg->value->name)) {
+                    $allArgsOk = false;
+
+                    break;
+                }
+                if ($arg->value->name === $valVar) {
+                    $argParts[] = 'val';
+                } elseif ($idxVar !== null && $arg->value->name === $idxVar) {
+                    $argParts[] = 'key';
+                } else {
+                    $allArgsOk = false;
+
+                    break;
+                }
+            }
+
+            if ($allArgsOk && $argParts !== []) {
+                $valProp = $iterProp;
+                $ctorClass = $yieldExpr->value->class;
+                $ctorArgs = implode(',', $argParts);
+            }
         }
 
-        if ($keyPart === null && $valPart === null) {
+        if ($keyPart === null && $valPart === null && $ctorClass === null) {
             return null;
         }
 
-        return [$keyProp, $keyPart, $valProp, $valPart];
+        return [
+            'hint' => [$keyProp, $keyPart, $valProp, $valPart],
+            'ctorClass' => $ctorClass,
+            'ctorArgs' => $ctorArgs,
+            'foreachIndex' => $foreachIndex,
+        ];
     }
 
     /**

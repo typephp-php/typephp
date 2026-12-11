@@ -4519,7 +4519,8 @@ final class RuntimeTypeChecker
         string $function,
         object|string|null $thisOrClass = null,
         ?ScopeCleaner $scopeCleaner = null,
-        ?array $yieldTrustHint = null
+        ?array $yieldTrustHint = null,
+        bool $requireUnconstrainedSend = false
     ): int|string|array|null {
         if (! self::$isEnabled) {
             return 0;
@@ -4541,7 +4542,8 @@ final class RuntimeTypeChecker
             self::$registry ??= new TypeValidatorRegistry(),
             $scopeCleaner,
             $effectiveFunction,
-            $yieldTrustHint
+            $yieldTrustHint,
+            $requireUnconstrainedSend
         );
     }
 

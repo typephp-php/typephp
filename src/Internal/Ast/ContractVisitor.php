@@ -261,6 +261,15 @@ final class ContractVisitor extends NodeVisitorAbstract
      */
     private array $pendingLoopHoistStmtsStack = [];
 
+    private int $fastLoopLabelCounter = 0;
+
+    /**
+     * Stack of pending zero-check fast-loop candidates parallel to $pendingLoopHoistStmtsStack.
+     *
+     * @var list<?array{cleanLoop: Node\Stmt\Foreach_, tempVars: list<string>, propPairs: array<string, true>}>
+     */
+    private array $pendingFastLoopStack = [];
+
     /**
      * Stack of unmutated non-by-ref, non-variadic parameter names for the current enclosing function/method.
      *
@@ -672,12 +681,12 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
-        $loopHoistStmts = (
-            $node instanceof Node\Stmt\Foreach_
+        $isLoopNode = $node instanceof Node\Stmt\Foreach_
             || $node instanceof Node\Stmt\For_
             || $node instanceof Node\Stmt\While_
-            || $node instanceof Node\Stmt\Do_
-        ) ? $this->leaveLoopPropContractHoist() : [];
+            || $node instanceof Node\Stmt\Do_;
+        $loopHoistStmts = $isLoopNode ? $this->leaveLoopPropContractHoist() : [];
+        $fastLoopSpec = $isLoopNode ? (array_pop($this->pendingFastLoopStack) ?? null) : null;
 
         if ($node instanceof Node\Stmt\Foreach_ && $node->byRef) {
             $boundaryCheck = $this->createForeachBoundaryCheck($node);
@@ -713,6 +722,38 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         if ($loopHoistStmts !== []) {
+            if (
+                $fastLoopSpec !== null
+                && $node instanceof Node\Stmt\Foreach_
+                && self::onlyHasHoistedPropDimChecks($node, $fastLoopSpec['propPairs'])
+            ) {
+                /** @var ?Node\Expr $cond */
+                $cond = null;
+                foreach ($fastLoopSpec['tempVars'] as $tempVar) {
+                    $zeroCheck = new Node\Expr\BinaryOp\Identical(
+                        new Node\Expr\Variable($tempVar),
+                        new Node\Scalar\LNumber(0)
+                    );
+                    $cond = $cond === null
+                        ? $zeroCheck
+                        : new Node\Expr\BinaryOp\BooleanAnd($cond, $zeroCheck);
+                }
+
+                if ($cond !== null) {
+                    $labelName = '__typephpFL' . $this->fastLoopLabelCounter++;
+                    $fastIf = new Node\Stmt\If_(
+                        $cond,
+                        ['stmts' => [$fastLoopSpec['cleanLoop'], new Node\Stmt\Goto_($labelName)]]
+                    );
+                    $fastIf->setAttribute('typephp_injected', true);
+
+                    $labelStmt = new Node\Stmt\Label($labelName);
+                    $labelStmt->setAttribute('typephp_injected', true);
+
+                    return [...$loopHoistStmts, $fastIf, $node, $labelStmt];
+                }
+            }
+
             return [...$loopHoistStmts, $node];
         }
 
@@ -4869,6 +4910,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         if (! Config::isEliminateStaticallyProvenChecksEnabled() || ! Config::isInlinePropertiesEnabled()) {
             $this->hoistedPropContractsStack[] = [];
             $this->pendingLoopHoistStmtsStack[] = [];
+            $this->pendingFastLoopStack[] = null;
 
             return;
         }
@@ -4899,6 +4941,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         if ($candidates === []) {
             $this->hoistedPropContractsStack[] = [];
             $this->pendingLoopHoistStmtsStack[] = [];
+            $this->pendingFastLoopStack[] = null;
 
             return;
         }
@@ -4952,6 +4995,239 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $this->hoistedPropContractsStack[] = $frame;
         $this->pendingLoopHoistStmtsStack[] = $initStmts;
+
+        if ($loop instanceof Node\Stmt\Foreach_ && ! $loop->byRef && $frame !== [] && self::isSimpleFastLoopCandidate($loop)) {
+            /** @var array<string, true> $propPairs */
+            $propPairs = array_fill_keys(array_keys($frame), true);
+            $this->pendingFastLoopStack[] = [
+                'cleanLoop' => self::cloneForeachClean($loop),
+                'tempVars' => array_values($frame),
+                'propPairs' => $propPairs,
+            ];
+        } else {
+            $this->pendingFastLoopStack[] = null;
+        }
+    }
+
+    /**
+     * Checks whether a Foreach_ loop is small and free of control-flow or contract constructs
+     * that would prevent cloning it as a zero-check fast path.
+     */
+    private static function isSimpleFastLoopCandidate(Node\Stmt\Foreach_ $loop): bool
+    {
+        if ($loop->stmts === [] || \count($loop->stmts) > 10) {
+            return false;
+        }
+
+        $visitor = new class () extends NodeVisitorAbstract {
+            public bool $disqualified = false;
+
+            public function enterNode(Node $n): ?int
+            {
+                if ($this->disqualified) {
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                $doc = $n->getDocComment();
+                if ($doc !== null && (str_contains($doc->getText(), '@var') || str_contains($doc->getText(), '@typephp'))) {
+                    $this->disqualified = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                if (
+                    $n instanceof Node\Expr\Closure
+                    || $n instanceof Node\Expr\ArrowFunction
+                    || $n instanceof Node\Stmt\Function_
+                    || $n instanceof Node\Stmt\ClassMethod
+                    || $n instanceof Node\Stmt\Class_
+                    || $n instanceof Node\Expr\Yield_
+                    || $n instanceof Node\Expr\YieldFrom
+                    || $n instanceof Node\Stmt\Return_
+                    || $n instanceof Node\Expr\Throw_
+                    || $n instanceof Node\Stmt\TryCatch
+                    || $n instanceof Node\Stmt\Goto_
+                    || $n instanceof Node\Stmt\Label
+                    || $n instanceof Node\Expr\Eval_
+                    || $n instanceof Node\Expr\Include_
+                    || $n instanceof Node\Stmt\Unset_
+                    || $n instanceof Node\Expr\New_
+                    || $n instanceof Node\Expr\Clone_
+                    || $n instanceof Node\Stmt\Foreach_
+                    || $n instanceof Node\Stmt\For_
+                    || $n instanceof Node\Stmt\While_
+                    || $n instanceof Node\Stmt\Do_
+                    || ($n instanceof Node\Stmt\Break_ && $n->num !== null)
+                    || ($n instanceof Node\Stmt\Continue_ && $n->num !== null)
+                ) {
+                    $this->disqualified = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                return null;
+            }
+        };
+
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $traverser->traverse([$loop->expr, ...$loop->stmts]);
+
+        return ! $visitor->disqualified;
+    }
+
+    /**
+     * Deep-clones a Foreach_ statement and strips attributes/comments for clean single-line fast-loop emission.
+     */
+    private static function cloneForeachClean(Node\Stmt\Foreach_ $loop): Node\Stmt\Foreach_
+    {
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor(new \PhpParser\NodeVisitor\CloningVisitor());
+        $traverser->addVisitor(new class () extends NodeVisitorAbstract {
+            public function enterNode(Node $n): ?int
+            {
+                $n->setAttributes([]);
+
+                return null;
+            }
+        });
+
+        /** @var array<Node> $cloned */
+        $cloned = $traverser->traverse([$loop]);
+        /** @var Node\Stmt\Foreach_ $result */
+        $result = $cloned[0];
+
+        return $result;
+    }
+
+    /**
+     * Verifies post-transformation that every TypePHP runtime call inside `$loop` is solely
+     * a hoisted `checkPropertyDimAssign` matching one of `$propPairs` (and at least one exists).
+     *
+     * @param array<string, true> $propPairs
+     */
+    private static function onlyHasHoistedPropDimChecks(Node\Stmt\Foreach_ $loop, array $propPairs): bool
+    {
+        $exprVisitor = new class () extends NodeVisitorAbstract {
+            public bool $hasTypephp = false;
+
+            public function enterNode(Node $n): ?int
+            {
+                if ($this->hasTypephp) {
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+                if ($n instanceof Node\Expr\FuncCall && $n->name instanceof Node\Name && str_starts_with(ltrim($n->name->toString(), '\\'), 'TypePHP\\')) {
+                    $this->hasTypephp = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+                if (($n instanceof Node\Expr\StaticCall || $n instanceof Node\Expr\New_) && $n->class instanceof Node\Name && str_starts_with(ltrim($n->class->toString(), '\\'), 'TypePHP\\')) {
+                    $this->hasTypephp = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                return null;
+            }
+        };
+
+        $exprTraverser = new NodeTraverser();
+        $exprTraverser->addVisitor($exprVisitor);
+        $exprTraverser->traverse([$loop->expr]);
+        if ($exprVisitor->hasTypephp) {
+            return false;
+        }
+
+        $bodyVisitor = new class ($propPairs) extends NodeVisitorAbstract {
+            public bool $disqualified = false;
+
+            public int $hoistedDimChecks = 0;
+
+            /**
+             * @param array<string, true> $propPairs
+             */
+            public function __construct(private array $propPairs)
+            {
+            }
+
+            public function enterNode(Node $n): ?int
+            {
+                if ($this->disqualified) {
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                if ($n instanceof Node\Expr\FuncCall && $n->name instanceof Node\Name) {
+                    $name = ltrim($n->name->toString(), '\\');
+                    if (str_starts_with($name, 'TypePHP\\')) {
+                        if ($name === 'TypePHP\\Internal\\RuntimeTypeChecker::checkPropertyDimAssign') {
+                            if (! $this->isMatchingDimCheckCall($n)) {
+                                $this->disqualified = true;
+
+                                return NodeTraverser::STOP_TRAVERSAL;
+                            }
+                            $this->hoistedDimChecks++;
+                        } elseif ($name !== 'TypePHP\\Internal\\Diagnostic\\ErrorFactory::prepareException') {
+                            $this->disqualified = true;
+
+                            return NodeTraverser::STOP_TRAVERSAL;
+                        }
+                    }
+                } elseif ($n instanceof Node\Expr\StaticCall && $n->class instanceof Node\Name) {
+                    $cls = ltrim($n->class->toString(), '\\');
+                    if (str_starts_with($cls, 'TypePHP\\')) {
+                        $mName = $n->name instanceof Node\Identifier ? $n->name->toString() : '';
+                        if ($cls === 'TypePHP\\Internal\\RuntimeTypeChecker' && $mName === 'checkPropertyDimAssign') {
+                            if (! $this->isMatchingDimCheckCall($n)) {
+                                $this->disqualified = true;
+
+                                return NodeTraverser::STOP_TRAVERSAL;
+                            }
+                            $this->hoistedDimChecks++;
+                        } elseif (! ($cls === 'TypePHP\\Internal\\Diagnostic\\ErrorFactory' && $mName === 'prepareException')) {
+                            $this->disqualified = true;
+
+                            return NodeTraverser::STOP_TRAVERSAL;
+                        }
+                    }
+                } elseif ($n instanceof Node\Expr\New_ && $n->class instanceof Node\Name) {
+                    $cls = ltrim($n->class->toString(), '\\');
+                    if (str_starts_with($cls, 'TypePHP\\') && $cls !== 'TypePHP\\Exception\\TypeError') {
+                        $this->disqualified = true;
+
+                        return NodeTraverser::STOP_TRAVERSAL;
+                    }
+                }
+
+                return null;
+            }
+
+            private function isMatchingDimCheckCall(Node\Expr\FuncCall|Node\Expr\StaticCall $call): bool
+            {
+                if ($call->isFirstClassCallable()) {
+                    return false;
+                }
+                $args = $call->getArgs();
+                if (! isset($args[0], $args[1], $args[2])) {
+                    return false;
+                }
+                if (! ($args[0]->value instanceof Node\Expr\Variable) || ! \is_string($args[0]->value->name)) {
+                    return false;
+                }
+                if (! ($args[1]->value instanceof Node\Scalar\String_)) {
+                    return false;
+                }
+
+                $isAppend = ($args[2]->value instanceof Node\Expr\ConstFetch && strtolower($args[2]->value->name->toString()) === 'null') ? '1' : '0';
+
+                return isset($this->propPairs[$args[0]->value->name . '->' . $args[1]->value->value . ':' . $isAppend]);
+            }
+        };
+
+        $bodyTraverser = new NodeTraverser();
+        $bodyTraverser->addVisitor($bodyVisitor);
+        $bodyTraverser->traverse($loop->stmts);
+
+        return ! $bodyVisitor->disqualified && $bodyVisitor->hoistedDimChecks > 0;
     }
 
     /**

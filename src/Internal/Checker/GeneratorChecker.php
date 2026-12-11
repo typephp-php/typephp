@@ -153,6 +153,14 @@ final class GeneratorChecker
      */
     public static ?WeakMap $fastObjectYieldCache = null;
 
+    /**
+     * Memoized constructor-to-expected-generic argument mapping for trusted `yield new FinalClass(...)` proofs:
+     * ["$ctorFqcn->$expectedClass"] => ?array{paramCount: int, argMap: list<array{0: int, 1: ?TypeNode}>}.
+     *
+     * @var array<string, ?array{paramCount: int, argMap: list<array{0: int, 1: ?TypeNode}>}>
+     */
+    private static array $trustedCtorYieldMapCache = [];
+
     public static function reset(): void
     {
         self::$noContractCache = [];
@@ -161,6 +169,7 @@ final class GeneratorChecker
         self::$genericYieldTypeCache = [];
         self::$instanceYieldCache = null;
         self::$fastObjectYieldCache = null;
+        self::$trustedCtorYieldMapCache = [];
     }
 
     /**
@@ -753,7 +762,8 @@ final class GeneratorChecker
         TypeValidatorRegistry $registry,
         ?ScopeCleaner $scopeCleaner = null,
         string $effectiveFunction = '',
-        ?array $yieldTrustHint = null
+        ?array $yieldTrustHint = null,
+        bool $requireUnconstrainedSend = false
     ): int|string|array|null {
         if (\is_object($thisOrClass) && InlineChecker::classHasSelfOut($thisOrClass::class)) {
             return null;
@@ -781,12 +791,22 @@ final class GeneratorChecker
             self::applyYieldTrustHint($thisOrClass, $types[0], $types[1], $keyOp, $keyExtra, $valOp, $valExtra, $yieldTrustHint);
         }
 
+        if (
+            $requireUnconstrainedSend
+            && $keyOp === self::OP_NONE
+            && $valOp === self::OP_NONE
+            && $types[2] !== null
+            && ! ($types[2] instanceof IdentifierTypeNode && strtolower($types[2]->name) === 'mixed')
+        ) {
+            return null;
+        }
+
         return self::packFastYieldOp($keyOp, $keyExtra, $valOp, $valExtra);
     }
 
     /**
      * Narrows hoisted generator yield key/value ops when all yields come directly from
-     * validated non-public/readonly array properties on `$this`.
+     * validated non-public/readonly array properties or trusted iterable-backed constructor calls on `$this`.
      *
      * @param string|int|array<int, string>|null $keyExtra
      * @param string|int|array<int, string>|null $valExtra
@@ -835,6 +855,15 @@ final class GeneratorChecker
         }
 
         if ($valOp !== self::OP_NONE && $yieldValType !== null && $valProp !== null && $valPart !== null) {
+            if (str_starts_with($valPart, 'new:')) {
+                if (self::isTrustedCtorYieldSatisfied($thisObj, $valProp, substr($valPart, 4), $yieldValType)) {
+                    $valOp = self::OP_NONE;
+                    $valExtra = null;
+                }
+
+                return;
+            }
+
             if (! \array_key_exists($valProp, $propCache)) {
                 $propCache[$valProp] = MemberAssignChecker::resolveTrustedArrayPropertyTypes($thisObj, $valProp);
             }
@@ -852,6 +881,225 @@ final class GeneratorChecker
                 $valOp = self::OP_NONE;
                 $valExtra = null;
             }
+        }
+    }
+
+    /**
+     * Checks whether `yield new FinalClass($arg0, ...)` backed by `$this->$iterProp`
+     * is guaranteed to satisfy `$yieldValType` (e.g. `MapEntry<K, V>` from `new SimpleMapEntry($k, $v)`).
+     */
+    private static function isTrustedCtorYieldSatisfied(
+        object $thisObj,
+        string $iterProp,
+        string $ctorSpec,
+        TypeNode $yieldValType
+    ): bool {
+        if (! ($yieldValType instanceof GenericTypeNode) || ! ($yieldValType->type instanceof IdentifierTypeNode)) {
+            return false;
+        }
+
+        $sepPos = strrpos($ctorSpec, ':');
+        if ($sepPos === false || $sepPos === 0) {
+            return false;
+        }
+
+        $ctorFqcn = substr($ctorSpec, 0, $sepPos);
+        $argListStr = substr($ctorSpec, $sepPos + 1);
+        if ($argListStr === '') {
+            return false;
+        }
+
+        $argParts = explode(',', $argListStr);
+        $expectedClass = $yieldValType->type->name;
+
+        $mapping = self::resolveTrustedCtorYieldMapping($ctorFqcn, $expectedClass);
+        if ($mapping === null || \count($argParts) !== $mapping['paramCount']) {
+            return false;
+        }
+
+        $expectedArgs = $yieldValType->genericTypes;
+        if (\count($expectedArgs) !== \count($mapping['argMap'])) {
+            return false;
+        }
+
+        $propTypes = \TypePHP\Internal\Wrapper\IterableWrapper::resolveTrustedIterablePropTypes($thisObj, $iterProp);
+        if ($propTypes === null) {
+            return false;
+        }
+
+        foreach ($mapping['argMap'] as $j => [$paramIdx, $bound]) {
+            if (! isset($expectedArgs[$j], $argParts[$paramIdx])) {
+                return false;
+            }
+
+            $part = $argParts[$paramIdx];
+            $srcType = $part === 'key' ? $propTypes[0] : ($part === 'val' ? $propTypes[1] : null);
+            if ($srcType === null) {
+                return false;
+            }
+
+            $expType = $expectedArgs[$j];
+            if (
+                $srcType !== $expType
+                && (string) $srcType !== (string) $expType
+                && ! TemplateManager::checkVariance($srcType, $expType, GenericTypeNode::VARIANCE_COVARIANT)
+            ) {
+                return false;
+            }
+
+            if (
+                $bound !== null
+                && $srcType !== $bound
+                && (string) $srcType !== (string) $bound
+                && ! TemplateManager::checkVariance($srcType, $bound, GenericTypeNode::VARIANCE_COVARIANT)
+            ) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Resolves and memoizes how a final instrumented class's constructor parameters map
+     * onto an expected generic class/interface's template arguments.
+     *
+     * @return ?array{paramCount: int, argMap: list<array{0: int, 1: ?TypeNode}>}
+     */
+    private static function resolveTrustedCtorYieldMapping(string $ctorFqcn, string $expectedClass): ?array
+    {
+        $cacheKey = $ctorFqcn . '->' . $expectedClass;
+        if (\array_key_exists($cacheKey, self::$trustedCtorYieldMapCache)) {
+            return self::$trustedCtorYieldMapCache[$cacheKey];
+        }
+
+        if (! class_exists($ctorFqcn)) {
+            return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+        }
+
+        if ($ctorFqcn !== $expectedClass && ! is_subclass_of($ctorFqcn, $expectedClass)) {
+            return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+        }
+
+        try {
+            $ref = new \ReflectionClass($ctorFqcn);
+            if (! $ref->isFinal()) {
+                return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+            }
+
+            $ctor = $ref->getConstructor();
+            if ($ctor === null) {
+                return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+            }
+
+            $classFile = $ref->getFileName();
+            if (
+                $classFile === false
+                || \TypePHP\Internal\Util\FileFilter::isFileExcluded($classFile)
+                || \TypePHP\Internal\Util\IgnoreManager::isFileIgnored($classFile)
+                || \TypePHP\Internal\Util\IgnoreManager::hasIgnoreDocTag($ref->getDocComment())
+                || \TypePHP\Internal\Util\IgnoreManager::hasIgnoreDocTag($ctor->getDocComment())
+            ) {
+                return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+            }
+
+            if (TemplateManager::getClassInheritedBindings($ctorFqcn) !== []) {
+                return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+            }
+
+            $ctorContract = DocblockParser::parse($ctorFqcn . '::__construct');
+            if (
+                $ctorContract['classTemplates'] === []
+                || $ctorContract['templates'] !== []
+                || $ctorContract['paramsAreDynamic']
+                || ($ctorContract['paramConditionals'] ?? []) !== []
+            ) {
+                return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+            }
+
+            $refParams = $ctor->getParameters();
+            /** @var array<string, int> $templateToParamIdx */
+            $templateToParamIdx = [];
+            foreach ($refParams as $idx => $refParam) {
+                if ($refParam->isVariadic() || $refParam->isPassedByReference()) {
+                    return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+                }
+                $pName = $refParam->getName();
+                $pType = $ctorContract['types'][$pName] ?? null;
+                if (
+                    $pType instanceof IdentifierTypeNode
+                    && isset($ctorContract['classTemplates'][$pType->name])
+                    && ! isset($templateToParamIdx[$pType->name])
+                ) {
+                    $templateToParamIdx[$pType->name] = $idx;
+                }
+            }
+
+            /** @var list<array{0: int, 1: ?TypeNode}> $argMap */
+            $argMap = [];
+            if ($ctorFqcn === $expectedClass) {
+                foreach ($ctorContract['classTemplates'] as $tName => $tTag) {
+                    if (! isset($templateToParamIdx[$tName])) {
+                        return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+                    }
+                    $bound = $tTag->bound !== null ? SpecialTypeResolver::resolve($tTag->bound, $ref) : null;
+                    $argMap[] = [$templateToParamIdx[$tName], $bound];
+                }
+            } else {
+                $doc = $ref->getDocComment();
+                if ($doc === false) {
+                    return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+                }
+
+                $phpDoc = \TypePHP\Internal\Docblock\DocblockExtractor::parseDocString($doc);
+                $matched = false;
+                foreach (\TypePHP\Internal\Docblock\DocblockExtractor::getInheritedTags($phpDoc) as $tag) {
+                    $tagType = $tag->type;
+                    if (! ($tagType instanceof GenericTypeNode) || ! ($tagType->type instanceof IdentifierTypeNode)) {
+                        continue;
+                    }
+                    if (SpecialTypeResolver::resolveFqcn($tagType->type->name, $ref) !== $expectedClass) {
+                        continue;
+                    }
+
+                    $argMap = [];
+                    $allMapped = true;
+                    foreach ($tagType->genericTypes as $gArg) {
+                        if (
+                            ! ($gArg instanceof IdentifierTypeNode)
+                            || ! isset($templateToParamIdx[$gArg->name], $ctorContract['classTemplates'][$gArg->name])
+                        ) {
+                            $allMapped = false;
+
+                            break;
+                        }
+                        $tTag = $ctorContract['classTemplates'][$gArg->name];
+                        $bound = $tTag->bound !== null ? SpecialTypeResolver::resolve($tTag->bound, $ref) : null;
+                        $argMap[] = [$templateToParamIdx[$gArg->name], $bound];
+                    }
+
+                    if ($allMapped && $argMap !== []) {
+                        $matched = true;
+
+                        break;
+                    }
+                }
+
+                if (! $matched) {
+                    return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+                }
+            }
+
+            if ($argMap === []) {
+                return self::$trustedCtorYieldMapCache[$cacheKey] = null;
+            }
+
+            return self::$trustedCtorYieldMapCache[$cacheKey] = [
+                'paramCount' => \count($refParams),
+                'argMap' => $argMap,
+            ];
+        } catch (\Throwable) {
+            return self::$trustedCtorYieldMapCache[$cacheKey] = null;
         }
     }
 
