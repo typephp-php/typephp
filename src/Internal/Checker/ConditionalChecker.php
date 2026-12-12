@@ -29,6 +29,7 @@ use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Generics\TemplateManager;
+use TypePHP\Internal\Generics\TemplateSubstitutor;
 use TypePHP\Internal\Resolver\HierarchyResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
@@ -483,7 +484,10 @@ final class ConditionalChecker
                 $node->negated
             );
         }
-        $subjectTypeNode = $node->subjectType;
+        $rawSubject = $node->subjectType;
+        $subjectTemplateName = $rawSubject instanceof IdentifierTypeNode ? $rawSubject->name : null;
+        $subjectTypeNode = $rawSubject;
+
         if ($subjectTypeNode instanceof IdentifierTypeNode) {
             if (isset($boundTemplates[$subjectTypeNode->name])) {
                 $subjectTypeNode = $boundTemplates[$subjectTypeNode->name];
@@ -493,6 +497,55 @@ final class ConditionalChecker
                 if (isset($allTemplates[$subjectTypeNode->name])) {
                     $templateTag = $allTemplates[$subjectTypeNode->name];
                     $subjectTypeNode = $templateTag->default ?? $templateTag->bound ?? $subjectTypeNode;
+                }
+            }
+        }
+
+        if ($subjectTemplateName !== null) {
+            $unionMembers = null;
+            if ($subjectTypeNode instanceof UnionTypeNode) {
+                $unionMembers = $subjectTypeNode->types;
+            } elseif ($subjectTypeNode instanceof NullableTypeNode) {
+                $inner = $subjectTypeNode->type;
+                while ($inner instanceof NullableTypeNode) {
+                    $inner = $inner->type;
+                }
+                $nullNode = new IdentifierTypeNode('null');
+                $unionMembers = $inner instanceof UnionTypeNode
+                    ? [...$inner->types, $nullNode]
+                    : [$inner, $nullNode];
+            }
+
+            if ($unionMembers !== null && \count($unionMembers) > 1) {
+                $matchedCount = 0;
+                $hasNeverBranch = false;
+                $distributedBranches = [];
+
+                foreach ($unionMembers as $member) {
+                    $memberMatch = TemplateManager::checkVariance($member, $node->targetType, GenericTypeNode::VARIANCE_COVARIANT);
+                    if ($node->negated) {
+                        $memberMatch = ! $memberMatch;
+                    }
+                    if ($memberMatch) {
+                        $matchedCount++;
+                    }
+
+                    $branch = $memberMatch ? $node->if : $node->else;
+                    $memberBindings = $boundTemplates;
+                    $memberBindings[$subjectTemplateName] = $member;
+
+                    $resolvedBranch = self::resolve($branch, $vars, $memberBindings, $registry, $function, $deferredTemplates);
+                    $substitutedBranch = TemplateSubstitutor::substitute($resolvedBranch, [$subjectTemplateName => $member]);
+
+                    if ($substitutedBranch instanceof IdentifierTypeNode && strtolower($substitutedBranch->name) === 'never') {
+                        $hasNeverBranch = true;
+                    }
+
+                    $distributedBranches[] = $substitutedBranch;
+                }
+
+                if ($hasNeverBranch || ($matchedCount > 0 && $matchedCount < \count($unionMembers))) {
+                    return TemplateSubstitutor::normalizeUnion($distributedBranches);
                 }
             }
         }

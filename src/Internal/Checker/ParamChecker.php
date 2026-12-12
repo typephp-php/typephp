@@ -34,6 +34,7 @@ use TypePHP\Internal\Util\ClassNameValidator;
 use TypePHP\Internal\Util\Config;
 use TypePHP\Internal\Util\StubManager;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
+use TypePHP\Internal\Wrapper\CallableWrapper;
 
 /**
  * Evaluates function and method parameter contracts, generic template inference, and dynamic
@@ -341,7 +342,8 @@ final class ParamChecker
         TypeValidatorRegistry $registry,
         string $effectiveFunction = '',
         ?array $contract = null,
-        ?string &$pushedFrameKey = null
+        ?string &$pushedFrameKey = null,
+        bool $suppressErrors = false
     ): ?ErrorMessage {
         if (! Config::isParamsEnabled()) {
             return null;
@@ -390,6 +392,10 @@ final class ParamChecker
         $sensitiveParams = $contract['sensitiveParams'] ?? [];
 
         if (! $paramsUseGenerics && ! $hasMethodTemplates && \count($aliases) === 0 && ! $paramsAreDynamic) {
+            if ($suppressErrors) {
+                return null;
+            }
+
             return self::validateSimpleParams(
                 $contract['constrainedTypes'] ?? $contract['types'],
                 $vars,
@@ -419,8 +425,8 @@ final class ParamChecker
         $selfVerifiedParams = [];
 
         if ($allTemplates !== [] && $paramsUseGenerics && ($contract['paramsNeedPreInference'] ?? true)) {
-            $preInferErr = self::preInferGenericTemplates($contract['types'], $vars, $effectiveFunction, $thisObj, $allTemplates, $classTemplates, $selfVerifiedParams);
-            if ($preInferErr !== null) {
+            $preInferErr = self::preInferGenericTemplates($contract['types'], $vars, $effectiveFunction, $thisObj, $allTemplates, $classTemplates, $selfVerifiedParams, $suppressErrors);
+            if ($preInferErr !== null && ! $suppressErrors) {
                 return $preInferErr;
             }
         }
@@ -456,7 +462,8 @@ final class ParamChecker
             $functionKind === self::KIND_CONSTRUCT,
             $contract['hasCrossReferencedBounds'] ?? true,
             $selfVerifiedParams,
-            $contract['byRefInvariantParams'] ?? []
+            $contract['byRefInvariantParams'] ?? [],
+            $suppressErrors
         );
     }
 
@@ -770,7 +777,8 @@ final class ParamChecker
         bool $isConstructor = false,
         bool $hasCrossReferencedBounds = true,
         array $selfVerifiedParams = [],
-        array $byRefInvariantParams = []
+        array $byRefInvariantParams = [],
+        bool $suppressErrors = false
     ): ?ErrorMessage {
         $templateCount = \count($allTemplates);
         $hasClassTemplates = \count($classTemplates) > 0;
@@ -783,6 +791,17 @@ final class ParamChecker
 
             if (isset($selfVerifiedParams[$paramName])) {
                 continue;
+            }
+
+            if ($suppressErrors) {
+                $baseType = $baseTypes[$paramName];
+                $val = $vars[$paramName];
+                if (
+                    ! DocblockParser::typeReferencesTemplate($baseType, $allTemplates)
+                    && ! (\is_object($val) && $baseType instanceof GenericTypeNode)
+                ) {
+                    continue;
+                }
             }
 
             if ($isFirstParam) {
@@ -820,12 +839,12 @@ final class ParamChecker
                 isset($byRefInvariantParams[$paramName])
             );
 
-            if ($err !== null) {
+            if ($err !== null && ! $suppressErrors) {
                 return $err;
             }
         }
 
-        if ($hasCrossReferencedBounds && $templateCount > 0) {
+        if (! $suppressErrors && $hasCrossReferencedBounds && $templateCount > 0) {
             return self::validateCrossReferencedTemplateBounds(
                 $contractTypes,
                 $baseTypes,
@@ -982,7 +1001,8 @@ final class ParamChecker
         ?object $thisObj,
         array $templates,
         array $classTemplates = [],
-        array &$selfVerifiedParams = []
+        array &$selfVerifiedParams = [],
+        bool $suppressErrors = false
     ): ?ErrorMessage {
         if ($types === []) {
             return null;
@@ -994,7 +1014,7 @@ final class ParamChecker
             foreach ($vars as $v) {
                 if ($v instanceof \Closure) {
                     $err = self::inferTemplatesFromClosures($types, $vars, $effectiveFunction, $thisObj, $templates, $classTemplates);
-                    if ($err !== null) {
+                    if ($err !== null && ! $suppressErrors) {
                         return $err;
                     }
 
@@ -1115,7 +1135,9 @@ final class ParamChecker
             }
 
             try {
-                $refClosure = new \ReflectionFunction($vars[$cParamName]);
+                $closureObj = $vars[$cParamName];
+                $wrappedCallableNode = CallableWrapper::getWrappedCallableTypeNode($closureObj);
+                $refClosure = new \ReflectionFunction($closureObj);
                 $closureParams = $refClosure->getParameters();
 
                 foreach ($cTypeNode->parameters as $idx => $pNode) {
@@ -1177,7 +1199,8 @@ final class ParamChecker
                     $effectiveFunction,
                     $thisObj,
                     $templates,
-                    $classTemplates
+                    $classTemplates,
+                    $wrappedCallableNode
                 );
             } catch (\Throwable $e) {
                 DebugLog::swallowed($e); // @codeCoverageIgnore
@@ -1189,10 +1212,6 @@ final class ParamChecker
     }
 
     /**
-     * Infers a return-type template parameter from a closure's declared return type.
-     *
-     * Handles direct templates (: R), nullables (: ?R), and union pairs (: R|null) such as in mapNotNull.
-     *
      * @param array<string, TemplateTagValueNode> $templates
      * @param array<string, TemplateTagValueNode> $classTemplates
      */
@@ -1202,10 +1221,12 @@ final class ParamChecker
         string $effectiveFunction,
         ?object $thisObj,
         array $templates,
-        array $classTemplates
+        array $classTemplates,
+        ?CallableTypeNode $wrappedCallableNode = null
     ): void {
         $templateName = null;
         $unwrapNullable = false;
+        $unwrapIterableElement = false;
 
         if ($returnTypeNode instanceof IdentifierTypeNode && isset($templates[$returnTypeNode->name])) {
             $templateName = $returnTypeNode->name;
@@ -1228,6 +1249,18 @@ final class ParamChecker
                 $templateName = $foundTemplate;
                 $unwrapNullable = true;
             }
+        } elseif ($returnTypeNode instanceof ArrayTypeNode && $returnTypeNode->type instanceof IdentifierTypeNode && isset($templates[$returnTypeNode->type->name])) {
+            $templateName = $returnTypeNode->type->name;
+            $unwrapIterableElement = true;
+        } elseif ($returnTypeNode instanceof GenericTypeNode) {
+            $base = strtolower(ltrim((string) $returnTypeNode->type, '\\'));
+            if (isset(self::COLLECTION_TYPES[$base]) || isset(self::TRAVERSABLE_OBJECT_TYPES[$base])) {
+                $elemNode = $returnTypeNode->genericTypes[1] ?? $returnTypeNode->genericTypes[0] ?? null;
+                if ($elemNode instanceof IdentifierTypeNode && isset($templates[$elemNode->name])) {
+                    $templateName = $elemNode->name;
+                    $unwrapIterableElement = true;
+                }
+            }
         }
 
         if ($templateName === null) {
@@ -1242,9 +1275,35 @@ final class ParamChecker
         }
 
         $templateTag = $templates[$templateName];
-        $inferred = $refClosure->hasReturnType()
-            ? self::extractTypeFromReflectionType($refClosure->getReturnType())
-            : null;
+        $inferred = null;
+
+        if ($wrappedCallableNode !== null) {
+            $wrappedRet = $wrappedCallableNode->returnType;
+            if (! ($wrappedRet instanceof IdentifierTypeNode && \in_array(strtolower($wrappedRet->name), ['mixed', 'void', 'never'], true))) {
+                $inferred = $wrappedRet;
+            }
+        }
+
+        if ($inferred === null) {
+            $closureDoc = $refClosure->getDocComment();
+            if ($closureDoc !== false && str_contains($closureDoc, '@return')) {
+                $returnTag = DocblockExtractor::getReturnTag(DocblockExtractor::parseDocString($closureDoc));
+                if ($returnTag !== null) {
+                    $cFile = $refClosure->getFileName();
+                    $inferred = ($cFile !== false && $cFile !== '')
+                        ? SpecialTypeResolver::resolveForFile($returnTag->type, $cFile)
+                        : $returnTag->type;
+                }
+            }
+        }
+
+        if ($inferred === null && $refClosure->hasReturnType()) {
+            $inferred = self::extractTypeFromReflectionType($refClosure->getReturnType());
+        }
+
+        if ($inferred !== null && $unwrapIterableElement) {
+            $inferred = self::extractIterableElementTypeNode($inferred);
+        }
 
         if ($inferred === null) {
             if ($templateTag->default !== null) {
@@ -1271,6 +1330,26 @@ final class ParamChecker
         if ($satisfiesBound) {
             TemplateManager::bindTemplate($effectiveFunction, $targetObj, $templateName, $inferred);
         }
+    }
+
+    private static function extractIterableElementTypeNode(TypeNode $node): ?TypeNode
+    {
+        while ($node instanceof NullableTypeNode) {
+            $node = $node->type;
+        }
+
+        if ($node instanceof ArrayTypeNode) {
+            return $node->type;
+        }
+
+        if ($node instanceof GenericTypeNode) {
+            $base = strtolower(ltrim((string) $node->type, '\\'));
+            if (isset(self::COLLECTION_TYPES[$base]) || isset(self::TRAVERSABLE_OBJECT_TYPES[$base])) {
+                return $node->genericTypes[1] ?? $node->genericTypes[0] ?? null;
+            }
+        }
+
+        return null;
     }
 
     /**

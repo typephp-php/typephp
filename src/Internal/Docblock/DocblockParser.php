@@ -912,9 +912,11 @@ final class DocblockParser
 
             if ($current->hasProperty($propertyName)) {
                 $refProp = $current->getProperty($propertyName);
-                $doc = $refProp->getDocComment();
-                if ($doc !== false) {
-                    return ['doc' => $doc, 'declaringClass' => $refProp->getDeclaringClass()];
+                if ($refProp->getDeclaringClass()->getName() === $current->getName()) {
+                    $doc = $refProp->getDocComment();
+                    if ($doc !== false) {
+                        return ['doc' => $doc, 'declaringClass' => $refProp->getDeclaringClass()];
+                    }
                 }
             }
             $parent = $current->getParentClass();

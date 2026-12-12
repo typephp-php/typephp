@@ -67,10 +67,19 @@ final class TemplateSubstitutor
         $unique = [];
         /** @var list<TypeNode> $deduped */
         $deduped = [];
+        $sawNever = false;
 
         foreach (self::flatten($types, UnionTypeNode::class) as $t) {
-            if ($t instanceof IdentifierTypeNode && strtolower($t->name) === 'mixed') {
-                return new IdentifierTypeNode('mixed');
+            if ($t instanceof IdentifierTypeNode) {
+                $lower = strtolower($t->name);
+                if ($lower === 'mixed') {
+                    return new IdentifierTypeNode('mixed');
+                }
+                if ($lower === 'never' || $lower === 'never-return' || $lower === 'never-returns' || $lower === 'no-return') {
+                    $sawNever = true;
+
+                    continue;
+                }
             }
 
             $str = (string) $t;
@@ -81,7 +90,7 @@ final class TemplateSubstitutor
         }
 
         if (\count($deduped) === 0) {
-            return new IdentifierTypeNode('mixed');
+            return new IdentifierTypeNode($sawNever ? 'never' : 'mixed');
         }
 
         return \count($deduped) === 1 ? $deduped[0] : new UnionTypeNode($deduped);
