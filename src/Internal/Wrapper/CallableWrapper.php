@@ -177,6 +177,18 @@ final class CallableWrapper
     }
 
     /**
+     * Returns the reified CallableTypeNode contract for a closure wrapped by CallableWrapper, if any.
+     */
+    public static function getWrappedCallableTypeNode(Closure $closure): ?CallableTypeNode
+    {
+        if (self::$wrappedClosures !== null && isset(self::$wrappedClosures[$closure])) {
+            return self::$wrappedClosures[$closure][0];
+        }
+
+        return null;
+    }
+
+    /**
      * Safely checks if a value is callable without triggering PHP 8.2+ deprecation warnings
      * on partially supported callables (e.g. 'static::method', ['static', 'method']).
      */

@@ -698,6 +698,13 @@ final class TemplateManager
     private static ?WeakMap $propagatedBindingsCache = null;
 
     /**
+     * WeakMap tracking instances whose template bindings were widened during clone inside an active widening method.
+     *
+     * @var WeakMap<object, bool>|null
+     */
+    private static ?WeakMap $cloneWidenedInstances = null;
+
+    /**
      * @var array<class-string<object>, \ReflectionClass<object>>
      */
     private static array $refClassCache = [];
@@ -827,6 +834,7 @@ final class TemplateManager
         self::$topCallFrame = [];
         self::$topCallThis = [];
         self::$propagatedBindingsCache = null;
+        self::$cloneWidenedInstances = null;
         self::$refClassCache = [];
         self::$instanceTemplateBindings = null;
         self::$parsedBindInstanceTypeCache = [];
@@ -1087,7 +1095,6 @@ final class TemplateManager
             }
 
             $fbMap = null;
-            $dirty = false;
 
             if ($preSubArgCount === -1) {
                 foreach ($templateNames as $idx => $tName) {
@@ -1097,7 +1104,6 @@ final class TemplateManager
                             $fbMap = self::$fallbackBoundTemplates[$instance] ?? [];
                         }
                         $fbMap[$tName] = true;
-                        $dirty = true;
                     }
                 }
             } elseif ($preSubArgCount === 1 && $meta[1] && \count($templateNames) === 2) {
@@ -1106,7 +1112,6 @@ final class TemplateManager
                     self::$fallbackBoundTemplates ??= new WeakMap();
                     $fbMap = self::$fallbackBoundTemplates[$instance] ?? [];
                     $fbMap[$k0] = true;
-                    $dirty = true;
                 }
                 if (isset($fallbackArgIndices[0]) && ! isset($preExistingBindings[$templateNames[1]])) {
                     if ($fbMap === null) {
@@ -1114,7 +1119,6 @@ final class TemplateManager
                         $fbMap = self::$fallbackBoundTemplates[$instance] ?? [];
                     }
                     $fbMap[$templateNames[1]] = true;
-                    $dirty = true;
                 }
             } else {
                 foreach ($fallbackArgIndices as $idx => $_) {
@@ -1126,13 +1130,12 @@ final class TemplateManager
                                 $fbMap = self::$fallbackBoundTemplates[$instance] ?? [];
                             }
                             $fbMap[$tName] = true;
-                            $dirty = true;
                         }
                     }
                 }
             }
 
-            if ($dirty && $fbMap !== null) {
+            if ($fbMap !== null) {
                 $rawMappings = self::$classInheritedRawMappingsCache[$instance::class] ?? [];
                 if ($rawMappings !== []) {
                     $declaredList = self::getDeclaredClassTemplateNames($instance::class);
@@ -1870,6 +1873,13 @@ final class TemplateManager
      */
     public static function bindTemplate(string $function, ?object $thisObj, string $templateName, TypeNode $inferredType): void
     {
+        if (
+            $inferredType instanceof GenericTypeNode
+            && \in_array(strtolower((string) $inferredType->type), ['key-of', 'value-of'], true)
+        ) {
+            $inferredType = self::expandKeyOrValueOf($inferredType) ?? $inferredType;
+        }
+
         if ($thisObj !== null && ! self::isMethodTemplate($function, $templateName)) {
             self::$instanceTemplateBindings ??= new WeakMap();
             $prev = self::$instanceTemplateBindings[$thisObj] ?? null;
@@ -2260,6 +2270,16 @@ final class TemplateManager
                 }
 
                 $expectedTypeNode = $normalizedTypeArgs[$index];
+                if (
+                    $expectedTypeNode instanceof GenericTypeNode
+                    && \in_array(strtolower((string) $expectedTypeNode->type), ['key-of', 'value-of'], true)
+                ) {
+                    $expanded = self::expandKeyOrValueOf($expectedTypeNode);
+                    if ($expanded !== null) {
+                        $expectedTypeNode = $expanded;
+                        $normalizedTypeArgs[$index] = $expanded;
+                    }
+                }
                 $identName = $expectedTypeNode instanceof IdentifierTypeNode ? $expectedTypeNode->name : null;
                 $isWildcardOrMixed = ($identName !== null && ($identName === '*' || strtolower($identName) === 'mixed'));
 
@@ -3001,6 +3021,9 @@ final class TemplateManager
         }
 
         if ($changed) {
+            self::$cloneWidenedInstances ??= new WeakMap();
+            self::$cloneWidenedInstances[$target] = true;
+
             $rawMappings = self::$classInheritedRawMappingsCache[$targetClass] ?? [];
             foreach ($rawMappings as $rawTName => $rawNode) {
                 if (DocblockParser::typeReferencesTemplate($rawNode, $bindings)) {
@@ -3260,6 +3283,14 @@ final class TemplateManager
                     || $allowInheritedUnionBound;
 
                 if (self::checkVariance($expectedTypeNode, $existingTypeNode, GenericTypeNode::VARIANCE_COVARIANT)) {
+                    if (
+                        self::$cloneWidenedInstances !== null
+                        && isset(self::$cloneWidenedInstances[$instance])
+                        && str_starts_with($context, 'Variable $')
+                    ) {
+                        return null;
+                    }
+
                     if ($isFallbackOrUnspecialized || ($isReturnContext && ! $strictInvariance)) {
                         $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                         $bindings[$templateName] = $expectedTypeNode;
@@ -3300,6 +3331,14 @@ final class TemplateManager
                     && self::isSpecializedCollectionType($expectedTypeNode)
                     && self::verifyShallowCollectionRefinement($instance, $templateName, $existingTypeNode->name, $expectedTypeNode, $existingBindings)
                 ) {
+                    $bindings = self::$instanceTemplateBindings[$instance] ?? [];
+                    $bindings[$templateName] = $expectedTypeNode;
+                    self::syncMappedTemplateBindings($instance, $bindings, $templateName, $expectedTypeNode, false, true);
+                    self::$instanceTemplateBindings ??= new WeakMap();
+                    self::$instanceTemplateBindings[$instance] = $bindings;
+                    self::invalidateInstanceCaches($instance);
+                    self::clearFallbackBound($instance, $templateName);
+
                     return null;
                 }
 
