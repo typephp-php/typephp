@@ -655,6 +655,11 @@ final class ContractVisitor extends NodeVisitorAbstract
             if ($newReplacement !== null) {
                 return $newReplacement;
             }
+
+            $internalNewReplacement = $this->wrapInternalStubNew($node);
+            if ($internalNewReplacement !== null) {
+                return $internalNewReplacement;
+            }
         }
 
         if ($node instanceof Node\Expr\Clone_) {
@@ -677,6 +682,11 @@ final class ContractVisitor extends NodeVisitorAbstract
             $templateBindReplacement = $this->handleAnnotatedTemplateBindCall($node);
             if ($templateBindReplacement !== null) {
                 return $templateBindReplacement;
+            }
+
+            $internalStubReplacement = $this->wrapInternalStubCall($node);
+            if ($internalStubReplacement !== null) {
+                return $internalStubReplacement;
             }
         }
 
@@ -1247,6 +1257,318 @@ final class ContractVisitor extends NodeVisitorAbstract
         );
     }
 
+    private function wrapInternalStubNew(Node\Expr\New_ $node): ?Node\Expr
+    {
+        if (
+            $node->getAttribute('typephp_internal_stub_wrapped') === true
+            || $node->isFirstClassCallable()
+            || $node->args === []
+            || ! ($node->class instanceof Node\Name)
+        ) {
+            return null;
+        }
+
+        $fqcn = $this->resolveClassNameFromNode($node->class);
+        if ($fqcn === null || ! StubManager::hasInternalClassOrMethodStub($fqcn, '__construct')) {
+            return null;
+        }
+
+        $ctorHasByRef = StubManager::callableHasByRefParam($fqcn . '::__construct');
+        foreach ($node->args as $arg) {
+            if (! ($arg instanceof Node\Arg) || $arg->unpack || ($ctorHasByRef && self::isReferenceableArg($arg))) {
+                return null;
+            }
+        }
+
+        $node->setAttribute('typephp_internal_stub_wrapped', true);
+
+        $innerNew = new Node\Expr\New_(
+            clone $node->class,
+            [new Node\Arg(new Node\Expr\Variable('_typephpCtorArgs'), false, true)]
+        );
+        $innerNew->setAttribute('typephp_internal_stub_wrapped', true);
+        $innerNew->setAttribute('typephp_new_var_handled', true);
+
+        $factoryArrow = new Node\Expr\ArrowFunction([
+            'static' => true,
+            'params' => [new Node\Param(new Node\Expr\Variable('_typephpCtorArgs'), null, null, false, true)],
+            'expr' => $innerNew,
+        ]);
+
+        return new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'constructInternalStub',
+            [
+                new Node\Arg(new Node\Scalar\String_($fqcn)),
+                new Node\Arg($factoryArrow),
+                ...$node->args,
+            ]
+        );
+    }
+
+    private function wrapInternalStubCall(
+        Node\Expr\FuncCall|Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall $node
+    ): ?Node\Expr {
+        if ($node->getAttribute('typephp_internal_stub_wrapped') === true || $node->isFirstClassCallable()) {
+            return null;
+        }
+
+        if ($node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name) {
+            $resolvedFn = $this->resolveStubFunctionName($node->name);
+            if ($resolvedFn === null) {
+                return null;
+            }
+
+            $byRefMap = StubManager::getCallableByRefMap($resolvedFn);
+            if ($byRefMap !== []) {
+                return $this->wrapInternalStubByRefFuncCall($node, $resolvedFn, $byRefMap);
+            }
+
+            $node->setAttribute('typephp_internal_stub_wrapped', true);
+
+            $innerCall = new Node\Expr\FuncCall(
+                new Node\Name\FullyQualified($resolvedFn),
+                [new Node\Arg(new Node\Expr\Variable('_typephpFnArgs'), false, true)]
+            );
+            $innerCall->setAttribute('typephp_internal_stub_wrapped', true);
+
+            $invoker = new Node\Expr\ArrowFunction([
+                'static' => true,
+                'params' => [new Node\Param(new Node\Expr\Variable('_typephpFnArgs'), null, null, false, true)],
+                'expr' => $innerCall,
+            ]);
+
+            return new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'callInternalStubFunction',
+                [
+                    new Node\Arg(new Node\Scalar\String_($resolvedFn)),
+                    new Node\Arg($invoker),
+                    ...$node->args,
+                ]
+            );
+        }
+
+        if (
+            ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\NullsafeMethodCall)
+            && $node->name instanceof Node\Identifier
+        ) {
+            $methodName = $node->name->toString();
+            if (! StubManager::isStubbedInternalMethodName($methodName)) {
+                return null;
+            }
+
+            $node->setAttribute('typephp_internal_stub_wrapped', true);
+
+            $innerMethodCall = new Node\Expr\MethodCall(
+                new Node\Expr\Variable('_typephpObj'),
+                $methodName,
+                [new Node\Arg(new Node\Expr\Variable('_typephpMethodArgs'), false, true)]
+            );
+            $innerMethodCall->setAttribute('typephp_internal_stub_wrapped', true);
+
+            $invoker = new Node\Expr\ArrowFunction([
+                'static' => true,
+                'params' => [
+                    new Node\Param(new Node\Expr\Variable('_typephpObj')),
+                    new Node\Param(new Node\Expr\Variable('_typephpMethodArgs'), null, null, false, true),
+                ],
+                'expr' => $innerMethodCall,
+            ]);
+
+            if ($node instanceof Node\Expr\NullsafeMethodCall) {
+                $recvTemp = new Node\Expr\Variable('__typephpRecv' . $this->hoistTempCounter++);
+                $staticCall = new Node\Expr\StaticCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                    'callInternalStubMethod',
+                    [
+                        new Node\Arg(clone $recvTemp),
+                        new Node\Arg(new Node\Scalar\String_($methodName)),
+                        new Node\Arg($invoker),
+                        ...$node->args,
+                    ]
+                );
+
+                return new Node\Expr\Ternary(
+                    new Node\Expr\BinaryOp\Identical(
+                        new Node\Expr\Assign($recvTemp, $node->var),
+                        new Node\Expr\ConstFetch(new Node\Name('null'))
+                    ),
+                    new Node\Expr\ConstFetch(new Node\Name('null')),
+                    $staticCall
+                );
+            }
+
+            return new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'callInternalStubMethod',
+                [
+                    new Node\Arg($node->var),
+                    new Node\Arg(new Node\Scalar\String_($methodName)),
+                    new Node\Arg($invoker),
+                    ...$node->args,
+                ]
+            );
+        }
+
+        if (
+            $node instanceof Node\Expr\StaticCall
+            && $node->class instanceof Node\Name
+            && $node->name instanceof Node\Identifier
+        ) {
+            $methodName = $node->name->toString();
+            if (! StubManager::isStubbedInternalMethodName($methodName)) {
+                return null;
+            }
+
+            $fqcn = $this->resolveClassNameFromNode($node->class);
+            if ($fqcn === null || ! StubManager::hasInternalClassOrMethodStub($fqcn, $methodName)) {
+                return null;
+            }
+
+            $node->setAttribute('typephp_internal_stub_wrapped', true);
+
+            $innerStaticCall = new Node\Expr\StaticCall(
+                clone $node->class,
+                $methodName,
+                [new Node\Arg(new Node\Expr\Variable('_typephpStaticArgs'), false, true)]
+            );
+            $innerStaticCall->setAttribute('typephp_internal_stub_wrapped', true);
+
+            $invoker = new Node\Expr\ArrowFunction([
+                'static' => true,
+                'params' => [new Node\Param(new Node\Expr\Variable('_typephpStaticArgs'), null, null, false, true)],
+                'expr' => $innerStaticCall,
+            ]);
+
+            return new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'callInternalStubStaticMethod',
+                [
+                    new Node\Arg(new Node\Expr\ClassConstFetch(clone $node->class, 'class')),
+                    new Node\Arg(new Node\Scalar\String_($methodName)),
+                    new Node\Arg($invoker),
+                    ...$node->args,
+                ]
+            );
+        }
+
+        return null;
+    }
+
+    /**
+     * Wraps an internal stubbed function that takes by-reference parameters (e.g. `usort`, `array_push`),
+     * preserving native by-reference binding on reference slots while validating pre/post contracts and wrapping callbacks.
+     *
+     * @param array<int, bool> $byRefMap
+     */
+    private function wrapInternalStubByRefFuncCall(
+        Node\Expr\FuncCall $node,
+        string $resolvedFn,
+        array $byRefMap
+    ): ?Node\Expr {
+        foreach ($node->args as $arg) {
+            if (! ($arg instanceof Node\Arg) || $arg->unpack || $arg->name !== null) {
+                return null;
+            }
+        }
+
+        $node->setAttribute('typephp_internal_stub_wrapped', true);
+
+        /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
+        $preAssignments = [];
+        $beginArgItems = [];
+        $innerCallArgs = [];
+        $finishByRefItems = [];
+
+        foreach ($node->args as $idx => $arg) {
+            /** @var Node\Arg $arg */
+            $intIdx = (int) $idx;
+            $isByRefSlot = $byRefMap[$intIdx] ?? false;
+
+            if ($isByRefSlot) {
+                $slotExpr = $arg->value;
+                if (
+                    ($slotExpr instanceof Node\Expr\PropertyFetch || $slotExpr instanceof Node\Expr\ArrayDimFetch)
+                    && $this->containsEagerCallLike($slotExpr)
+                ) {
+                    $slotExpr = $this->hoistEagerCallLikeSubExpressions($slotExpr, $preAssignments);
+                }
+
+                $this->markWriteContext($slotExpr);
+                $beginArgItems[] = new Node\ArrayItem(clone $slotExpr);
+                $innerCallArgs[] = new Node\Arg($slotExpr, $arg->byRef, false, $arg->getAttributes(), $arg->name);
+                $finishByRefItems[] = new Node\ArrayItem(clone $slotExpr, new Node\Scalar\LNumber($intIdx));
+            } else {
+                $tempVar = new Node\Expr\Variable('__typephpStubArg' . $this->hoistTempCounter++);
+                $beginArgItems[] = new Node\ArrayItem(new Node\Expr\Assign(clone $tempVar, $arg->value));
+                $innerCallArgs[] = new Node\Arg(
+                    new Node\Expr\StaticCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                        'wrapInternalStubByRefArg',
+                        [
+                            new Node\Arg(new Node\Scalar\String_($resolvedFn)),
+                            new Node\Arg(new Node\Scalar\LNumber($intIdx)),
+                            new Node\Arg(clone $tempVar),
+                        ]
+                    )
+                );
+            }
+        }
+
+        $beginCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'beginInternalStubByRefFunction',
+            [
+                new Node\Arg(new Node\Scalar\String_($resolvedFn)),
+                new Node\Arg(new Node\Expr\Array_($beginArgItems)),
+            ]
+        );
+
+        $innerCall = new Node\Expr\FuncCall(
+            new Node\Name\FullyQualified($resolvedFn),
+            $innerCallArgs
+        );
+        $innerCall->setAttribute('typephp_internal_stub_wrapped', true);
+
+        $finishCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'finishInternalStubByRefFunction',
+            [
+                new Node\Arg($beginCall),
+                new Node\Arg($innerCall),
+                new Node\Arg(new Node\Expr\Array_($finishByRefItems)),
+            ]
+        );
+
+        return $this->wrapWithPreEvaluations($preAssignments, $finishCall);
+    }
+
+    private function resolveStubFunctionName(Node\Name $nameNode): ?string
+    {
+        $raw = $nameNode->toString();
+        if ($nameNode->isFullyQualified()) {
+            return StubManager::hasInternalFunctionStub($raw) ? $raw : null;
+        }
+
+        $funcImports = $this->currentFile !== ''
+            ? SpecialTypeResolver::getFunctionImportsFromFile($this->currentFile, $this->currentNamespace)
+            : [];
+
+        if (isset($funcImports[$raw])) {
+            return StubManager::hasInternalFunctionStub($funcImports[$raw]) ? $funcImports[$raw] : null;
+        }
+
+        if ($this->currentNamespace !== '') {
+            $nsCandidate = $this->currentNamespace . '\\' . $raw;
+            if (StubManager::hasInternalFunctionStub($nsCandidate)) {
+                return $nsCandidate;
+            }
+        }
+
+        return StubManager::hasInternalFunctionStub($raw) ? $raw : null;
+    }
+
     private static function findTemplateBindComment(Node $node): ?\PhpParser\Comment
     {
         $doc = $node->getDocComment();
@@ -1468,12 +1790,14 @@ final class ContractVisitor extends NodeVisitorAbstract
             ]
         );
 
+        $innerCallExpr = $this->wrapInternalStubCall($node) ?? $node;
+
         $finishCall = new Node\Expr\StaticCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
             'finishPendingTemplateBind',
             [
                 new Node\Arg($beginCall),
-                new Node\Arg($node),
+                new Node\Arg($innerCallExpr),
             ]
         );
 

@@ -45,6 +45,43 @@ final class StubManager
     private static array $functionStubs = [];
 
     /**
+     * Lowercase method names declared on internal PHP class stubs for O(1) AST filtering.
+     *
+     * @var array<string, true>
+     */
+    private static array $internalMethodNames = [];
+
+    /**
+     * @var array<string, bool>
+     */
+    private static array $internalFunctionCache = [];
+
+    /**
+     * @var array<string, bool>
+     */
+    private static array $internalClassCache = [];
+
+    /**
+     * @var array<string, array<string, bool>>
+     */
+    private static array $internalMethodStubCache = [];
+
+    /**
+     * @var array<string, array<string, list<string>>>
+     */
+    private static array $methodStubParamNames = [];
+
+    /**
+     * @var array<string, list<string>>
+     */
+    private static array $functionStubParamNames = [];
+
+    /**
+     * @var array<string, array<int, bool>>
+     */
+    private static array $callableByRefMapCache = [];
+
+    /**
      * Resets the indexed stub cache. Useful for test isolation.
      */
     public static function reset(): void
@@ -54,6 +91,13 @@ final class StubManager
         self::$propertyStubs = [];
         self::$classStubs = [];
         self::$functionStubs = [];
+        self::$internalMethodNames = [];
+        self::$internalFunctionCache = [];
+        self::$internalClassCache = [];
+        self::$internalMethodStubCache = [];
+        self::$methodStubParamNames = [];
+        self::$functionStubParamNames = [];
+        self::$callableByRefMapCache = [];
     }
 
     /**
@@ -77,6 +121,203 @@ final class StubManager
         }
 
         self::loadStubFiles($stubGlobs);
+    }
+
+    /**
+     * Returns true if the native PHP reflection for $callable (function or Class::method)
+     * declares at least one by-reference parameter.
+     */
+    public static function callableHasByRefParam(string $callable): bool
+    {
+        return self::getCallableByRefMap($callable) !== [];
+    }
+
+    /**
+     * Returns a map of 0-based parameter indices that are passed by reference on $callable.
+     *
+     * @return array<int, bool>
+     */
+    public static function getCallableByRefMap(string $callable): array
+    {
+        if (isset(self::$callableByRefMapCache[$callable])) {
+            return self::$callableByRefMapCache[$callable];
+        }
+
+        $map = [];
+
+        try {
+            $ref = str_contains($callable, '::')
+                ? new \ReflectionMethod(...explode('::', $callable, 2))
+                : new \ReflectionFunction($callable);
+
+            foreach ($ref->getParameters() as $idx => $param) {
+                if ($param->isPassedByReference()) {
+                    $map[$idx] = true;
+                }
+            }
+        } catch (Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return self::$callableByRefMapCache[$callable] = $map;
+    }
+
+    /**
+     * @return list<string>
+     */
+    public static function getMethodParamNames(string $className, string $methodName): array
+    {
+        self::init();
+
+        return self::$methodStubParamNames[$className][$methodName] ?? [];
+    }
+
+    /**
+     * @return list<string>
+     */
+    public static function getFunctionParamNames(string $functionName): array
+    {
+        self::init();
+
+        return self::$functionStubParamNames[$functionName] ?? [];
+    }
+
+    /**
+     * Fast O(1) compile-time check: returns true if any internal PHP class stub declares this method name.
+     */
+    public static function isStubbedInternalMethodName(string $methodName): bool
+    {
+        self::init();
+
+        return isset(self::$internalMethodNames[strtolower($methodName)]);
+    }
+
+    /**
+     * Returns true if $functionName has a registered stub AND is a built-in internal PHP function.
+     */
+    public static function hasInternalFunctionStub(string $functionName): bool
+    {
+        self::init();
+
+        $functionName = ltrim($functionName, '\\');
+        if (isset(self::$internalFunctionCache[$functionName])) {
+            return self::$internalFunctionCache[$functionName];
+        }
+
+        if (! isset(self::$functionStubs[$functionName]) || ! \function_exists($functionName)) {
+            return self::$internalFunctionCache[$functionName] = false;
+        }
+
+        try {
+            return self::$internalFunctionCache[$functionName] = (new \ReflectionFunction($functionName))->isInternal();
+        } catch (Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return self::$internalFunctionCache[$functionName] = false;
+        }
+    }
+
+    /**
+     * Returns true if $className is a built-in internal PHP class with a registered class or method stub.
+     */
+    public static function hasInternalClassStub(string $className): bool
+    {
+        self::init();
+
+        $className = ltrim($className, '\\');
+        if (isset(self::$internalClassCache[$className])) {
+            return self::$internalClassCache[$className];
+        }
+
+        if (
+            ! isset(self::$classStubs[$className])
+            && ! isset(self::$methodStubs[$className])
+            && ! isset(self::$propertyStubs[$className])
+        ) {
+            return self::$internalClassCache[$className] = false;
+        }
+
+        if (! class_exists($className, false) && ! interface_exists($className, false) && ! class_exists($className)) {
+            return self::$internalClassCache[$className] = false;
+        }
+
+        try {
+            /** @var class-string<object> $className */
+            return self::$internalClassCache[$className] = (new \ReflectionClass($className))->isInternal();
+        } catch (Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return self::$internalClassCache[$className] = false;
+        }
+    }
+
+    /**
+     * Returns true if $className is a built-in internal PHP class and has a method stub
+     * for $methodName (directly on $className or inherited from a stubbed ancestor/interface).
+     */
+    public static function hasInternalClassOrMethodStub(string $className, string $methodName): bool
+    {
+        self::init();
+
+        $className = ltrim($className, '\\');
+        $lowerMethod = strtolower($methodName);
+
+        if (isset(self::$internalMethodStubCache[$className][$lowerMethod])) {
+            return self::$internalMethodStubCache[$className][$lowerMethod];
+        }
+
+        if (! isset(self::$internalMethodNames[$lowerMethod])) {
+            return self::$internalMethodStubCache[$className][$lowerMethod] = false;
+        }
+
+        if (! class_exists($className, false) && ! interface_exists($className, false) && ! class_exists($className)) {
+            return self::$internalMethodStubCache[$className][$lowerMethod] = false;
+        }
+
+        try {
+            /** @var class-string<object> $className */
+            $ref = new \ReflectionClass($className);
+            if (! $ref->isInternal()) {
+                return self::$internalMethodStubCache[$className][$lowerMethod] = false;
+            }
+
+            if (self::findCaseInsensitiveMethodStub($className, $lowerMethod) !== null) {
+                return self::$internalMethodStubCache[$className][$lowerMethod] = true;
+            }
+
+            $parent = $ref->getParentClass();
+            while ($parent !== false) {
+                if (self::findCaseInsensitiveMethodStub($parent->getName(), $lowerMethod) !== null) {
+                    return self::$internalMethodStubCache[$className][$lowerMethod] = true;
+                }
+                $parent = $parent->getParentClass();
+            }
+
+            foreach ($ref->getInterfaces() as $iface) {
+                if (self::findCaseInsensitiveMethodStub($iface->getName(), $lowerMethod) !== null) {
+                    return self::$internalMethodStubCache[$className][$lowerMethod] = true;
+                }
+            }
+        } catch (Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return self::$internalMethodStubCache[$className][$lowerMethod] = false;
+    }
+
+    private static function findCaseInsensitiveMethodStub(string $className, string $lowerMethod): ?string
+    {
+        if (! isset(self::$methodStubs[$className])) {
+            return null;
+        }
+
+        foreach (self::$methodStubs[$className] as $mName => $doc) {
+            if (strtolower($mName) === $lowerMethod) {
+                return $doc;
+            }
+        }
+
+        return null;
     }
 
     public static function getMethodDoc(string $className, string $methodName): ?string
@@ -267,6 +508,13 @@ final class StubManager
                 $doc = $stmt->getDocComment();
                 if ($doc !== null) {
                     self::$functionStubs[$funcName] = $doc->getText();
+                    $paramNames = [];
+                    foreach ($stmt->params as $param) {
+                        if ($param->var instanceof Node\Expr\Variable && \is_string($param->var->name)) {
+                            $paramNames[] = $param->var->name;
+                        }
+                    }
+                    self::$functionStubParamNames[$funcName] = $paramNames;
                 }
             } elseif (
                 $stmt instanceof Node\Stmt\Class_
@@ -279,6 +527,15 @@ final class StubManager
                 }
 
                 $className = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
+                $isInternalClass = false;
+                if (class_exists($className, false) || interface_exists($className, false) || class_exists($className)) {
+                    try {
+                        /** @var class-string<object> $className */
+                        $isInternalClass = (new \ReflectionClass($className))->isInternal();
+                    } catch (Throwable $e) {
+                        DebugLog::swallowed($e); // @codeCoverageIgnore
+                    }
+                }
 
                 $classDoc = $stmt->getDocComment();
                 if ($classDoc !== null) {
@@ -289,7 +546,18 @@ final class StubManager
                     if ($member instanceof Node\Stmt\ClassMethod) {
                         $mDoc = $member->getDocComment();
                         if ($mDoc !== null) {
-                            self::$methodStubs[$className][$member->name->toString()] = $mDoc->getText();
+                            $mName = $member->name->toString();
+                            self::$methodStubs[$className][$mName] = $mDoc->getText();
+                            $paramNames = [];
+                            foreach ($member->params as $param) {
+                                if ($param->var instanceof Node\Expr\Variable && \is_string($param->var->name)) {
+                                    $paramNames[] = $param->var->name;
+                                }
+                            }
+                            self::$methodStubParamNames[$className][$mName] = $paramNames;
+                            if ($isInternalClass) {
+                                self::$internalMethodNames[strtolower($mName)] = true;
+                            }
                         }
                     } elseif ($member instanceof Node\Stmt\Property) {
                         $pDoc = $member->getDocComment();
