@@ -334,7 +334,7 @@ final class ParamChecker
     /**
      * @param array<string, mixed> $vars
      * @param FunctionContract|null $contract Pre-resolved contract to avoid re-parsing
-     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object}|null $pendingBind
+     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target?: ?string}|null $pendingBind
      */
     public static function checkParams(
         string $function,
@@ -492,7 +492,7 @@ final class ParamChecker
      * Binds and locks call-site `@template-bind` type arguments into the active call frame
      * and enforces declared template upper bounds.
      *
-     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object} $pendingBind
+     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target?: ?string} $pendingBind
      * @param array<string, TemplateTagValueNode> $targetTemplates
      * @param array<string, TemplateTagValueNode> $allTemplates
      */

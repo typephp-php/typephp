@@ -1133,7 +1133,8 @@ final class RuntimeTypeChecker
         string $file = '',
         string $namespace = '',
         ?string $caller = null,
-        mixed $callerThis = null
+        mixed $callerThis = null,
+        ?string $target = null
     ): ?PendingTemplateBindScope {
         if (! self::$isEnabled) {
             return null;
@@ -1144,22 +1145,210 @@ final class RuntimeTypeChecker
             $file,
             $namespace,
             ($caller !== null && $caller !== '') ? $caller : null,
-            \is_object($callerThis) ? $callerThis : null
+            \is_object($callerThis) ? $callerThis : null,
+            $target
         );
 
         return new PendingTemplateBindScope();
     }
 
     /**
-     * Releases a pending call-site `@template-bind` RAII guard and passes through the call result.
+     * Releases a pending call-site `@template-bind` RAII guard.
+     * If the callee never consumed the bind (e.g. a function preloaded before TypePHP booted),
+     * enforces upper bounds and binds/validates the callee's `@return` type directly at the call site.
      */
     public static function finishPendingTemplateBind(?PendingTemplateBindScope $scope, mixed $result): mixed
     {
-        if ($scope !== null) {
-            $scope->release();
+        if ($scope === null) {
+            return $result;
+        }
+
+        $unconsumed = $scope->releaseAndTakeUnconsumed();
+        if ($unconsumed !== null && $unconsumed['target'] !== null && self::$isEnabled) {
+            return self::applyUninstrumentedTemplateBindReturn($unconsumed, $result);
         }
 
         return $result;
+    }
+
+    /**
+     * Enforces `@template-bind` upper bounds and `@return` generic reification when the called
+     * function or method was not AST-instrumented (such as preloaded Composer `autoload.files`).
+     *
+     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target: ?string} $pending
+     */
+    private static function applyUninstrumentedTemplateBindReturn(array $pending, mixed $result): mixed
+    {
+        $target = $pending['target'];
+        if ($target === null || $target === '') {
+            return $result;
+        }
+
+        if (! str_contains($target, '::') && ! \function_exists($target)) {
+            $slashPos = strrpos($target, '\\');
+            if ($slashPos !== false) {
+                $globalFallback = substr($target, $slashPos + 1);
+                if (\function_exists($globalFallback)) {
+                    $target = $globalFallback;
+                }
+            }
+        }
+
+        $contract = DocblockParser::parse($target);
+        $methodTemplates = $contract['templates'];
+        $classTemplates = $contract['classTemplates'];
+        $isStaticOrFunction = ! str_contains($target, '::') || self::isStaticCallableTarget($target);
+        $targetTemplates = $methodTemplates !== []
+            ? $methodTemplates
+            : ($isStaticOrFunction ? $classTemplates : []);
+
+        if ($targetTemplates === []) {
+            return $result;
+        }
+
+        $explicitArgs = TemplateManager::resolvePendingTemplateBindArgs($pending);
+        if ($explicitArgs === []) {
+            return $result;
+        }
+
+        $allTemplates = $contract['allTemplates'] ?? [...$classTemplates, ...$methodTemplates];
+        $templateList = array_values($targetTemplates);
+        /** @var array<string, TypeNode> $boundTemplates */
+        $boundTemplates = [];
+        /** @var list<array{0: TemplateTagValueNode, 1: TypeNode}> $toCheckBounds */
+        $toCheckBounds = [];
+
+        foreach ($templateList as $idx => $templateTag) {
+            if (\array_key_exists($idx, $explicitArgs)) {
+                $argNode = $explicitArgs[$idx];
+                if ($argNode === null) {
+                    continue;
+                }
+            } elseif ($templateTag->default !== null && ! TemplateManager::isUnspecializedDefault($templateTag)) {
+                $argNode = $templateTag->default;
+                if ($boundTemplates !== []) {
+                    $argNode = Generics\TemplateSubstitutor::substitute($argNode, $boundTemplates);
+                }
+                $argNode = SpecialTypeResolver::resolve($argNode, $target, null);
+            } else {
+                continue;
+            }
+
+            $boundViolation = DocblockParser::findBoundViolation($argNode);
+            if ($boundViolation !== null) {
+                return self::handleUninstrumentedTemplateBindError($boundViolation->createError($target . '():'), $target, $result, 'parameter');
+            }
+
+            $boundTemplates[$templateTag->name] = $argNode;
+            if ($templateTag->bound !== null) {
+                $toCheckBounds[] = [$templateTag, $argNode];
+            }
+        }
+
+        if ($boundTemplates === []) {
+            return $result;
+        }
+
+        foreach ($toCheckBounds as [$templateTag, $argNode]) {
+            $boundNode = $templateTag->bound;
+            if ($boundNode === null) {
+                continue;
+            }
+
+            if (
+                TemplateManager::isFBounded($templateTag, $target)
+                || DocblockParser::typeReferencesTemplate($boundNode, $allTemplates)
+            ) {
+                $unbound = array_diff_key($allTemplates, $boundTemplates);
+                if ($unbound !== [] && DocblockParser::typeReferencesTemplate($boundNode, $unbound)) {
+                    continue;
+                }
+                $boundNode = Generics\TemplateSubstitutor::substitute($boundNode, $boundTemplates);
+            }
+
+            $resolvedBound = SpecialTypeResolver::resolve($boundNode, $target, null);
+            if (! TemplateManager::checkVariance($argNode, $resolvedBound, GenericTypeNode::VARIANCE_COVARIANT)) {
+                $err = ErrorFactory::createError(
+                    $target . "(): Generic type argument {$argNode} does not satisfy upper bound {$resolvedBound} of template {$templateTag->name}"
+                );
+
+                return self::handleUninstrumentedTemplateBindError($err, $target, $result, 'parameter');
+            }
+        }
+
+        $returnTypeNode = $contract['return'];
+        if ($returnTypeNode === null || ! self::$returnsEnabled) {
+            return $result;
+        }
+
+        $registry = self::$registry ??= new TypeValidatorRegistry();
+        $resolvedReturn = Generics\TemplateSubstitutor::substitute($returnTypeNode, $boundTemplates, $allTemplates);
+        $resolvedReturn = SpecialTypeResolver::resolve($resolvedReturn, $target, null);
+
+        if (! ($resolvedReturn instanceof IdentifierTypeNode) && Checker\ConditionalChecker::containsConditional($resolvedReturn)) {
+            $resolvedReturn = Checker\ConditionalChecker::resolve($resolvedReturn, [], $boundTemplates, $registry, $target);
+        }
+
+        $err = $registry->validate($result, $resolvedReturn, 'Return value');
+        if ($err !== null) {
+            $formattedErr = ErrorFactory::createError($target . '(): ' . $err->getMessage());
+
+            return self::handleUninstrumentedTemplateBindError($formattedErr, $target, $result, 'return');
+        }
+
+        if ($resolvedReturn instanceof CallableTypeNode && CallableWrapper::isCallable($result)) {
+            return CallableWrapper::wrapTypeNode($resolvedReturn, $result, $target . '(): Return value', $registry);
+        }
+
+        if ($result instanceof Traversable && IterableWrapper::containsTraversableIterable($resolvedReturn)) {
+            return IterableWrapper::wrapTypeNode($resolvedReturn, $result, $target . '(): Return iterator', $registry, $target);
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param 'parameter'|'return' $kind
+     */
+    private static function handleUninstrumentedTemplateBindError(
+        ErrorMessage $error,
+        string $target,
+        mixed $passThroughValue,
+        string $kind
+    ): mixed {
+        if (IgnoreManager::isCallerIgnored() || CallerBoundaryResolver::shouldBypass($target)) {
+            return $passThroughValue;
+        }
+
+        $handled = ViolationCollector::handle($error, $kind, $passThroughValue, function: $target, target: $kind === 'return' ? 'return' : null);
+        if ($handled instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($handled->getMessage()));
+        }
+
+        return $handled;
+    }
+
+    private static function isStaticCallableTarget(string $target): bool
+    {
+        if (! str_contains($target, '::')) {
+            return true;
+        }
+
+        [$class, $method] = explode('::', $target, 2);
+
+        try {
+            if (class_exists($class, false) || interface_exists($class, false)) {
+                /** @var class-string<object> $class */
+                $ref = new \ReflectionClass($class);
+                if ($ref->hasMethod($method)) {
+                    return $ref->getMethod($method)->isStatic();
+                }
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return false;
     }
 
     /**
@@ -1451,9 +1640,14 @@ final class RuntimeTypeChecker
             return null;
         }
 
-        $pendingBind = TemplateManager::$hasPendingTemplateBinds
-            ? TemplateManager::consumePendingTemplateBind()
-            : null;
+        $pendingBind = null;
+        if (TemplateManager::$hasPendingTemplateBinds) {
+            $thisObjForBind = \is_object($thisOrClass) ? $thisOrClass : null;
+            $effForBind = $thisOrClass === null
+                ? $function
+                : ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObjForBind);
+            $pendingBind = TemplateManager::consumePendingTemplateBindForTarget($effForBind, $function);
+        }
 
         if ($pendingBind === null) {
             $ctorPlan = self::$simpleCtorTemplatePlanCache[$function] ?? null;

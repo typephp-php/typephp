@@ -1290,6 +1290,66 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
     }
 
+    private function buildTemplateBindTargetExpr(
+        Node\Expr\FuncCall|Node\Expr\MethodCall|Node\Expr\StaticCall $node
+    ): Node\Expr {
+        if ($node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name) {
+            $raw = $node->name->toString();
+            if ($node->name->isFullyQualified()) {
+                $resolvedFn = $raw;
+            } elseif ($node->name->isRelative()) {
+                $resolvedFn = $this->currentNamespace !== '' ? $this->currentNamespace . '\\' . $raw : $raw;
+            } else {
+                $funcImports = $this->currentFile !== ''
+                    ? SpecialTypeResolver::getFunctionImportsFromFile($this->currentFile, $this->currentNamespace)
+                    : [];
+
+                if (isset($funcImports[$raw])) {
+                    $resolvedFn = $funcImports[$raw];
+                } elseif (str_contains($raw, '\\')) {
+                    [$first, $rest] = explode('\\', $raw, 2);
+                    $classImports = $this->currentFile !== ''
+                        ? SpecialTypeResolver::getUseImportsFromFile($this->currentFile, $this->currentNamespace)
+                        : [];
+                    $resolvedFn = isset($classImports[$first])
+                        ? $classImports[$first] . '\\' . $rest
+                        : ($this->currentNamespace !== '' ? $this->currentNamespace . '\\' . $raw : $raw);
+                } else {
+                    $resolvedFn = $this->currentNamespace !== '' ? $this->currentNamespace . '\\' . $raw : $raw;
+                }
+            }
+
+            return new Node\Scalar\String_($resolvedFn);
+        }
+
+        if ($node instanceof Node\Expr\StaticCall && $node->class instanceof Node\Name && $node->name instanceof Node\Identifier) {
+            return new Node\Expr\BinaryOp\Concat(
+                new Node\Expr\ClassConstFetch(clone $node->class, 'class'),
+                new Node\Scalar\String_('::' . $node->name->toString())
+            );
+        }
+
+        if (
+            $node instanceof Node\Expr\MethodCall
+            && $node->var instanceof Node\Expr\Variable
+            && $node->name instanceof Node\Identifier
+        ) {
+            return new Node\Expr\Ternary(
+                new Node\Expr\FuncCall(
+                    new Node\Name\FullyQualified('is_object'),
+                    [new Node\Arg(clone $node->var)]
+                ),
+                new Node\Expr\BinaryOp\Concat(
+                    new Node\Expr\ClassConstFetch(clone $node->var, 'class'),
+                    new Node\Scalar\String_('::' . $node->name->toString())
+                ),
+                new Node\Expr\ConstFetch(new Node\Name('null'))
+            );
+        }
+
+        return new Node\Expr\ConstFetch(new Node\Name('null'));
+    }
+
     private function handleAnnotatedTemplateBindCall(
         Node\Expr\FuncCall|Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall $node
     ): ?Node\Expr {
@@ -1404,6 +1464,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 new Node\Arg(new Node\Scalar\String_($this->currentNamespace)),
                 new Node\Arg($this->getCurrentCallerExpr()),
                 new Node\Arg($this->getCurrentThisExpr()),
+                new Node\Arg($this->buildTemplateBindTargetExpr($node)),
             ]
         );
 

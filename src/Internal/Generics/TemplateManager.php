@@ -523,7 +523,7 @@ final class TemplateManager
     /**
      * Stack storing pending explicit call-site @template-bind specifications.
      *
-     * @var list<array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, consumed: bool}>
+     * @var list<array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target: ?string, consumed: bool}>
      */
     private static array $pendingTemplateBinds = [];
 
@@ -1054,7 +1054,8 @@ final class TemplateManager
         string $file = '',
         string $namespace = '',
         ?string $caller = null,
-        ?object $callerThis = null
+        ?object $callerThis = null,
+        ?string $target = null
     ): void {
         self::$pendingTemplateBinds[] = [
             'typeArgsString' => $typeArgsString,
@@ -1062,6 +1063,7 @@ final class TemplateManager
             'namespace' => $namespace,
             'caller' => $caller,
             'callerThis' => $callerThis,
+            'target' => $target !== null && $target !== '' ? ltrim($target, '\\') : null,
             'consumed' => false,
         ];
         self::$hasPendingTemplateBinds = true;
@@ -1074,11 +1076,36 @@ final class TemplateManager
     }
 
     /**
-     * Consumes the top pending call-site `@template-bind` entry if not yet consumed.
+     * Pops the top pending bind and returns it if it was never consumed by an instrumented callee.
      *
-     * @return array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object}|null
+     * @return array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target: ?string}|null
      */
-    public static function consumePendingTemplateBind(): ?array
+    public static function popPendingTemplateBindAndReturnIfUnconsumed(): ?array
+    {
+        $popped = array_pop(self::$pendingTemplateBinds);
+        self::$hasPendingTemplateBinds = (self::$pendingTemplateBinds !== []);
+
+        if ($popped === null || $popped['consumed']) {
+            return null;
+        }
+
+        return [
+            'typeArgsString' => $popped['typeArgsString'],
+            'file' => $popped['file'],
+            'namespace' => $popped['namespace'],
+            'caller' => $popped['caller'],
+            'callerThis' => $popped['callerThis'],
+            'target' => $popped['target'],
+        ];
+    }
+
+    /**
+     * Consumes the top pending call-site `@template-bind` entry only if it matches the entering callee.
+     * Prevents inner calls (e.g. constructors inside a preloaded factory) from stealing an outer bind.
+     *
+     * @return array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target: ?string}|null
+     */
+    public static function consumePendingTemplateBindForTarget(string $effectiveFunction, string $rawFunction = ''): ?array
     {
         if (! self::$hasPendingTemplateBinds) {
             return null;
@@ -1089,9 +1116,49 @@ final class TemplateManager
             return null;
         }
 
+        $top = self::$pendingTemplateBinds[$lastIdx];
+        $target = $top['target'];
+
+        if ($target !== null) {
+            $eff = ltrim($effectiveFunction, '\\');
+            $raw = ltrim($rawFunction, '\\');
+            $matched = strcasecmp($eff, $target) === 0
+                || ($raw !== '' && strcasecmp($raw, $target) === 0);
+
+            if (! $matched && ! str_contains($target, '::') && ! \function_exists($target)) {
+                $slashPos = strrpos($target, '\\');
+                if ($slashPos !== false) {
+                    $globalFallback = substr($target, $slashPos + 1);
+                    $matched = strcasecmp($eff, $globalFallback) === 0
+                        || ($raw !== '' && strcasecmp($raw, $globalFallback) === 0);
+                }
+            }
+
+            if (
+                ! $matched
+                && str_contains($target, '::')
+                && (str_ends_with($eff, '::__call') || str_ends_with($eff, '::__callStatic'))
+            ) {
+                $targetClass = explode('::', $target, 2)[0];
+                $effClass = explode('::', $eff, 2)[0];
+                $matched = strcasecmp($targetClass, $effClass) === 0;
+            }
+
+            if (! $matched) {
+                return null;
+            }
+        }
+
         self::$pendingTemplateBinds[$lastIdx]['consumed'] = true;
 
-        return self::$pendingTemplateBinds[$lastIdx];
+        return [
+            'typeArgsString' => $top['typeArgsString'],
+            'file' => $top['file'],
+            'namespace' => $top['namespace'],
+            'caller' => $top['caller'],
+            'callerThis' => $top['callerThis'],
+            'target' => $top['target'],
+        ];
     }
 
     public static function lockCallTemplate(string $function, string $templateName): void
@@ -1108,7 +1175,7 @@ final class TemplateManager
      * Parses and resolves a call-site `@template-bind <...>` argument list in the caller's context.
      * Wildcard `*` entries are returned as `null`.
      *
-     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object} $pending
+     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target?: ?string} $pending
      *
      * @return list<?TypeNode>
      */
@@ -3624,7 +3691,7 @@ final class TemplateManager
                     && ! self::isExplicitlyBound($instance, $templateName)
                     && \in_array($existingTypeNode->name, ['int', 'string', 'float', 'bool'], true)
                     && self::checkVariance($expectedTypeNode, $existingTypeNode, GenericTypeNode::VARIANCE_COVARIANT)
-                    && self::verifyShallowCollectionRefinement($instance, $templateName, $existingTypeNode->name, $expectedTypeNode, $existingBindings)
+                    && self::verifyShallowCollectionRefinement($instance, $templateName, $existingTypeNode->name, $expectedTypeNode, $existingBindings, true)
                 ) {
                     $bindings = self::$instanceTemplateBindings[$instance] ?? [];
                     $bindings[$templateName] = $expectedTypeNode;
@@ -5528,7 +5595,8 @@ final class TemplateManager
         string $templateName,
         string $existingShallowName,
         TypeNode $expectedTypeNode,
-        array $existingBindings
+        array $existingBindings,
+        bool $isReturnContext = false
     ): bool {
         if ($existingShallowName === 'array') {
             if ($expectedTypeNode instanceof ArrayShapeNode && $expectedTypeNode->kind === ArrayShapeNode::KIND_LIST) {
@@ -5544,8 +5612,9 @@ final class TemplateManager
         }
 
         $expectedKey = (string) $expectedTypeNode;
+        $cacheExpectedKey = ($isReturnContext ? 'ret:' : '') . $expectedKey;
         self::$verifiedShallowRefinements ??= new WeakMap();
-        $cached = self::$verifiedShallowRefinements[$instance][$templateName][$expectedKey] ?? null;
+        $cached = self::$verifiedShallowRefinements[$instance][$templateName][$cacheExpectedKey] ?? null;
         if ($cached !== null) {
             return $cached;
         }
@@ -5606,7 +5675,7 @@ final class TemplateManager
             } catch (\Throwable) {
                 /** @var array<string, array<string, bool>> $instMap */
                 $instMap = self::$verifiedShallowRefinements[$instance] ?? [];
-                $instMap[$templateName][$expectedKey] = false;
+                $instMap[$templateName][$cacheExpectedKey] = false;
                 self::$verifiedShallowRefinements[$instance] = $instMap;
 
                 return false;
@@ -5614,12 +5683,12 @@ final class TemplateManager
 
             $checkedAny = true;
             $substitutedType = TemplateSubstitutor::substitute($entry['type'], $testBindings, $classTemplates);
-            $err = $registry->validate($val, $substitutedType, '');
+            $err = $registry->validate($val, $substitutedType, $isReturnContext ? 'Return value' : '');
 
             if ($err !== null) {
                 /** @var array<string, array<string, bool>> $instMap */
                 $instMap = self::$verifiedShallowRefinements[$instance] ?? [];
-                $instMap[$templateName][$expectedKey] = false;
+                $instMap[$templateName][$cacheExpectedKey] = false;
                 self::$verifiedShallowRefinements[$instance] = $instMap;
 
                 return false;
@@ -5632,7 +5701,7 @@ final class TemplateManager
 
         /** @var array<string, array<string, bool>> $instMap */
         $instMap = self::$verifiedShallowRefinements[$instance] ?? [];
-        $instMap[$templateName][$expectedKey] = true;
+        $instMap[$templateName][$cacheExpectedKey] = true;
         self::$verifiedShallowRefinements[$instance] = $instMap;
 
         return true;
