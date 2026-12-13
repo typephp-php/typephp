@@ -1354,7 +1354,15 @@ final class RuntimeTypeChecker
                 return $value;
             }
 
-            return ViolationCollector::handle($res, 'variable', $value, $file, null, $caller, '$' . $varName);
+            return ViolationCollector::handle(
+                $res,
+                'variable',
+                $value,
+                $file,
+                null,
+                $caller,
+                $varName === '@new' ? 'new' : '$' . $varName
+            );
         }
 
         return $res;

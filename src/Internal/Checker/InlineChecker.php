@@ -324,7 +324,11 @@ final class InlineChecker
                 return $value;
             }
 
-            $context = ($varName === 'return') ? 'Return value' : "Variable \$$varName";
+            $context = match ($varName) {
+                'return' => 'Return value',
+                '@new' => 'Object instantiation',
+                default => "Variable \$$varName",
+            };
 
             $isObjectGeneric = false;
             if ($typeNode instanceof GenericTypeNode) {
