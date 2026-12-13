@@ -2,8 +2,10 @@
 
 declare(strict_types=1);
 
+use PHPStan\PhpDocParser\Ast\PhpDoc\GenericTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\MethodTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\PhpDocNode;
+use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Lexer\Lexer;
 use PHPStan\PhpDocParser\Parser\PhpDocParser;
@@ -16,31 +18,37 @@ use TypePHP\Tests\Fixtures\Shopware\Metric\Type as MetricTypeEnum;
 use TypePHP\Tests\Fixtures\Types\NestedAliasChainedB;
 use TypePHP\Tests\Fixtures\Types\NestedAliasService;
 use TypePHP\Tests\Fixtures\Types\UserApi;
-use PHPStan\PhpDocParser\Ast\PhpDoc\GenericTagValueNode;
-use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 
 /**
  * @phpstan-type ExtractorFnPayload array{id: positive-int, name: non-empty-string}
  * @phpstan-type ExtractorGenericPair<T, U = T> array{0: T, 1: U}
  */
-function typephpTestExtractorAliasSourceFunc(): void {}
+function typephpTestExtractorAliasSourceFunc(): void
+{
+}
 
 /**
  * @phpstan-import-type CyclicB from function typephpTestExtractorCyclicFuncB as CyclicA
  */
-function typephpTestExtractorCyclicFuncA(): void {}
+function typephpTestExtractorCyclicFuncA(): void
+{
+}
 
 /**
  * @phpstan-import-type CyclicA from function typephpTestExtractorCyclicFuncA as CyclicB
  */
-function typephpTestExtractorCyclicFuncB(): void {}
+function typephpTestExtractorCyclicFuncB(): void
+{
+}
 
 class TypePHPTestExtractorMethodAliasParent
 {
     /**
      * @phpstan-type ParentMethodShape array{code: positive-int}
      */
-    public function inheritedSource(): void {}
+    public function inheritedSource(): void
+    {
+    }
 }
 
 /**
@@ -51,13 +59,17 @@ class TypePHPTestExtractorMethodAliasSource extends TypePHPTestExtractorMethodAl
     /**
      * @phpstan-type MethodItem array{id: ClassScopedBaseId, sku: non-empty-string}
      */
-    public function sourceMethod(): void {}
+    public function sourceMethod(): void
+    {
+    }
 
     /**
      * @phpstan-import-type MethodItem from self::sourceMethod as SelfImportedItem
      * @phpstan-import-type ParentMethodShape from parent::inheritedSource as ParentImportedShape
      */
-    public function consumerMethod(): void {}
+    public function consumerMethod(): void
+    {
+    }
 }
 
 describe('DocblockExtractor Unit Tests', function () {
@@ -820,7 +832,8 @@ DOC;
  */
 DOC;
             expect(DocblockExtractor::extractTemplateBindFromDoc($psalmOverStandard))
-                ->toBe('non-empty-string');
+                ->toBe('non-empty-string')
+            ;
 
             $phpstanOverAll = <<<'DOC'
 /**
@@ -830,7 +843,8 @@ DOC;
  */
 DOC;
             expect(DocblockExtractor::extractTemplateBindFromDoc($phpstanOverAll))
-                ->toBe('positive-int');
+                ->toBe('positive-int')
+            ;
         });
 
         test('normalizes multiline @template-bind tags where the angle-bracket type list starts on the next line', function () {
@@ -841,7 +855,8 @@ DOC;
  */
 DOC;
             expect(DocblockExtractor::extractTemplateBindFromDoc($nextLineDoc))
-                ->toBe('positive-int');
+                ->toBe('positive-int')
+            ;
 
             $multilineShapeDoc = <<<'DOC'
 /**
@@ -856,7 +871,8 @@ DOC;
  */
 DOC;
             expect(DocblockExtractor::extractTemplateBindFromDoc($multilineShapeDoc))
-                ->toBe('array{id: positive-int, name: non-empty-string}, (int | string)');
+                ->toBe('array{id: positive-int, name: non-empty-string}, (int | string)')
+            ;
         });
 
         test('splits @template-bind combined with other tags on a single-line docblock', function () {
@@ -883,12 +899,14 @@ DOC;
             $normalizedDoc = '/** @template-bind <stdClass{id: positive-int}, Closure(int)> user payload */';
 
             expect(DocblockExtractor::extractTemplateBindFromDoc($normalizedDoc))
-                ->toBe('(stdClass & object{id: positive-int}), Closure(int): mixed');
+                ->toBe('(stdClass & object{id: positive-int}), Closure(int): mixed')
+            ;
 
             $quotedOpsDoc = "/** @template-bind <array{op: 'a>b', cmp: 'x<=y'}> */";
 
             expect(DocblockExtractor::extractTemplateBindFromDoc($quotedOpsDoc))
-                ->toBe("array{op: 'a>b', cmp: 'x<=y'}");
+                ->toBe("array{op: 'a>b', cmp: 'x<=y'}")
+            ;
         });
 
         test('parseTemplateBindArgs distinguishes * wildcards from explicit mixed', function () {
@@ -903,7 +921,8 @@ DOC;
             ;
 
             expect(DocblockExtractor::extractTemplateBindFromDoc('/** @template-bind <*, mixed, positive-int> */'))
-                ->toBe('*, mixed, positive-int');
+                ->toBe('*, mixed, positive-int')
+            ;
         });
 
         test('returns null on absent, prose-only, empty, or unclosed @template-bind tags', function () {

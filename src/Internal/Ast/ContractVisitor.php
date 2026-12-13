@@ -359,20 +359,19 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         if ($node instanceof Node\Arg || $node instanceof Node\ArrayItem) {
             $wrapperDoc = $node->getDocComment();
-            if ($wrapperDoc !== null) {
-                if (str_contains($wrapperDoc->getText(), '@var')) {
-                    $this->attachStandaloneNewVarDoc($node->value, $wrapperDoc);
-                }
-                if (str_contains($wrapperDoc->getText(), 'template-bind')) {
-                    $this->attachTemplateBindDoc($node->value, $wrapperDoc);
-                }
+            if ($wrapperDoc !== null && str_contains($wrapperDoc->getText(), '@var')) {
+                $this->attachStandaloneNewVarDoc($node->value, $wrapperDoc);
+            }
+            $bindComment = self::findTemplateBindComment($node);
+            if ($bindComment !== null) {
+                $this->attachTemplateBindDoc($node->value, $bindComment);
             }
         }
 
         if ($node instanceof Node\MatchArm) {
-            $armDoc = $node->getDocComment();
-            if ($armDoc !== null && str_contains($armDoc->getText(), 'template-bind')) {
-                $this->attachTemplateBindDoc($node->body, $armDoc);
+            $armComment = self::findTemplateBindComment($node);
+            if ($armComment !== null) {
+                $this->attachTemplateBindDoc($node->body, $armComment);
             }
         }
 
@@ -1248,7 +1247,25 @@ final class ContractVisitor extends NodeVisitorAbstract
         );
     }
 
-    private function attachTemplateBindDoc(Node\Expr $expr, \PhpParser\Comment\Doc $doc): void
+    private static function findTemplateBindComment(Node $node): ?\PhpParser\Comment
+    {
+        $doc = $node->getDocComment();
+        if ($doc !== null && str_contains($doc->getText(), 'template-bind')) {
+            return $doc;
+        }
+
+        $comments = $node->getComments();
+        for ($i = \count($comments) - 1; $i >= 0; $i--) {
+            $text = $comments[$i]->getText();
+            if (str_starts_with($text, '/**') && str_contains($text, 'template-bind')) {
+                return $comments[$i];
+            }
+        }
+
+        return null;
+    }
+
+    private function attachTemplateBindDoc(Node\Expr $expr, \PhpParser\Comment $doc): void
     {
         $target = match (true) {
             $expr instanceof Node\Expr\Assign,
@@ -1280,9 +1297,16 @@ final class ContractVisitor extends NodeVisitorAbstract
             return null;
         }
 
-        $directDoc = $node->getDocComment();
-        $attrDoc = $node->getAttribute('typephp_template_bind_doc');
-        $activeDoc = $directDoc ?? ($attrDoc instanceof \PhpParser\Comment\Doc ? $attrDoc : null);
+        $directComment = self::findTemplateBindComment($node);
+        $nameComment = ($directComment === null && (
+            $node instanceof Node\Expr\MethodCall
+            || $node instanceof Node\Expr\NullsafeMethodCall
+            || $node instanceof Node\Expr\StaticCall
+        ))
+            ? self::findTemplateBindComment($node->name)
+            : null;
+        $attrComment = $node->getAttribute('typephp_template_bind_doc');
+        $activeDoc = $directComment ?? $nameComment ?? ($attrComment instanceof \PhpParser\Comment ? $attrComment : null);
 
         if ($activeDoc === null || ! str_contains($activeDoc->getText(), 'template-bind')) {
             return null;
@@ -1301,7 +1325,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         $typeArgsString = $this->expandClosureOnlyAliasesInTemplateBind($typeArgsString);
         $node->setAttribute('typephp_template_bind_handled', true);
 
-        $comments = $node->getComments();
+        $comments = $directComment !== null ? $node->getComments() : [];
         if ($comments !== []) {
             $node->setAttribute('comments', []);
         }
@@ -3419,13 +3443,14 @@ final class ContractVisitor extends NodeVisitorAbstract
             return;
         }
 
+        $bindComment = self::findTemplateBindComment($node);
+        if ($bindComment !== null) {
+            $this->attachTemplateBindDoc($node->expr, $bindComment);
+        }
+
         $doc = $node->getDocComment();
         if ($doc === null) {
             return;
-        }
-
-        if (str_contains($doc->getText(), 'template-bind')) {
-            $this->attachTemplateBindDoc($node->expr, $doc);
         }
 
         if (
@@ -3511,8 +3536,9 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
-        if ($doc !== null && str_contains($doc->getText(), 'template-bind')) {
-            $this->attachTemplateBindDoc($node->expr, $doc);
+        $bindComment = self::findTemplateBindComment($node);
+        if ($bindComment !== null) {
+            $this->attachTemplateBindDoc($node->expr, $bindComment);
         }
 
         if (

@@ -583,7 +583,9 @@ final class DocblockExtractor
         }
 
         try {
-            $phpDocNode = self::parseDocString($doc);
+            $normalizedDoc = preg_replace('/^\/\*\*(?=\S)/', '/** ', ltrim($doc)) ?? $doc;
+            $normalizedDoc = preg_replace('/(?<=\S)\*\/$/', ' */', rtrim($normalizedDoc)) ?? $normalizedDoc;
+            $phpDocNode = self::parseDocString($normalizedDoc);
             $tagValue = self::getTemplateBindTag($phpDocNode);
             if ($tagValue === null) {
                 return null;

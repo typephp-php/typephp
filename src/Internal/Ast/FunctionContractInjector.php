@@ -196,6 +196,7 @@ final class FunctionContractInjector
         $hasParam = ($isMagicGet || $isMagicCall)
             || ($isDirectUnitTest && $isClassMethod)
             || $hasMethodTemplates
+            || ($isClassMethod && $node->isStatic() && $hasClassTemplates)
             || ($paramCount > 0 && (
                 $hasParamOutDoc
                 || ($returnTypeNode !== null && ConditionalChecker::containsConditional($returnTypeNode))

@@ -509,16 +509,24 @@ final class ParamChecker
         }
 
         $templateList = array_values($targetTemplates);
+        /** @var array<string, TypeNode> $appliedBindings */
+        $appliedBindings = [];
         /** @var list<array{0: TemplateTagValueNode, 1: TypeNode}> $toCheckBounds */
         $toCheckBounds = [];
 
         foreach ($templateList as $idx => $templateTag) {
-            if (! \array_key_exists($idx, $explicitArgs)) {
-                break;
-            }
-
-            $argNode = $explicitArgs[$idx];
-            if ($argNode === null) {
+            if (\array_key_exists($idx, $explicitArgs)) {
+                $argNode = $explicitArgs[$idx];
+                if ($argNode === null) {
+                    continue; // Explicit wildcard `*` — allow normal inference
+                }
+            } elseif ($templateTag->default !== null && ! TemplateManager::isUnspecializedDefault($templateTag)) {
+                $argNode = $templateTag->default;
+                if ($appliedBindings !== []) {
+                    $argNode = TemplateSubstitutor::substitute($argNode, $appliedBindings);
+                }
+                $argNode = SpecialTypeResolver::resolve($argNode, $effectiveFunction, $thisObj);
+            } else {
                 continue;
             }
 
@@ -530,6 +538,7 @@ final class ParamChecker
             $tName = $templateTag->name;
             TemplateManager::bindTemplate($effectiveFunction, null, $tName, $argNode);
             TemplateManager::lockCallTemplate($effectiveFunction, $tName);
+            $appliedBindings[$tName] = $argNode;
 
             if ($templateTag->bound !== null) {
                 $toCheckBounds[] = [$templateTag, $argNode];

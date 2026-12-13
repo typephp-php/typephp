@@ -158,6 +158,7 @@ function fixtureBindIgnoredCaller(): void
 
 /**
  * @template T
+ *
  * @param T $target
  * @param T $replacement
  */
@@ -168,7 +169,9 @@ function fixtureBindSwapInPlace(mixed &$target, mixed $replacement): void
 
 /**
  * @template T of FixtureBindAnimal
+ *
  * @param class-string<T> $className
+ *
  * @return T
  */
 function fixtureBindInstantiate(string $className): FixtureBindAnimal
@@ -179,8 +182,10 @@ function fixtureBindInstantiate(string $className): FixtureBindAnimal
 /**
  * @template T of FixtureBindAnimal
  * @template U of T
+ *
  * @param T $base
  * @param U $sub
+ *
  * @return array{0: T, 1: U}
  */
 function fixtureBindHierarchyPair(FixtureBindAnimal $base, FixtureBindAnimal $sub): array
@@ -190,6 +195,7 @@ function fixtureBindHierarchyPair(FixtureBindAnimal $base, FixtureBindAnimal $su
 
 /**
  * @template T of FixtureBindAnimal
+ *
  * @return T
  */
 function fixtureBindRecursiveReturnAnimal(bool $recurse, FixtureBindAnimal $toReturn): FixtureBindAnimal
@@ -209,7 +215,9 @@ function fixtureBindThrowRuntime(): never
 
 /**
  * @template T
+ *
  * @param T $val
+ *
  * @return T
  */
 function fixtureBindThrowsInBody(mixed $val): mixed
@@ -548,6 +556,7 @@ describe('Explicit Call-Site Generic Binding (@template-bind <...>)', function (
 
         /**
          * @template T
+         *
          * @return T
          */
         $zeroParamClosure = static fn (): mixed => 42;
@@ -630,6 +639,7 @@ describe('Explicit Call-Site Generic Binding (@template-bind <...>)', function (
     test('supports combined @var + @template-bind, prefixed tag priority, and report mode', function () {
         /**
          * @var list<positive-int> $combined
+         *
          * @template-bind <positive-int>
          */
         $combined = fixtureBindAdd(1, 2, 3);
@@ -638,7 +648,9 @@ describe('Explicit Call-Site Generic Binding (@template-bind <...>)', function (
         expect(function () {
             /**
              * @template-bind <int>
+             *
              * @psalm-template-bind <string>
+             *
              * @phpstan-template-bind <positive-int>
              */
             fixtureBindAdd(0);
