@@ -484,14 +484,14 @@ describe('Explicit Call-Site Generic Binding (@template-bind <...>)', function (
 
         // Unannotated call first, then @template-bind call, then unannotated call again
         $untypedFirst = FixtureBindBox::emptyTyped();
-        expect(TypePHP::getGenericType($untypedFirst))->toBeNull();
+        expect(TypePHP::getGenericType($untypedFirst))->toBe('mixed');
 
         /** @template-bind <positive-int> */
         $typedSecond = FixtureBindBox::emptyTyped();
         expect(TypePHP::getGenericType($typedSecond))->toBe('positive-int');
 
         $untypedThird = FixtureBindBox::emptyTyped();
-        expect(TypePHP::getGenericType($untypedThird))->toBeNull();
+        expect(TypePHP::getGenericType($untypedThird))->toBe('mixed');
     });
 
     test('supports by-reference arguments, named arguments, nullsafe calls, match arms, and zero-param generic closures', function () {
