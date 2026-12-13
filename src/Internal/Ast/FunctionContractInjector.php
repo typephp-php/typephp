@@ -195,12 +195,12 @@ final class FunctionContractInjector
         $isDirectUnitTest = ($classContext === null);
         $hasParam = ($isMagicGet || $isMagicCall)
             || ($isDirectUnitTest && $isClassMethod)
+            || $hasMethodTemplates
             || ($paramCount > 0 && (
                 $hasParamOutDoc
                 || ($returnTypeNode !== null && ConditionalChecker::containsConditional($returnTypeNode))
                 || ($selfOutType !== null && ConditionalChecker::containsConditional($selfOutType))
                 || ($isClassMethod && $hasInheritance && ! $isPrivate)
-                || $hasMethodTemplates
                 || $node->attrGroups !== []
                 || self::hasParamDocContracts($resolvedParamTypes)
                 || ($isConstructor && $hasPropertyWithDoc)

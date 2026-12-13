@@ -15,6 +15,8 @@ use PHPStan\PhpDocParser\Ast\PhpDoc\TemplateTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasImportTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\TypeAliasTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\VarTagValueNode;
+use PHPStan\PhpDocParser\Ast\Type\GenericTypeNode;
+use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\InvalidTypeNode;
 use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Lexer\Lexer;
@@ -554,6 +556,161 @@ final class DocblockExtractor
     }
 
     /**
+     * Extracts the `@template-bind` tag value with priority:
+     * `@phpstan-template-bind` > `@psalm-template-bind` > `@template-bind`.
+     */
+    public static function getTemplateBindTag(PhpDocNode $node): ?GenericTagValueNode
+    {
+        foreach (['@phpstan-template-bind', '@psalm-template-bind', '@template-bind'] as $tagName) {
+            foreach ($node->getTagsByName($tagName) as $tag) {
+                if ($tag->value instanceof GenericTagValueNode) {
+                    return $tag->value;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Extracts and validates the single-line type argument list from a docblock's `@template-bind <...>` tag,
+     * preserving `*` wildcards and ignoring trailing descriptions.
+     */
+    public static function extractTemplateBindFromDoc(string $doc): ?string
+    {
+        if (! str_contains($doc, 'template-bind')) {
+            return null;
+        }
+
+        try {
+            $phpDocNode = self::parseDocString($doc);
+            $tagValue = self::getTemplateBindTag($phpDocNode);
+            if ($tagValue === null) {
+                return null;
+            }
+
+            $inner = self::extractAngleBracketContent($tagValue->value);
+            if ($inner === null) {
+                return null;
+            }
+
+            $parsed = self::parseTemplateBindArgs($inner);
+            if ($parsed === []) {
+                return null;
+            }
+
+            $parts = [];
+            foreach ($parsed as $typeNode) {
+                $parts[] = $typeNode === null
+                    ? '*'
+                    : (preg_replace('/[\r\n]+/', ' ', (string) $typeNode) ?? (string) $typeNode);
+            }
+
+            return implode(', ', $parts);
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return null;
+        }
+    }
+
+    /**
+     * Parses a comma-separated `@template-bind` type argument list into TypeNodes,
+     * representing `*` wildcards as `null` via `GenericTypeNode::VARIANCE_BIVARIANT`.
+     *
+     * @return list<?TypeNode>
+     */
+    public static function parseTemplateBindArgs(string $typeArgsString): array
+    {
+        $normalized = DocblockNormalizer::normalize('__TypePHPTemplateBind<' . $typeArgsString . '>');
+        [$typeParser, $lexer] = self::getTypeParserComponents();
+        $tokens = new TokenIterator($lexer->tokenize($normalized));
+        $parsed = $typeParser->parse($tokens);
+
+        if (! ($parsed instanceof GenericTypeNode)) {
+            return [];
+        }
+
+        $args = [];
+        foreach ($parsed->genericTypes as $idx => $typeNode) {
+            $variance = $parsed->variances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
+            if (
+                $variance === GenericTypeNode::VARIANCE_BIVARIANT
+                || ($typeNode instanceof IdentifierTypeNode && $typeNode->name === '*')
+            ) {
+                $args[] = null;
+            } else {
+                $args[] = $typeNode;
+            }
+        }
+
+        return $args;
+    }
+
+    /**
+     * Extracts the balanced content inside leading `<...>` from a GenericTagValueNode value,
+     * stripping any trailing description text after the closing `>`.
+     */
+    private static function extractAngleBracketContent(string $value): ?string
+    {
+        $trimmed = ltrim($value);
+        if ($trimmed === '' || $trimmed[0] !== '<') {
+            return null;
+        }
+
+        $len = \strlen($trimmed);
+        $depth = 0;
+        $inQuote = null;
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $trimmed[$i];
+
+            if ($inQuote !== null) {
+                if ($ch === '\\' && $i + 1 < $len) {
+                    $i++;
+
+                    continue;
+                }
+                if ($ch === $inQuote) {
+                    $inQuote = null;
+                }
+
+                continue;
+            }
+
+            if ($ch === '\'' || $ch === '"') {
+                $inQuote = $ch;
+
+                continue;
+            }
+
+            if ($ch === '<') {
+                if ($i + 1 < $len && $trimmed[$i + 1] === '=') {
+                    $i++;
+
+                    continue;
+                }
+                $depth++;
+            } elseif ($ch === '>') {
+                $prev = $i > 0 ? $trimmed[$i - 1] : '';
+                if ($prev === '=' || $prev === '-') {
+                    continue;
+                }
+                $depth--;
+                if ($depth === 0) {
+                    $inner = substr($trimmed, 1, $i - 1);
+                    $inner = preg_replace('/\r?\n[ \t]*\*(?!\/)[ \t]?/', ' ', $inner) ?? $inner;
+                    $inner = trim($inner);
+
+                    return $inner !== '' ? $inner : null;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Extracts local and imported type aliases (@phpstan-type/@psalm-type and @phpstan-import-type/@psalm-import-type) from a PHPDoc node.
      * Supports both plain aliases (TypeNode) and generic aliases (GenericTypeAlias).
      * Prioritizes @phpstan-* > @psalm-* within the same docblock, and child class overrides over parent classes across inheritance.
@@ -731,10 +888,10 @@ final class DocblockExtractor
 
             $substituted = DocblockParser::substituteAliases($entry, $aliases, [$name => true], $ref);
             if (
-                $substituted instanceof \PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode
+                $substituted instanceof IdentifierTypeNode
                 && $substituted->getAttribute('typephp_recursive_alias_name') !== null
             ) {
-                $substituted = new \PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode('mixed');
+                $substituted = new IdentifierTypeNode('mixed');
             }
             $aliases[$name] = $substituted;
         }

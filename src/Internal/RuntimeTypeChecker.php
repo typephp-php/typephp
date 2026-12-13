@@ -35,6 +35,7 @@ use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Generics\PendingGenericScope;
+use TypePHP\Internal\Generics\PendingTemplateBindScope;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Reporting\ViolationCollector;
 use TypePHP\Internal\Resolver\CallerBoundaryResolver;
@@ -1125,6 +1126,43 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * Pushes a pending call-site `@template-bind` specification and returns an RAII guard.
+     */
+    public static function beginPendingTemplateBind(
+        string $typeArgsString,
+        string $file = '',
+        string $namespace = '',
+        ?string $caller = null,
+        mixed $callerThis = null
+    ): ?PendingTemplateBindScope {
+        if (! self::$isEnabled) {
+            return null;
+        }
+
+        TemplateManager::pushPendingTemplateBind(
+            $typeArgsString,
+            $file,
+            $namespace,
+            ($caller !== null && $caller !== '') ? $caller : null,
+            \is_object($callerThis) ? $callerThis : null
+        );
+
+        return new PendingTemplateBindScope();
+    }
+
+    /**
+     * Releases a pending call-site `@template-bind` RAII guard and passes through the call result.
+     */
+    public static function finishPendingTemplateBind(?PendingTemplateBindScope $scope, mixed $result): mixed
+    {
+        if ($scope !== null) {
+            $scope->release();
+        }
+
+        return $result;
+    }
+
+    /**
      * Evaluates static property read validation dynamically with O(1) value-snapshot 2D caching.
      */
     public static function checkStaticProperty(
@@ -1413,535 +1451,544 @@ final class RuntimeTypeChecker
             return null;
         }
 
-        $ctorPlan = self::$simpleCtorTemplatePlanCache[$function] ?? null;
-        if (
-            $ctorPlan !== null
-            && $ctorPlan !== false
-            && \is_object($thisOrClass)
-            && $thisOrClass::class === $ctorPlan['class']
-            && ! TemplateManager::$hasPendingInstantiations
-            && (TemplateManager::$instanceTemplateBindings === null || ! isset(TemplateManager::$instanceTemplateBindings[$thisOrClass]))
-        ) {
-            $items = $ctorPlan['items'];
-            $itemCount = \count($items);
+        $pendingBind = TemplateManager::$hasPendingTemplateBinds
+            ? TemplateManager::consumePendingTemplateBind()
+            : null;
 
-            if ($itemCount === 2) {
-                $i0 = $items[0];
-                $i1 = $items[1];
-                $p0 = $i0[0];
-                $p1 = $i1[0];
-                if ((isset($vars[$p0]) || \array_key_exists($p0, $vars)) && (isset($vars[$p1]) || \array_key_exists($p1, $vars))) {
-                    $v0 = $vars[$p0];
-                    $v1 = $vars[$p1];
-                    $m0 = $i0[2];
-                    $m1 = $i1[2];
-                    $ok0 = $m0 === 0
-                        || (\is_string($v0) && ($m0 & 2) !== 0)
-                        || (\is_int($v0) && ($m0 & 9) !== 0)
-                        || (\is_object($v0) && ($m0 & 16) !== 0)
-                        || (\is_bool($v0) && ($m0 & 4) !== 0)
-                        || (\is_float($v0) && ($m0 & 8) !== 0)
-                        || ($v0 === null && ($m0 & 32) !== 0)
-                        || (\is_array($v0) && ($m0 & 64) !== 0);
-                    $ok1 = $ok0 && (
-                        $m1 === 0
-                        || (\is_string($v1) && ($m1 & 2) !== 0)
-                        || (\is_int($v1) && ($m1 & 9) !== 0)
-                        || (\is_object($v1) && ($m1 & 16) !== 0)
-                        || (\is_bool($v1) && ($m1 & 4) !== 0)
-                        || (\is_float($v1) && ($m1 & 8) !== 0)
-                        || ($v1 === null && ($m1 & 32) !== 0)
-                        || (\is_array($v1) && ($m1 & 64) !== 0)
-                    );
+        if ($pendingBind === null) {
+            $ctorPlan = self::$simpleCtorTemplatePlanCache[$function] ?? null;
+            if (
+                $ctorPlan !== null
+                && $ctorPlan !== false
+                && \is_object($thisOrClass)
+                && $thisOrClass::class === $ctorPlan['class']
+                && ! TemplateManager::$hasPendingInstantiations
+                && (TemplateManager::$instanceTemplateBindings === null || ! isset(TemplateManager::$instanceTemplateBindings[$thisOrClass]))
+            ) {
+                $items = $ctorPlan['items'];
+                $itemCount = \count($items);
 
-                    if ($ok1) {
-                        $k0Bit = \is_int($v0) ? 0 : (\is_string($v0) ? 1 : -1);
-                        $k1Bit = \is_string($v1) ? 0 : (\is_int($v1) ? 2 : -1);
+                if ($itemCount === 2) {
+                    $i0 = $items[0];
+                    $i1 = $items[1];
+                    $p0 = $i0[0];
+                    $p1 = $i1[0];
+                    if ((isset($vars[$p0]) || \array_key_exists($p0, $vars)) && (isset($vars[$p1]) || \array_key_exists($p1, $vars))) {
+                        $v0 = $vars[$p0];
+                        $v1 = $vars[$p1];
+                        $m0 = $i0[2];
+                        $m1 = $i1[2];
+                        $ok0 = $m0 === 0
+                            || (\is_string($v0) && ($m0 & 2) !== 0)
+                            || (\is_int($v0) && ($m0 & 9) !== 0)
+                            || (\is_object($v0) && ($m0 & 16) !== 0)
+                            || (\is_bool($v0) && ($m0 & 4) !== 0)
+                            || (\is_float($v0) && ($m0 & 8) !== 0)
+                            || ($v0 === null && ($m0 & 32) !== 0)
+                            || (\is_array($v0) && ($m0 & 64) !== 0);
+                        $ok1 = $ok0 && (
+                            $m1 === 0
+                            || (\is_string($v1) && ($m1 & 2) !== 0)
+                            || (\is_int($v1) && ($m1 & 9) !== 0)
+                            || (\is_object($v1) && ($m1 & 16) !== 0)
+                            || (\is_bool($v1) && ($m1 & 4) !== 0)
+                            || (\is_float($v1) && ($m1 & 8) !== 0)
+                            || ($v1 === null && ($m1 & 32) !== 0)
+                            || (\is_array($v1) && ($m1 & 64) !== 0)
+                        );
 
-                        if ($k0Bit >= 0 && $k1Bit >= 0) {
-                            $pairKey = $k0Bit | $k1Bit;
-                            $bindings = self::$ctorBindingsPool[$function][$pairKey] ??= [
-                                $i0[1] => $k0Bit === 0
-                                    ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int'))
-                                    : (TemplateManager::$stringNode ??= new IdentifierTypeNode('string')),
-                                $i1[1] => $k1Bit === 0
-                                    ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
-                                    : (TemplateManager::$intNode ??= new IdentifierTypeNode('int')),
-                            ];
+                        if ($ok1) {
+                            $k0Bit = \is_int($v0) ? 0 : (\is_string($v0) ? 1 : -1);
+                            $k1Bit = \is_string($v1) ? 0 : (\is_int($v1) ? 2 : -1);
+
+                            if ($k0Bit >= 0 && $k1Bit >= 0) {
+                                $pairKey = $k0Bit | $k1Bit;
+                                $bindings = self::$ctorBindingsPool[$function][$pairKey] ??= [
+                                    $i0[1] => $k0Bit === 0
+                                        ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int'))
+                                        : (TemplateManager::$stringNode ??= new IdentifierTypeNode('string')),
+                                    $i1[1] => $k1Bit === 0
+                                        ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
+                                        : (TemplateManager::$intNode ??= new IdentifierTypeNode('int')),
+                                ];
+                            } else {
+                                $bindings = [
+                                    $i0[1] => \is_string($v0) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
+                                        : (\is_int($v0) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v0)),
+                                    $i1[1] => \is_string($v1) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
+                                        : (\is_int($v1) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v1)),
+                                ];
+                            }
+
+                            TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
+                            TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
+
+                            return null;
+                        }
+                    }
+                } else {
+                    $bindings = [];
+                    $fastValid = true;
+
+                    foreach ($items as $item) {
+                        $paramName = $item[0];
+                        if (isset($vars[$paramName])) {
+                            $val = $vars[$paramName];
+                        } elseif (\array_key_exists($paramName, $vars)) {
+                            $val = null;
                         } else {
-                            $bindings = [
-                                $i0[1] => \is_string($v0) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
-                                    : (\is_int($v0) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v0)),
-                                $i1[1] => \is_string($v1) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
-                                    : (\is_int($v1) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v1)),
-                            ];
+                            $fastValid = false;
+
+                            break;
                         }
 
+                        $mask = $item[2];
+                        if ($mask !== 0) {
+                            $ok = (
+                                (\is_string($val) && ($mask & 2) !== 0)
+                                || (\is_int($val) && ($mask & 9) !== 0)
+                                || (\is_object($val) && ($mask & 16) !== 0)
+                                || (\is_bool($val) && ($mask & 4) !== 0)
+                                || (\is_float($val) && ($mask & 8) !== 0)
+                                || ($val === null && ($mask & 32) !== 0)
+                                || (\is_array($val) && ($mask & 64) !== 0)
+                            );
+                            if (! $ok) {
+                                $fastValid = false;
+
+                                break;
+                            }
+                        }
+
+                        $tName = $item[1];
+                        if (\is_string($val)) {
+                            $bindings[$tName] = TemplateManager::$stringNode ??= new IdentifierTypeNode('string');
+                        } elseif (\is_int($val)) {
+                            $bindings[$tName] = TemplateManager::$intNode ??= new IdentifierTypeNode('int');
+                        } else {
+                            $bindings[$tName] = TemplateManager::inferTypeFromValue($val);
+                        }
+                    }
+
+                    if ($fastValid) {
                         TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
                         TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
 
                         return null;
                     }
                 }
-            } else {
-                $bindings = [];
-                $fastValid = true;
-
-                foreach ($items as $item) {
-                    $paramName = $item[0];
-                    if (isset($vars[$paramName])) {
-                        $val = $vars[$paramName];
-                    } elseif (\array_key_exists($paramName, $vars)) {
-                        $val = null;
-                    } else {
-                        $fastValid = false;
-
-                        break;
-                    }
-
-                    $mask = $item[2];
-                    if ($mask !== 0) {
-                        $ok = (
-                            (\is_string($val) && ($mask & 2) !== 0)
-                            || (\is_int($val) && ($mask & 9) !== 0)
-                            || (\is_object($val) && ($mask & 16) !== 0)
-                            || (\is_bool($val) && ($mask & 4) !== 0)
-                            || (\is_float($val) && ($mask & 8) !== 0)
-                            || ($val === null && ($mask & 32) !== 0)
-                            || (\is_array($val) && ($mask & 64) !== 0)
-                        );
-                        if (! $ok) {
-                            $fastValid = false;
-
-                            break;
-                        }
-                    }
-
-                    $tName = $item[1];
-                    if (\is_string($val)) {
-                        $bindings[$tName] = TemplateManager::$stringNode ??= new IdentifierTypeNode('string');
-                    } elseif (\is_int($val)) {
-                        $bindings[$tName] = TemplateManager::$intNode ??= new IdentifierTypeNode('int');
-                    } else {
-                        $bindings[$tName] = TemplateManager::inferTypeFromValue($val);
-                    }
-                }
-
-                if ($fastValid) {
-                    TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
-                    TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
-
-                    return null;
-                }
             }
-        }
 
-        $ctorIterPlan = self::$simpleCtorIterablePlanCache[$function] ?? null;
-        if (
-            $ctorIterPlan !== null
-            && $ctorIterPlan !== false
-            && \is_object($thisOrClass)
-            && $thisOrClass::class === $ctorIterPlan['class']
-            && ! TemplateManager::$hasPendingInstantiations
-            && (TemplateManager::$instanceTemplateBindings === null || ! isset(TemplateManager::$instanceTemplateBindings[$thisOrClass]))
-        ) {
-            $pName = $ctorIterPlan['paramName'];
-            if (isset($vars[$pName]) && \is_array($vars[$pName]) && $vars[$pName] !== []) {
-                $arr = $vars[$pName];
-                $count = \count($arr);
-                $needK = $ctorIterPlan['keyTName'] !== null;
-                $needV = $ctorIterPlan['valTName'] !== null;
-                $keyMask = 0;
-                $valMask = 0;
-                /** @var array<string, TypeNode> $valTypes */
-                $valTypes = [];
+            $ctorIterPlan = self::$simpleCtorIterablePlanCache[$function] ?? null;
+            if (
+                $ctorIterPlan !== null
+                && $ctorIterPlan !== false
+                && \is_object($thisOrClass)
+                && $thisOrClass::class === $ctorIterPlan['class']
+                && ! TemplateManager::$hasPendingInstantiations
+                && (TemplateManager::$instanceTemplateBindings === null || ! isset(TemplateManager::$instanceTemplateBindings[$thisOrClass]))
+            ) {
+                $pName = $ctorIterPlan['paramName'];
+                if (isset($vars[$pName]) && \is_array($vars[$pName]) && $vars[$pName] !== []) {
+                    $arr = $vars[$pName];
+                    $count = \count($arr);
+                    $needK = $ctorIterPlan['keyTName'] !== null;
+                    $needV = $ctorIterPlan['valTName'] !== null;
+                    $keyMask = 0;
+                    $valMask = 0;
+                    /** @var array<string, TypeNode> $valTypes */
+                    $valTypes = [];
 
-                if ($count > Config::HYBRID_SAMPLE_THRESHOLD && self::$arrayValidationHybrid) {
-                    if (array_is_list($arr)) {
-                        $sampleKeys = [0, $count - 1, mt_rand(1, $count - 2), mt_rand(1, $count - 2), mt_rand(1, $count - 2)];
+                    if ($count > Config::HYBRID_SAMPLE_THRESHOLD && self::$arrayValidationHybrid) {
+                        if (array_is_list($arr)) {
+                            $sampleKeys = [0, $count - 1, mt_rand(1, $count - 2), mt_rand(1, $count - 2), mt_rand(1, $count - 2)];
+                        } else {
+                            $sampleKeys = [];
+                            $seen = 0;
+                            foreach ($arr as $sk => $_) {
+                                $sampleKeys[] = $sk;
+                                if (++$seen >= 4) {
+                                    break;
+                                }
+                            }
+                            $lastK = array_key_last($arr);
+                            if ($lastK !== null) {
+                                $sampleKeys[] = $lastK;
+                            }
+                        }
+
+                        foreach ($sampleKeys as $k) {
+                            if ($needK) {
+                                $keyMask |= \is_int($k) ? 1 : 2;
+                            }
+                            if ($needV) {
+                                self::accumulateInferredSample($arr[$k], $valMask, $valTypes);
+                            }
+                        }
                     } else {
-                        $sampleKeys = [];
-                        $seen = 0;
-                        foreach ($arr as $sk => $_) {
-                            $sampleKeys[] = $sk;
-                            if (++$seen >= 4) {
-                                break;
+                        foreach ($arr as $k => $v) {
+                            if ($needK) {
+                                $keyMask |= \is_int($k) ? 1 : 2;
+                                if (! $needV && $keyMask === 3) {
+                                    break;
+                                }
+                            }
+                            if ($needV) {
+                                self::accumulateInferredSample($v, $valMask, $valTypes);
                             }
                         }
-                        $lastK = array_key_last($arr);
-                        if ($lastK !== null) {
-                            $sampleKeys[] = $lastK;
-                        }
                     }
 
-                    foreach ($sampleKeys as $k) {
-                        if ($needK) {
-                            $keyMask |= \is_int($k) ? 1 : 2;
-                        }
-                        if ($needV) {
-                            self::accumulateInferredSample($arr[$k], $valMask, $valTypes);
-                        }
-                    }
-                } else {
-                    foreach ($arr as $k => $v) {
-                        if ($needK) {
-                            $keyMask |= \is_int($k) ? 1 : 2;
-                            if (! $needV && $keyMask === 3) {
-                                break;
-                            }
-                        }
-                        if ($needV) {
-                            self::accumulateInferredSample($v, $valMask, $valTypes);
-                        }
-                    }
-                }
-
-                $bindings = [];
-                if ($needK && $keyMask !== 0 && $ctorIterPlan['keyTName'] !== null) {
-                    $bindings[$ctorIterPlan['keyTName']] = match ($keyMask) {
-                        1 => TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
-                        2 => TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
-                        default => $ctorIterPlan['keyBoundIsArrayKey']
-                            ? (self::$arrayKeyNode ??= new IdentifierTypeNode('array-key'))
-                            : (self::$intOrStringUnionNode ??= new UnionTypeNode([
-                                TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
-                                TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
-                            ])),
-                    };
-                }
-
-                if ($needV && ($valMask !== 0 || $valTypes !== []) && $ctorIterPlan['valTName'] !== null) {
-                    $vt = $ctorIterPlan['valTName'];
-                    if (! $needK && $valTypes === [] && ($valMask === 1 || $valMask === 2 || $valMask === 4 || $valMask === 8)) {
-                        $tKey = match ($valMask) {
-                            1 => 'int',
-                            2 => 'string',
-                            4 => 'bool',
-                            default => 'float',
+                    $bindings = [];
+                    if ($needK && $keyMask !== 0 && $ctorIterPlan['keyTName'] !== null) {
+                        $bindings[$ctorIterPlan['keyTName']] = match ($keyMask) {
+                            1 => TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
+                            2 => TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
+                            default => $ctorIterPlan['keyBoundIsArrayKey']
+                                ? (self::$arrayKeyNode ??= new IdentifierTypeNode('array-key'))
+                                : (self::$intOrStringUnionNode ??= new UnionTypeNode([
+                                    TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
+                                    TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
+                                ])),
                         };
-                        $bindings = self::$singleTemplatePool[$vt][$tKey] ??= [
-                            $vt => TemplateManager::getSingletonIdentifierNode($tKey),
-                        ];
-                    } else {
-                        $bindings[$vt] = self::buildFastValueTypeNode($valMask, $valTypes);
+                    }
+
+                    if ($needV && ($valMask !== 0 || $valTypes !== []) && $ctorIterPlan['valTName'] !== null) {
+                        $vt = $ctorIterPlan['valTName'];
+                        if (! $needK && $valTypes === [] && ($valMask === 1 || $valMask === 2 || $valMask === 4 || $valMask === 8)) {
+                            $tKey = match ($valMask) {
+                                1 => 'int',
+                                2 => 'string',
+                                4 => 'bool',
+                                default => 'float',
+                            };
+                            $bindings = self::$singleTemplatePool[$vt][$tKey] ??= [
+                                $vt => TemplateManager::getSingletonIdentifierNode($tKey),
+                            ];
+                        } else {
+                            $bindings[$vt] = self::buildFastValueTypeNode($valMask, $valTypes);
+                        }
+                    }
+
+                    if ($bindings !== []) {
+                        TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
+                        TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
+
+                        return null;
                     }
                 }
-
-                if ($bindings !== []) {
-                    TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
-                    TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
-
-                    return null;
-                }
             }
-        }
 
-        $classKey = \is_object($thisOrClass) ? $thisOrClass::class : (\is_string($thisOrClass) ? $thisOrClass : '');
-        $csPlan = self::$simpleClassStringTemplatePlanCache[$function][$classKey] ?? null;
-        if ($csPlan !== null && $csPlan !== false) {
-            $pName = $csPlan['paramName'];
-            if (isset($vars[$pName])) {
-                $valStr = $vars[$pName];
-                if (
-                    \is_string($valStr)
-                    && (ClassNameValidator::$validClassStringCache[$valStr]
-                        ?? ClassNameValidator::isValidClassString($valStr))
-                ) {
-                    $othersOk = true;
-                    foreach ($csPlan['otherParams'] as $op) {
-                        $opName = $op[0];
-                        if (isset($vars[$opName])) {
-                            $ov = $vars[$opName];
-                            $ok = match ($op[1]) {
-                                self::PARAM_CHECK_BOOL => \is_bool($ov),
-                                self::PARAM_CHECK_INT => \is_int($ov),
-                                self::PARAM_CHECK_STRING => \is_string($ov),
-                                self::PARAM_CHECK_FLOAT => \is_float($ov) || \is_int($ov),
-                                self::PARAM_CHECK_ARRAY => \is_array($ov),
-                                self::PARAM_CHECK_POSITIVE_INT => \is_int($ov) && $ov > 0,
-                                self::PARAM_CHECK_NON_EMPTY_STRING => \is_string($ov) && $ov !== '',
-                                default => false,
-                            };
-                            if (! $ok) {
+            $classKey = \is_object($thisOrClass) ? $thisOrClass::class : (\is_string($thisOrClass) ? $thisOrClass : '');
+            $csPlan = self::$simpleClassStringTemplatePlanCache[$function][$classKey] ?? null;
+            if ($csPlan !== null && $csPlan !== false) {
+                $pName = $csPlan['paramName'];
+                if (isset($vars[$pName])) {
+                    $valStr = $vars[$pName];
+                    if (
+                        \is_string($valStr)
+                        && (ClassNameValidator::$validClassStringCache[$valStr]
+                            ?? ClassNameValidator::isValidClassString($valStr))
+                    ) {
+                        $othersOk = true;
+                        foreach ($csPlan['otherParams'] as $op) {
+                            $opName = $op[0];
+                            if (isset($vars[$opName])) {
+                                $ov = $vars[$opName];
+                                $ok = match ($op[1]) {
+                                    self::PARAM_CHECK_BOOL => \is_bool($ov),
+                                    self::PARAM_CHECK_INT => \is_int($ov),
+                                    self::PARAM_CHECK_STRING => \is_string($ov),
+                                    self::PARAM_CHECK_FLOAT => \is_float($ov) || \is_int($ov),
+                                    self::PARAM_CHECK_ARRAY => \is_array($ov),
+                                    self::PARAM_CHECK_POSITIVE_INT => \is_int($ov) && $ov > 0,
+                                    self::PARAM_CHECK_NON_EMPTY_STRING => \is_string($ov) && $ov !== '',
+                                    default => false,
+                                };
+                                if (! $ok) {
+                                    $othersOk = false;
+
+                                    break;
+                                }
+                            } elseif (\array_key_exists($opName, $vars)) {
                                 $othersOk = false;
 
                                 break;
                             }
+                        }
+
+                        if ($othersOk) {
+                            $classNode = TemplateManager::$classNodeCache[$valStr] ??= new IdentifierTypeNode($valStr);
+                            $eff = $csPlan['effective'];
+                            $tName = $csPlan['templateName'];
+                            $thisObjVal = \is_object($thisOrClass) ? $thisOrClass : null;
+
+                            if (isset(TemplateManager::$topCallFrame[$eff])) {
+                                TemplateManager::pushSingleTemplateFrame($eff, $tName, $classNode, $thisObjVal);
+                            } else {
+                                TemplateManager::$topCallFrame[$eff] = [$tName => $classNode];
+                                TemplateManager::$topCallThis[$eff] = $thisObjVal;
+                                TemplateManager::$activeCallOrder[] = $eff;
+                            }
+
+                            $cleaner = new ScopeCleaner($eff);
+                            $cleaner->boundTemplates = [$tName => $classNode];
+
+                            return $cleaner;
+                        }
+                    }
+                }
+            }
+
+            $gaPlan = self::$simpleGenericIterablePlanCache[$function][$classKey] ?? null;
+            if ($gaPlan !== null && $gaPlan !== false) {
+                $pName = $gaPlan['primaryParam'];
+
+                if (isset($vars[$pName]) && \is_array($vars[$pName])) {
+                    $boundTemplates = [];
+                    $otherOk = true;
+
+                    foreach ($gaPlan['otherParams'] as $op) {
+                        $opName = $op[0];
+                        if (isset($vars[$opName])) {
+                            $ov = $vars[$opName];
                         } elseif (\array_key_exists($opName, $vars)) {
-                            $othersOk = false;
+                            $ov = null;
+                        } else {
+                            continue;
+                        }
+
+                        $opKind = $op[1];
+                        if ($opKind === self::PARAM_CHECK_BIND_TEMPLATE) {
+                            /** @var string $btName */
+                            $btName = $op[2];
+                            $boundTemplates[$btName] = self::fastInferType($ov);
+
+                            continue;
+                        }
+
+                        $ok = match ($opKind) {
+                            self::PARAM_CHECK_BOOL => \is_bool($ov),
+                            self::PARAM_CHECK_INT => \is_int($ov),
+                            self::PARAM_CHECK_STRING => \is_string($ov),
+                            self::PARAM_CHECK_FLOAT => \is_float($ov) || \is_int($ov),
+                            self::PARAM_CHECK_INT_OR_FLOAT => \is_int($ov) || \is_float($ov),
+                            self::PARAM_CHECK_NULL_OR_INT => $ov === null || \is_int($ov),
+                            self::PARAM_CHECK_NULL_OR_STRING => $ov === null || \is_string($ov),
+                            self::PARAM_CHECK_NULL_OR_BOOL => $ov === null || \is_bool($ov),
+                            self::PARAM_CHECK_REQUIRE_NULL => $ov === null,
+                            self::PARAM_CHECK_ARRAY_KEY => \is_int($ov) || \is_string($ov),
+                            self::PARAM_CHECK_ARRAY => \is_array($ov),
+                            self::PARAM_CHECK_MIXED => true,
+                            default => false,
+                        };
+
+                        if (! $ok) {
+                            $otherOk = false;
 
                             break;
                         }
                     }
 
-                    if ($othersOk) {
-                        $classNode = TemplateManager::$classNodeCache[$valStr] ??= new IdentifierTypeNode($valStr);
-                        $eff = $csPlan['effective'];
-                        $tName = $csPlan['templateName'];
-                        $thisObjVal = \is_object($thisOrClass) ? $thisOrClass : null;
+                    if ($otherOk) {
+                        $arr = $vars[$pName];
+                        $count = \count($arr);
 
+                        if ($count > 0 && ($gaPlan['needsKey'] || $gaPlan['needsVal'])) {
+                            $needK = $gaPlan['needsKey'];
+                            $needV = $gaPlan['needsVal'];
+                            $keyMask = 0;
+                            $valMask = 0;
+                            /** @var array<string, TypeNode> $valTypes */
+                            $valTypes = [];
+
+                            if ($count > Config::HYBRID_SAMPLE_THRESHOLD && self::$arrayValidationHybrid) {
+                                if (array_is_list($arr)) {
+                                    $sampleKeys = [0, $count - 1, mt_rand(1, $count - 2), mt_rand(1, $count - 2), mt_rand(1, $count - 2)];
+                                } else {
+                                    $sampleKeys = [];
+                                    $seen = 0;
+                                    foreach ($arr as $sk => $_) {
+                                        $sampleKeys[] = $sk;
+                                        if (++$seen >= 4) {
+                                            break;
+                                        }
+                                    }
+                                    $lastK = array_key_last($arr);
+                                    if ($lastK !== null) {
+                                        $sampleKeys[] = $lastK;
+                                    }
+                                }
+
+                                foreach ($sampleKeys as $k) {
+                                    if ($needK) {
+                                        $keyMask |= \is_int($k) ? 1 : 2;
+                                    }
+                                    if ($needV) {
+                                        self::accumulateInferredSample($arr[$k], $valMask, $valTypes);
+                                    }
+                                }
+                            } else {
+                                foreach ($arr as $k => $v) {
+                                    if ($needK) {
+                                        $keyMask |= \is_int($k) ? 1 : 2;
+                                        if (! $needV && $keyMask === 3) {
+                                            break;
+                                        }
+                                    }
+                                    if ($needV) {
+                                        self::accumulateInferredSample($v, $valMask, $valTypes);
+                                    }
+                                }
+                            }
+
+                            if ($needK && $keyMask !== 0 && $gaPlan['keyTName'] !== null) {
+                                $boundTemplates[$gaPlan['keyTName']] = match ($keyMask) {
+                                    1 => TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
+                                    2 => TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
+                                    default => $gaPlan['keyBoundIsArrayKey']
+                                        ? (self::$arrayKeyNode ??= new IdentifierTypeNode('array-key'))
+                                        : (self::$intOrStringUnionNode ??= new UnionTypeNode([
+                                            TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
+                                            TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
+                                        ])),
+                                };
+                            }
+
+                            if ($needV && ($valMask !== 0 || $valTypes !== []) && $gaPlan['valTName'] !== null) {
+                                $boundTemplates[$gaPlan['valTName']] = self::buildFastValueTypeNode($valMask, $valTypes);
+                            }
+                        }
+
+                        $eff = $gaPlan['effective'];
+                        $thisObjVal = \is_object($thisOrClass) ? $thisOrClass : null;
                         if (isset(TemplateManager::$topCallFrame[$eff])) {
-                            TemplateManager::pushSingleTemplateFrame($eff, $tName, $classNode, $thisObjVal);
+                            TemplateManager::pushCallFrame($eff, $thisObjVal);
+                            TemplateManager::$topCallFrame[$eff] = $boundTemplates;
                         } else {
-                            TemplateManager::$topCallFrame[$eff] = [$tName => $classNode];
+                            TemplateManager::$topCallFrame[$eff] = $boundTemplates;
                             TemplateManager::$topCallThis[$eff] = $thisObjVal;
                             TemplateManager::$activeCallOrder[] = $eff;
                         }
 
                         $cleaner = new ScopeCleaner($eff);
-                        $cleaner->boundTemplates = [$tName => $classNode];
+                        $cleaner->boundTemplates = $boundTemplates;
 
                         return $cleaner;
                     }
                 }
             }
-        }
 
-        $gaPlan = self::$simpleGenericIterablePlanCache[$function][$classKey] ?? null;
-        if ($gaPlan !== null && $gaPlan !== false) {
-            $pName = $gaPlan['primaryParam'];
+            $plan = self::$simpleScopePlanCache[$function] ?? null;
 
-            if (isset($vars[$pName]) && \is_array($vars[$pName])) {
-                $boundTemplates = [];
-                $otherOk = true;
+            if (
+                $plan !== null
+                && ($plan['class'] === null
+                    ? $thisOrClass === null
+                    : (\is_object($thisOrClass)
+                        ? $thisOrClass::class === $plan['class']
+                        : (! $plan['requireObject'] && $thisOrClass === $plan['class'])))
+            ) {
+                return self::executeSimpleScopePlan($plan, $vars);
+            }
 
-                foreach ($gaPlan['otherParams'] as $op) {
-                    $opName = $op[0];
-                    if (isset($vars[$opName])) {
-                        $ov = $vars[$opName];
-                    } elseif (\array_key_exists($opName, $vars)) {
-                        $ov = null;
-                    } else {
-                        continue;
-                    }
+            if (\is_object($thisOrClass) && isset(self::$traitScopePlanCache[$function][$thisOrClass::class])) {
+                return self::executeSimpleScopePlan(self::$traitScopePlanCache[$function][$thisOrClass::class], $vars);
+            }
 
-                    $opKind = $op[1];
-                    if ($opKind === self::PARAM_CHECK_BIND_TEMPLATE) {
-                        /** @var string $btName */
-                        $btName = $op[2];
-                        $boundTemplates[$btName] = self::fastInferType($ov);
-
-                        continue;
-                    }
-
-                    $ok = match ($opKind) {
-                        self::PARAM_CHECK_BOOL => \is_bool($ov),
-                        self::PARAM_CHECK_INT => \is_int($ov),
-                        self::PARAM_CHECK_STRING => \is_string($ov),
-                        self::PARAM_CHECK_FLOAT => \is_float($ov) || \is_int($ov),
-                        self::PARAM_CHECK_INT_OR_FLOAT => \is_int($ov) || \is_float($ov),
-                        self::PARAM_CHECK_NULL_OR_INT => $ov === null || \is_int($ov),
-                        self::PARAM_CHECK_NULL_OR_STRING => $ov === null || \is_string($ov),
-                        self::PARAM_CHECK_NULL_OR_BOOL => $ov === null || \is_bool($ov),
-                        self::PARAM_CHECK_REQUIRE_NULL => $ov === null,
-                        self::PARAM_CHECK_ARRAY_KEY => \is_int($ov) || \is_string($ov),
-                        self::PARAM_CHECK_ARRAY => \is_array($ov),
-                        self::PARAM_CHECK_MIXED => true,
-                        default => false,
-                    };
-
-                    if (! $ok) {
-                        $otherOk = false;
-
-                        break;
+            if (\is_object($thisOrClass) && $vars !== []) {
+                $ctPlan = self::$classTemplateScopePlanCache[$function] ?? null;
+                $ctItems = ($ctPlan !== null && $ctPlan !== false && $thisOrClass::class === $ctPlan['class'])
+                    ? $ctPlan['items']
+                    : null;
+                if ($ctItems === null) {
+                    $tCtPlan = self::$traitClassTemplateScopePlanCache[$function][$thisOrClass::class] ?? null;
+                    if ($tCtPlan !== null && $tCtPlan !== false) {
+                        $ctItems = $tCtPlan['items'];
                     }
                 }
-
-                if ($otherOk) {
-                    $arr = $vars[$pName];
-                    $count = \count($arr);
-
-                    if ($count > 0 && ($gaPlan['needsKey'] || $gaPlan['needsVal'])) {
-                        $needK = $gaPlan['needsKey'];
-                        $needV = $gaPlan['needsVal'];
-                        $keyMask = 0;
-                        $valMask = 0;
-                        /** @var array<string, TypeNode> $valTypes */
-                        $valTypes = [];
-
-                        if ($count > Config::HYBRID_SAMPLE_THRESHOLD && self::$arrayValidationHybrid) {
-                            if (array_is_list($arr)) {
-                                $sampleKeys = [0, $count - 1, mt_rand(1, $count - 2), mt_rand(1, $count - 2), mt_rand(1, $count - 2)];
+                if ($ctItems !== null && TemplateManager::$instanceTemplateBindings !== null) {
+                    $instBindings = TemplateManager::$instanceTemplateBindings[$thisOrClass] ?? null;
+                    if ($instBindings !== null) {
+                        $allOk = true;
+                        foreach ($ctItems as $item) {
+                            $pName = $item[0];
+                            if (isset($vars[$pName])) {
+                                $val = $vars[$pName];
+                            } elseif (\array_key_exists($pName, $vars)) {
+                                if ($item[3]) {
+                                    continue;
+                                }
+                                $val = null;
                             } else {
-                                $sampleKeys = [];
-                                $seen = 0;
-                                foreach ($arr as $sk => $_) {
-                                    $sampleKeys[] = $sk;
-                                    if (++$seen >= 4) {
-                                        break;
-                                    }
-                                }
-                                $lastK = array_key_last($arr);
-                                if ($lastK !== null) {
-                                    $sampleKeys[] = $lastK;
-                                }
-                            }
-
-                            foreach ($sampleKeys as $k) {
-                                if ($needK) {
-                                    $keyMask |= \is_int($k) ? 1 : 2;
-                                }
-                                if ($needV) {
-                                    self::accumulateInferredSample($arr[$k], $valMask, $valTypes);
-                                }
-                            }
-                        } else {
-                            foreach ($arr as $k => $v) {
-                                if ($needK) {
-                                    $keyMask |= \is_int($k) ? 1 : 2;
-                                    if (! $needV && $keyMask === 3) {
-                                        break;
-                                    }
-                                }
-                                if ($needV) {
-                                    self::accumulateInferredSample($v, $valMask, $valTypes);
-                                }
-                            }
-                        }
-
-                        if ($needK && $keyMask !== 0 && $gaPlan['keyTName'] !== null) {
-                            $boundTemplates[$gaPlan['keyTName']] = match ($keyMask) {
-                                1 => TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
-                                2 => TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
-                                default => $gaPlan['keyBoundIsArrayKey']
-                                    ? (self::$arrayKeyNode ??= new IdentifierTypeNode('array-key'))
-                                    : (self::$intOrStringUnionNode ??= new UnionTypeNode([
-                                        TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
-                                        TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
-                                    ])),
-                            };
-                        }
-
-                        if ($needV && ($valMask !== 0 || $valTypes !== []) && $gaPlan['valTName'] !== null) {
-                            $boundTemplates[$gaPlan['valTName']] = self::buildFastValueTypeNode($valMask, $valTypes);
-                        }
-                    }
-
-                    $eff = $gaPlan['effective'];
-                    $thisObjVal = \is_object($thisOrClass) ? $thisOrClass : null;
-                    if (isset(TemplateManager::$topCallFrame[$eff])) {
-                        TemplateManager::pushCallFrame($eff, $thisObjVal);
-                        TemplateManager::$topCallFrame[$eff] = $boundTemplates;
-                    } else {
-                        TemplateManager::$topCallFrame[$eff] = $boundTemplates;
-                        TemplateManager::$topCallThis[$eff] = $thisObjVal;
-                        TemplateManager::$activeCallOrder[] = $eff;
-                    }
-
-                    $cleaner = new ScopeCleaner($eff);
-                    $cleaner->boundTemplates = $boundTemplates;
-
-                    return $cleaner;
-                }
-            }
-        }
-
-        $plan = self::$simpleScopePlanCache[$function] ?? null;
-
-        if (
-            $plan !== null
-            && ($plan['class'] === null
-                ? $thisOrClass === null
-                : (\is_object($thisOrClass)
-                    ? $thisOrClass::class === $plan['class']
-                    : (! $plan['requireObject'] && $thisOrClass === $plan['class'])))
-        ) {
-            return self::executeSimpleScopePlan($plan, $vars);
-        }
-
-        if (\is_object($thisOrClass) && isset(self::$traitScopePlanCache[$function][$thisOrClass::class])) {
-            return self::executeSimpleScopePlan(self::$traitScopePlanCache[$function][$thisOrClass::class], $vars);
-        }
-
-        if (\is_object($thisOrClass) && $vars !== []) {
-            $ctPlan = self::$classTemplateScopePlanCache[$function] ?? null;
-            $ctItems = ($ctPlan !== null && $ctPlan !== false && $thisOrClass::class === $ctPlan['class'])
-                ? $ctPlan['items']
-                : null;
-            if ($ctItems === null) {
-                $tCtPlan = self::$traitClassTemplateScopePlanCache[$function][$thisOrClass::class] ?? null;
-                if ($tCtPlan !== null && $tCtPlan !== false) {
-                    $ctItems = $tCtPlan['items'];
-                }
-            }
-            if ($ctItems !== null && TemplateManager::$instanceTemplateBindings !== null) {
-                $instBindings = TemplateManager::$instanceTemplateBindings[$thisOrClass] ?? null;
-                if ($instBindings !== null) {
-                    $allOk = true;
-                    foreach ($ctItems as $item) {
-                        $pName = $item[0];
-                        if (isset($vars[$pName])) {
-                            $val = $vars[$pName];
-                        } elseif (\array_key_exists($pName, $vars)) {
-                            if ($item[3]) {
                                 continue;
                             }
-                            $val = null;
-                        } else {
-                            continue;
-                        }
-                        $tName = $item[2];
-                        if ($tName !== null) {
-                            $bound = $instBindings[$tName] ?? null;
-                            if (! ($bound instanceof IdentifierTypeNode) || $bound->name === $tName) {
-                                $allOk = false;
+                            $tName = $item[2];
+                            if ($tName !== null) {
+                                $bound = $instBindings[$tName] ?? null;
+                                if (! ($bound instanceof IdentifierTypeNode) || $bound->name === $tName) {
+                                    $allOk = false;
 
-                                break;
-                            }
-                            $bName = $bound->name;
-                            $ok = match ($bName) {
-                                'int', 'integer' => \is_int($val),
-                                'string' => \is_string($val),
-                                'bool', 'boolean' => \is_bool($val),
-                                'float', 'double' => \is_float($val) || \is_int($val),
-                                'array' => \is_array($val),
-                                'object' => \is_object($val),
-                                'mixed' => true,
-                                'null' => $val === null,
-                                'array-key' => \is_int($val) || \is_string($val),
-                                default => \is_object($val) && ($val instanceof $bName) && $bound->getAttribute('typephp_recursive_alias') === null,
-                            };
-                            if (! $ok) {
-                                $allOk = false;
+                                    break;
+                                }
+                                $bName = $bound->name;
+                                $ok = match ($bName) {
+                                    'int', 'integer' => \is_int($val),
+                                    'string' => \is_string($val),
+                                    'bool', 'boolean' => \is_bool($val),
+                                    'float', 'double' => \is_float($val) || \is_int($val),
+                                    'array' => \is_array($val),
+                                    'object' => \is_object($val),
+                                    'mixed' => true,
+                                    'null' => $val === null,
+                                    'array-key' => \is_int($val) || \is_string($val),
+                                    default => \is_object($val) && ($val instanceof $bName) && $bound->getAttribute('typephp_recursive_alias') === null,
+                                };
+                                if (! $ok) {
+                                    $allOk = false;
 
-                                break;
-                            }
-                        } else {
-                            $ok = match ($item[1]) {
-                                self::PARAM_CHECK_INT => \is_int($val),
-                                self::PARAM_CHECK_STRING => \is_string($val),
-                                self::PARAM_CHECK_BOOL => \is_bool($val),
-                                self::PARAM_CHECK_FLOAT => \is_float($val) || \is_int($val),
-                                self::PARAM_CHECK_POSITIVE_INT => \is_int($val) && $val > 0,
-                                self::PARAM_CHECK_NON_EMPTY_STRING => \is_string($val) && $val !== '',
-                                self::PARAM_CHECK_NON_NEGATIVE_INT => \is_int($val) && $val >= 0,
-                                self::PARAM_CHECK_ARRAY_KEY => \is_int($val) || \is_string($val),
-                                self::PARAM_CHECK_ARRAY => \is_array($val),
-                                self::PARAM_CHECK_OBJECT => \is_object($val),
-                                self::PARAM_CHECK_CLASS => \is_object($val) && $item[4] !== null && ($val instanceof $item[4]),
-                                self::PARAM_CHECK_MIXED => true,
-                                default => false,
-                            };
-                            if (! $ok) {
-                                $allOk = false;
+                                    break;
+                                }
+                            } else {
+                                $ok = match ($item[1]) {
+                                    self::PARAM_CHECK_INT => \is_int($val),
+                                    self::PARAM_CHECK_STRING => \is_string($val),
+                                    self::PARAM_CHECK_BOOL => \is_bool($val),
+                                    self::PARAM_CHECK_FLOAT => \is_float($val) || \is_int($val),
+                                    self::PARAM_CHECK_POSITIVE_INT => \is_int($val) && $val > 0,
+                                    self::PARAM_CHECK_NON_EMPTY_STRING => \is_string($val) && $val !== '',
+                                    self::PARAM_CHECK_NON_NEGATIVE_INT => \is_int($val) && $val >= 0,
+                                    self::PARAM_CHECK_ARRAY_KEY => \is_int($val) || \is_string($val),
+                                    self::PARAM_CHECK_ARRAY => \is_array($val),
+                                    self::PARAM_CHECK_OBJECT => \is_object($val),
+                                    self::PARAM_CHECK_CLASS => \is_object($val) && $item[4] !== null && ($val instanceof $item[4]),
+                                    self::PARAM_CHECK_MIXED => true,
+                                    default => false,
+                                };
+                                if (! $ok) {
+                                    $allOk = false;
 
-                                break;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if ($allOk) {
-                        return null;
+                        if ($allOk) {
+                            return null;
+                        }
                     }
                 }
             }
+
         }
+
+        $classKey = \is_object($thisOrClass) ? $thisOrClass::class : (\is_string($thisOrClass) ? $thisOrClass : '');
 
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
         $effectiveFunction = $thisOrClass === null
             ? $function
             : ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObj);
 
-        if ($effectiveFunction !== $function && isset(self::$simpleScopePlanCache[$effectiveFunction])) {
+        if ($pendingBind === null && $effectiveFunction !== $function && isset(self::$simpleScopePlanCache[$effectiveFunction])) {
             $effectivePlan = self::$simpleScopePlanCache[$effectiveFunction];
             if (! $effectivePlan['requireObject'] || $thisObj !== null) {
                 return self::executeSimpleScopePlan($effectivePlan, $vars);
@@ -1967,7 +2014,8 @@ final class RuntimeTypeChecker
             }
 
             if (
-                isset(ParamChecker::$noParamContractCache[$effectiveFunction])
+                $pendingBind === null
+                && isset(ParamChecker::$noParamContractCache[$effectiveFunction])
                 && ! (self::$hasMethodTemplatesCache[$effectiveFunction] ?? false)
             ) {
                 return null;
@@ -1977,7 +2025,8 @@ final class RuntimeTypeChecker
             $needsGenericReification = ($thisObj !== null && $functionKind === ParamChecker::KIND_CONSTRUCT && $contract['classTemplates'] !== [])
                 || ($contract['returnUsesGenerics'] && ($contract['templates'] !== [] || ($thisObj === null && $contract['classTemplates'] !== [])))
                 || ($thisObj !== null && $contract['hasSelfOutContract'] && $contract['templates'] !== [])
-                || ($thisObj !== null && $contract['classTemplates'] !== [] && $contract['paramsUseGenerics'] && ! TemplateManager::hasInstanceBindings($thisObj));
+                || ($thisObj !== null && $contract['classTemplates'] !== [] && $contract['paramsUseGenerics'] && ! TemplateManager::hasInstanceBindings($thisObj))
+                || ($pendingBind !== null && ($contract['templates'] !== [] || ($thisObj === null && $contract['classTemplates'] !== [])));
 
             if (! $needsGenericReification) {
                 return null;
@@ -1995,7 +2044,8 @@ final class RuntimeTypeChecker
                     $effectiveFunction,
                     $contract,
                     $pushedFrameKey,
-                    suppressErrors: true
+                    suppressErrors: true,
+                    pendingBind: $pendingBind
                 );
             } catch (\Throwable $e) {
                 if ($pushedFrameKey !== null) {
@@ -2033,6 +2083,7 @@ final class RuntimeTypeChecker
 
         if (
             ! $isMagicCall
+            && $pendingBind === null
             && isset(ParamChecker::$noParamContractCache[$effectiveFunction])
             && ! (self::$hasMethodTemplatesCache[$effectiveFunction] ?? false)
         ) {
@@ -2040,10 +2091,22 @@ final class RuntimeTypeChecker
         }
 
         $contract = DocblockParser::parse($effectiveFunction);
-        if (! $isMagicCall && ($contract['allParamsUnconstrained'] ?? false)) {
-            ParamChecker::$noParamContractCache[$effectiveFunction] = true;
+        $hasCalleeTemplates = $contract['templates'] !== [] || ($thisObj === null && $contract['classTemplates'] !== []);
 
-            return null;
+        if ($hasCalleeTemplates && ! $isMagicCall) {
+            self::$hasMethodTemplatesCache[$effectiveFunction] = true;
+        }
+
+        if (! $isMagicCall && ($contract['allParamsUnconstrained'] ?? false)) {
+            if (! $hasCalleeTemplates) {
+                ParamChecker::$noParamContractCache[$effectiveFunction] = true;
+
+                return null;
+            }
+
+            if ($pendingBind === null) {
+                return null;
+            }
         }
 
         $registry = self::$registry ??= new TypeValidatorRegistry();
@@ -2120,6 +2183,7 @@ final class RuntimeTypeChecker
         $paramsAreSimple = $contract['paramsAreSimple'] ?? $contract['isSimple'];
         if (
             ! $isMagicCall
+            && $pendingBind === null
             && $paramsAreSimple
             && ($thisObj !== null || $contract['classTemplates'] === [])
         ) {
@@ -2261,7 +2325,9 @@ final class RuntimeTypeChecker
                 $registry,
                 $effectiveFunction,
                 $contract,
-                $pushedFrameKey
+                $pushedFrameKey,
+                false,
+                $pendingBind
             );
 
             if ($err !== null) {

@@ -359,8 +359,20 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         if ($node instanceof Node\Arg || $node instanceof Node\ArrayItem) {
             $wrapperDoc = $node->getDocComment();
-            if ($wrapperDoc !== null && str_contains($wrapperDoc->getText(), '@var')) {
-                $this->attachStandaloneNewVarDoc($node->value, $wrapperDoc);
+            if ($wrapperDoc !== null) {
+                if (str_contains($wrapperDoc->getText(), '@var')) {
+                    $this->attachStandaloneNewVarDoc($node->value, $wrapperDoc);
+                }
+                if (str_contains($wrapperDoc->getText(), 'template-bind')) {
+                    $this->attachTemplateBindDoc($node->value, $wrapperDoc);
+                }
+            }
+        }
+
+        if ($node instanceof Node\MatchArm) {
+            $armDoc = $node->getDocComment();
+            if ($armDoc !== null && str_contains($armDoc->getText(), 'template-bind')) {
+                $this->attachTemplateBindDoc($node->body, $armDoc);
             }
         }
 
@@ -654,6 +666,18 @@ final class ContractVisitor extends NodeVisitorAbstract
             $replacement = $this->wrapCloneFunction($node);
             if ($replacement !== null) {
                 return $replacement;
+            }
+        }
+
+        if (
+            $node instanceof Node\Expr\FuncCall
+            || $node instanceof Node\Expr\MethodCall
+            || $node instanceof Node\Expr\NullsafeMethodCall
+            || $node instanceof Node\Expr\StaticCall
+        ) {
+            $templateBindReplacement = $this->handleAnnotatedTemplateBindCall($node);
+            if ($templateBindReplacement !== null) {
+                return $templateBindReplacement;
             }
         }
 
@@ -1222,6 +1246,281 @@ final class ContractVisitor extends NodeVisitorAbstract
                 new Node\Arg(new Node\Scalar\LNumber($node->getStartLine())),
             ],
         );
+    }
+
+    private function attachTemplateBindDoc(Node\Expr $expr, \PhpParser\Comment\Doc $doc): void
+    {
+        $target = match (true) {
+            $expr instanceof Node\Expr\Assign,
+            $expr instanceof Node\Expr\AssignRef,
+            $expr instanceof Node\Expr\AssignOp => $expr->expr,
+            $expr instanceof Node\Expr\Yield_ && $expr->value !== null => $expr->value,
+            default => $expr,
+        };
+
+        if (
+            (
+                $target instanceof Node\Expr\FuncCall
+                || $target instanceof Node\Expr\MethodCall
+                || $target instanceof Node\Expr\NullsafeMethodCall
+                || $target instanceof Node\Expr\StaticCall
+            )
+            && ! $target->isFirstClassCallable()
+            && $target->getDocComment() === null
+            && $target->getAttribute('typephp_template_bind_doc') === null
+        ) {
+            $target->setAttribute('typephp_template_bind_doc', $doc);
+        }
+    }
+
+    private function handleAnnotatedTemplateBindCall(
+        Node\Expr\FuncCall|Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall $node
+    ): ?Node\Expr {
+        if ($node->getAttribute('typephp_template_bind_handled') === true || $node->isFirstClassCallable()) {
+            return null;
+        }
+
+        $directDoc = $node->getDocComment();
+        $attrDoc = $node->getAttribute('typephp_template_bind_doc');
+        $activeDoc = $directDoc ?? ($attrDoc instanceof \PhpParser\Comment\Doc ? $attrDoc : null);
+
+        if ($activeDoc === null || ! str_contains($activeDoc->getText(), 'template-bind')) {
+            return null;
+        }
+
+        $docText = $activeDoc->getText();
+        if (Config::isRespectIgnoreTagsEnabled() && \TypePHP\Internal\Util\IgnoreManager::hasIgnoreDocTag($docText)) {
+            return null;
+        }
+
+        $typeArgsString = DocblockExtractor::extractTemplateBindFromDoc($docText);
+        if ($typeArgsString === null) {
+            return null;
+        }
+
+        $typeArgsString = $this->expandClosureOnlyAliasesInTemplateBind($typeArgsString);
+        $node->setAttribute('typephp_template_bind_handled', true);
+
+        $comments = $node->getComments();
+        if ($comments !== []) {
+            $node->setAttribute('comments', []);
+        }
+
+        /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
+        $preAssignments = [];
+        $isNullsafe = $node instanceof Node\Expr\NullsafeMethodCall;
+        $nullsafeRecvVar = null;
+
+        if ($isNullsafe) {
+            if ($node->var instanceof Node\Expr\Variable && \is_string($node->var->name)) {
+                $nullsafeRecvVar = clone $node->var;
+            } else {
+                $nullsafeRecvVar = $this->createHoistedTemp($node->var, $preAssignments);
+            }
+
+            $node = new Node\Expr\MethodCall(clone $nullsafeRecvVar, $node->name, $node->args);
+            $node->setAttribute('typephp_template_bind_handled', true);
+        }
+
+        if ($node instanceof Node\Expr\MethodCall) {
+            if ($this->containsEagerCallLike($node->var)) {
+                $node->var = $this->createHoistedTemp($node->var, $preAssignments);
+            }
+            if ($node->name instanceof Node\Expr && $this->containsEagerCallLike($node->name)) {
+                $node->name = $this->createHoistedTemp($node->name, $preAssignments);
+            }
+        } elseif ($node instanceof Node\Expr\StaticCall) {
+            if ($node->class instanceof Node\Expr && $this->containsEagerCallLike($node->class)) {
+                $node->class = $this->createHoistedTemp($node->class, $preAssignments);
+            }
+            if ($node->name instanceof Node\Expr && $this->containsEagerCallLike($node->name)) {
+                $node->name = $this->createHoistedTemp($node->name, $preAssignments);
+            }
+        } elseif ($node instanceof Node\Expr\FuncCall) {
+            if ($node->name instanceof Node\Expr && $this->containsEagerCallLike($node->name)) {
+                $node->name = $this->createHoistedTemp($node->name, $preAssignments);
+            }
+        }
+
+        /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $argPreAssignments */
+        $argPreAssignments = [];
+        $lastEagerCallIdx = -1;
+        foreach ($node->args as $idx => $arg) {
+            if ($arg instanceof Node\Arg && $this->containsEagerCallLike($arg->value)) {
+                $lastEagerCallIdx = (int) $idx;
+            }
+        }
+
+        if ($lastEagerCallIdx >= 0) {
+            for ($i = 0; $i <= $lastEagerCallIdx; $i++) {
+                $arg = $node->args[$i] ?? null;
+                if (! ($arg instanceof Node\Arg)) {
+                    continue;
+                }
+
+                if (self::isReferenceableArg($arg)) {
+                    if (
+                        ($arg->value instanceof Node\Expr\PropertyFetch || $arg->value instanceof Node\Expr\ArrayDimFetch)
+                        && $this->containsEagerCallLike($arg->value)
+                    ) {
+                        $arg->value = $this->hoistEagerCallLikeSubExpressions($arg->value, $argPreAssignments);
+                    }
+                } elseif ($this->containsEagerCallLike($arg->value) || $this->targetHasSideEffects($arg->value)) {
+                    $arg->value = $this->createHoistedTemp($arg->value, $argPreAssignments);
+                }
+            }
+        }
+
+        $beginCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'beginPendingTemplateBind',
+            [
+                new Node\Arg(new Node\Scalar\String_($typeArgsString, ['kind' => Node\Scalar\String_::KIND_DOUBLE_QUOTED])),
+                new Node\Arg(new Node\Scalar\MagicConst\File()),
+                new Node\Arg(new Node\Scalar\String_($this->currentNamespace)),
+                new Node\Arg($this->getCurrentCallerExpr()),
+                new Node\Arg($this->getCurrentThisExpr()),
+            ]
+        );
+
+        $finishCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'finishPendingTemplateBind',
+            [
+                new Node\Arg($beginCall),
+                new Node\Arg($node),
+            ]
+        );
+
+        if ($isNullsafe && $nullsafeRecvVar !== null) {
+            $inner = $this->wrapWithPreEvaluations($argPreAssignments, $finishCall);
+            $wrapped = new Node\Expr\Ternary(
+                new Node\Expr\BinaryOp\Identical($nullsafeRecvVar, new Node\Expr\ConstFetch(new Node\Name('null'))),
+                new Node\Expr\ConstFetch(new Node\Name('null')),
+                $inner
+            );
+            $wrapped = $this->wrapWithPreEvaluations($preAssignments, $wrapped);
+        } else {
+            $wrapped = $this->wrapWithPreEvaluations([...$preAssignments, ...$argPreAssignments], $finishCall);
+        }
+
+        if ($comments !== []) {
+            $wrapped->setAttribute('comments', $comments);
+        }
+
+        return $wrapped;
+    }
+
+    private function containsEagerCallLike(Node $node): bool
+    {
+        $visitor = new class () extends NodeVisitorAbstract {
+            public bool $found = false;
+
+            public function enterNode(Node $n): ?int
+            {
+                if ($this->found) {
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                if (
+                    $n instanceof Node\Expr\Closure
+                    || $n instanceof Node\Expr\ArrowFunction
+                    || $n instanceof Node\Stmt\Class_
+                ) {
+                    return NodeTraverser::DONT_TRAVERSE_CHILDREN;
+                }
+
+                if ($n instanceof Node\Expr\CallLike || $n instanceof Node\Expr\Clone_) {
+                    $this->found = true;
+
+                    return NodeTraverser::STOP_TRAVERSAL;
+                }
+
+                return null;
+            }
+        };
+
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor($visitor);
+        $traverser->traverse([$node]);
+
+        return $visitor->found;
+    }
+
+    /**
+     * @param list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments
+     */
+    private function hoistEagerCallLikeSubExpressions(Node\Expr $target, array &$preAssignments): Node\Expr
+    {
+        if ($target instanceof Node\Expr\PropertyFetch) {
+            $newVar = $this->containsEagerCallLike($target->var)
+                ? $this->createHoistedTemp($target->var, $preAssignments)
+                : $target->var;
+            $newName = ($target->name instanceof Node\Expr && $this->containsEagerCallLike($target->name))
+                ? $this->createHoistedTemp($target->name, $preAssignments)
+                : $target->name;
+
+            return new Node\Expr\PropertyFetch($newVar, $newName);
+        }
+
+        if ($target instanceof Node\Expr\ArrayDimFetch) {
+            $newVar = $this->containsEagerCallLike($target->var)
+                ? $this->hoistEagerCallLikeSubExpressions($target->var, $preAssignments)
+                : $target->var;
+            $newDim = ($target->dim !== null && $this->containsEagerCallLike($target->dim))
+                ? $this->createHoistedTemp($target->dim, $preAssignments)
+                : $target->dim;
+
+            return new Node\Expr\ArrayDimFetch($newVar, $newDim);
+        }
+
+        if ($this->containsEagerCallLike($target)) {
+            return $this->createHoistedTemp($target, $preAssignments);
+        }
+
+        return $target;
+    }
+
+    private function expandClosureOnlyAliasesInTemplateBind(string $typeArgsString): string
+    {
+        if ($this->closureOnlyAliasStack === []) {
+            return $typeArgsString;
+        }
+
+        $closureAliases = end($this->closureOnlyAliasStack);
+        if ($closureAliases === []) {
+            return $typeArgsString;
+        }
+
+        try {
+            $parsedArgs = DocblockExtractor::parseTemplateBindArgs($typeArgsString);
+            if ($parsedArgs === []) {
+                return $typeArgsString;
+            }
+
+            $parts = [];
+            $changed = false;
+            foreach ($parsedArgs as $arg) {
+                if ($arg === null) {
+                    $parts[] = '*';
+
+                    continue;
+                }
+                $substituted = DocblockParser::substituteAliases($arg, $closureAliases);
+                if ($substituted !== $arg && ! self::containsRecursivePlaceholder($substituted)) {
+                    $changed = true;
+                    $parts[] = preg_replace('/[\r\n]+/', ' ', (string) $substituted) ?? (string) $substituted;
+                } else {
+                    $parts[] = preg_replace('/[\r\n]+/', ' ', (string) $arg) ?? (string) $arg;
+                }
+            }
+
+            return $changed ? implode(', ', $parts) : $typeArgsString;
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return $typeArgsString;
+        }
     }
 
     private function markWriteContext(Node $node): void
@@ -3125,6 +3424,10 @@ final class ContractVisitor extends NodeVisitorAbstract
             return;
         }
 
+        if (str_contains($doc->getText(), 'template-bind')) {
+            $this->attachTemplateBindDoc($node->expr, $doc);
+        }
+
         if (
             ($node->expr instanceof Node\Expr\Closure || $node->expr instanceof Node\Expr\ArrowFunction)
             && $node->expr->getDocComment() === null
@@ -3206,6 +3509,10 @@ final class ContractVisitor extends NodeVisitorAbstract
             } else {
                 $this->attachStandaloneNewVarDoc($node->expr, $doc);
             }
+        }
+
+        if ($doc !== null && str_contains($doc->getText(), 'template-bind')) {
+            $this->attachTemplateBindDoc($node->expr, $doc);
         }
 
         if (
@@ -5228,7 +5535,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
 
                 $doc = $n->getDocComment();
-                if ($doc !== null && (str_contains($doc->getText(), '@var') || str_contains($doc->getText(), '@typephp'))) {
+                if ($doc !== null && (str_contains($doc->getText(), '@var') || str_contains($doc->getText(), '@typephp') || str_contains($doc->getText(), 'template-bind'))) {
                     $this->disqualified = true;
 
                     return NodeTraverser::STOP_TRAVERSAL;

@@ -45,7 +45,7 @@ final class DocblockNormalizer
         if ($hasAt) {
             if (str_contains($doc, "\n")) {
                 $doc = preg_replace(
-                    '/(@(?:phpstan-|psalm-)?(?:param-out|param|return|var|self-out|this-out|throws))[ \t]*\r?\n[ \t]*\*[ \t]+(?![@*\/])/m',
+                    '/(@(?:phpstan-|psalm-)?(?:param-out|param|return|var|self-out|this-out|template-bind|throws))[ \t]*\r?\n[ \t]*\*[ \t]+(?![@*\/])/m',
                     '$1 ',
                     $doc
                 ) ?? $doc;
@@ -56,7 +56,7 @@ final class DocblockNormalizer
                     '/(?:\/\*\*|^\s*\*)\s*@[a-zA-Z0-9_-]+[^\r\n]*/m',
                     static function (array $matches): string {
                         return preg_replace(
-                            '/([^\r\n*\/ \t])[ \t]+(@(?:phpstan-|psalm-|template-)?(?:param-out|param|return|var|template(?:-covariant|-contravariant)?|self-out|this-out|type|import-type|extends|implements|use|property(?:-read|-write)?|method)\b)/',
+                            '/([^\r\n*\/ \t])[ \t]+(@(?:phpstan-|psalm-|template-)?(?:param-out|param|return|var|template(?:-covariant|-contravariant|-bind)?|self-out|this-out|type|import-type|extends|implements|use|property(?:-read|-write)?|method)\b)/',
                             "$1\n * $2",
                             $matches[0]
                         ) ?? $matches[0];

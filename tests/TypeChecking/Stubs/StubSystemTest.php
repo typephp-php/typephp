@@ -52,8 +52,9 @@ PHP;
             $vendor = new SimulatedVendorParent();
 
             expect($vendor->execute(100))->toBeTrue();
-            expect(fn() => $vendor->execute(-50))
-                ->toThrow(TypeError::class, 'positive-int');
+            expect(fn () => $vendor->execute(-50))
+                ->toThrow(TypeError::class, 'positive-int')
+            ;
         } finally {
             if (file_exists($stubPath)) {
                 @unlink($stubPath);
@@ -97,8 +98,9 @@ PHP;
 
             expect($child->execute(42))->toBeTrue();
 
-            expect(fn() => $child->execute(-10))
-                ->toThrow(TypeError::class, 'positive-int');
+            expect(fn () => $child->execute(-10))
+                ->toThrow(TypeError::class, 'positive-int')
+            ;
         } finally {
             if (file_exists($stubPath)) {
                 @unlink($stubPath);
@@ -164,11 +166,12 @@ PHP);
 
             require_once $classPath;
 
-            $helper = new \TypePHP\Tests\Fixtures\Services\StubReturnHelperService();
+            $helper = new TypePHP\Tests\Fixtures\Services\StubReturnHelperService();
 
             expect($helper->formatUser(10))->toBe('user_10');
-            expect(fn() => $helper->formatUser(0))
-                ->toThrow(TypeError::class, 'Return value must be of type non-empty-string');
+            expect(fn () => $helper->formatUser(0))
+                ->toThrow(TypeError::class, 'Return value must be of type non-empty-string')
+            ;
         } finally {
             if (file_exists($classPath)) {
                 @unlink($classPath);
@@ -218,8 +221,9 @@ PHP;
 
             expect($vendor->execute(200))->toBeTrue();
 
-            expect(fn() => $vendor->execute(50))
-                ->toThrow(TypeError::class, 'Argument $code');
+            expect(fn () => $vendor->execute(50))
+                ->toThrow(TypeError::class, 'Argument $code')
+            ;
         } finally {
             if (file_exists($stubPath)) {
                 @unlink($stubPath);
@@ -261,8 +265,9 @@ PHP;
             expect(ConfiguredProperty::$staticTitle)->toBe('New Title');
 
             // Setting empty string violates the stub's @var non-empty-string!
-            expect(fn() => ConfiguredProperty::assignStaticTitle(''))
-                ->toThrow(TypeError::class, 'must be of type non-empty-string');
+            expect(fn () => ConfiguredProperty::assignStaticTitle(''))
+                ->toThrow(TypeError::class, 'must be of type non-empty-string')
+            ;
         } finally {
             if (file_exists($stubPath)) {
                 @unlink($stubPath);
@@ -304,12 +309,14 @@ PHP;
             expect($service->calculateScore(100, 'sports'))->toBe(100);
 
             // -50 violates stub's @param positive-int $baseScore
-            expect(fn() => $service->calculateScore(-50, 'sports'))
-                ->toThrow(TypeError::class, 'positive-int');
+            expect(fn () => $service->calculateScore(-50, 'sports'))
+                ->toThrow(TypeError::class, 'positive-int')
+            ;
 
             // Empty string violates stub's @param non-empty-string $category
-            expect(fn() => $service->calculateScore(100, ''))
-                ->toThrow(TypeError::class, 'non-empty-string');
+            expect(fn () => $service->calculateScore(100, ''))
+                ->toThrow(TypeError::class, 'non-empty-string')
+            ;
         } finally {
             if (file_exists($stubPath)) {
                 @unlink($stubPath);
@@ -342,7 +349,7 @@ class SimulatedVendorParent
 PHP;
         file_put_contents($stubPath, $stubContent);
 
-        $extensionClass = new class() implements ExtensionInterface {
+        $extensionClass = new class () implements ExtensionInterface {
             public static string $stubFilePath = '';
 
             public function getConfig(): array
@@ -365,8 +372,9 @@ PHP;
 
             expect($vendor->execute(100))->toBeTrue();
 
-            expect(fn() => $vendor->execute(-50))
-                ->toThrow(TypeError::class, 'positive-int');
+            expect(fn () => $vendor->execute(-50))
+                ->toThrow(TypeError::class, 'positive-int')
+            ;
         } finally {
             if (file_exists($stubPath)) {
                 @unlink($stubPath);
@@ -403,7 +411,7 @@ PHP;
                 ],
             ]);
 
-            $consumer = new class() {
+            $consumer = new class () {
                 /**
                  * @phpstan-import-type VendorConfig from SimulatedVendorParent as AppConfig
                  *
@@ -417,11 +425,13 @@ PHP;
 
             expect($consumer->initialize(['apiKey' => 'sec_123', 'retries' => 3]))->toBeTrue();
 
-            expect(fn() => $consumer->initialize(['apiKey' => '', 'retries' => 3]))
-                ->toThrow(TypeError::class, "['apiKey'] must be of type non-empty-string");
+            expect(fn () => $consumer->initialize(['apiKey' => '', 'retries' => 3]))
+                ->toThrow(TypeError::class, "['apiKey'] must be of type non-empty-string")
+            ;
 
-            expect(fn() => $consumer->initialize(['apiKey' => 'sec_123', 'retries' => -1]))
-                ->toThrow(TypeError::class, "['retries'] must be of type positive-int");
+            expect(fn () => $consumer->initialize(['apiKey' => 'sec_123', 'retries' => -1]))
+                ->toThrow(TypeError::class, "['retries'] must be of type positive-int")
+            ;
         } finally {
             if (file_exists($stubPath)) {
                 @unlink($stubPath);

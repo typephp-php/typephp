@@ -334,6 +334,7 @@ final class ParamChecker
     /**
      * @param array<string, mixed> $vars
      * @param FunctionContract|null $contract Pre-resolved contract to avoid re-parsing
+     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object}|null $pendingBind
      */
     public static function checkParams(
         string $function,
@@ -343,7 +344,8 @@ final class ParamChecker
         string $effectiveFunction = '',
         ?array $contract = null,
         ?string &$pushedFrameKey = null,
-        bool $suppressErrors = false
+        bool $suppressErrors = false,
+        ?array $pendingBind = null
     ): ?ErrorMessage {
         if (! Config::isParamsEnabled()) {
             return null;
@@ -359,11 +361,11 @@ final class ParamChecker
         $isMagicCall = ($functionKind === self::KIND_MAGIC_CALL);
         $isMagicGet = ($functionKind === self::KIND_MAGIC_GET);
 
-        if (! $isMagicCall && ! $isMagicGet && isset(self::$noParamContractCache[$effectiveFunction])) {
+        if (! $isMagicCall && ! $isMagicGet && $pendingBind === null && isset(self::$noParamContractCache[$effectiveFunction])) {
             return null;
         }
 
-        if ($vars === [] && ! $isMagicCall && ! $isMagicGet) {
+        if ($vars === [] && $pendingBind === null && ! $isMagicCall && ! $isMagicGet) {
             return null;
         }
 
@@ -377,7 +379,7 @@ final class ParamChecker
 
         $contract ??= DocblockParser::parse($effectiveFunction);
 
-        if (! $contract['hasParamContract']) {
+        if (! $contract['hasParamContract'] && $pendingBind === null) {
             self::$noParamContractCache[$effectiveFunction] = true;
 
             return null;
@@ -391,7 +393,7 @@ final class ParamChecker
         $hasMethodTemplates = (\count($methodTemplates) > 0);
         $sensitiveParams = $contract['sensitiveParams'] ?? [];
 
-        if (! $paramsUseGenerics && ! $hasMethodTemplates && \count($aliases) === 0 && ! $paramsAreDynamic) {
+        if ($pendingBind === null && ! $paramsUseGenerics && ! $hasMethodTemplates && \count($aliases) === 0 && ! $paramsAreDynamic) {
             if ($suppressErrors) {
                 return null;
             }
@@ -421,6 +423,25 @@ final class ParamChecker
         $allTemplates = $classTemplates === []
             ? $methodTemplates
             : ($methodTemplates === [] ? $classTemplates : [...$classTemplates, ...$methodTemplates]);
+
+        if ($pendingBind !== null) {
+            $targetTemplates = $methodTemplates !== []
+                ? $methodTemplates
+                : ($thisObj === null ? $classTemplates : []);
+
+            if ($targetTemplates !== []) {
+                $bindErr = self::applyExplicitTemplateBinds(
+                    $pendingBind,
+                    $effectiveFunction,
+                    $thisObj,
+                    $targetTemplates,
+                    $allTemplates
+                );
+                if ($bindErr !== null && ! $suppressErrors) {
+                    return $bindErr;
+                }
+            }
+        }
 
         $selfVerifiedParams = [];
 
@@ -465,6 +486,88 @@ final class ParamChecker
             $contract['byRefInvariantParams'] ?? [],
             $suppressErrors
         );
+    }
+
+    /**
+     * Binds and locks call-site `@template-bind` type arguments into the active call frame
+     * and enforces declared template upper bounds.
+     *
+     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object} $pendingBind
+     * @param array<string, TemplateTagValueNode> $targetTemplates
+     * @param array<string, TemplateTagValueNode> $allTemplates
+     */
+    private static function applyExplicitTemplateBinds(
+        array $pendingBind,
+        string $effectiveFunction,
+        ?object $thisObj,
+        array $targetTemplates,
+        array $allTemplates
+    ): ?ErrorMessage {
+        $explicitArgs = TemplateManager::resolvePendingTemplateBindArgs($pendingBind);
+        if ($explicitArgs === []) {
+            return null;
+        }
+
+        $templateList = array_values($targetTemplates);
+        /** @var list<array{0: TemplateTagValueNode, 1: TypeNode}> $toCheckBounds */
+        $toCheckBounds = [];
+
+        foreach ($templateList as $idx => $templateTag) {
+            if (! \array_key_exists($idx, $explicitArgs)) {
+                break;
+            }
+
+            $argNode = $explicitArgs[$idx];
+            if ($argNode === null) {
+                continue;
+            }
+
+            $boundViolation = DocblockParser::findBoundViolation($argNode);
+            if ($boundViolation !== null) {
+                return $boundViolation->createError($effectiveFunction . '():');
+            }
+
+            $tName = $templateTag->name;
+            TemplateManager::bindTemplate($effectiveFunction, null, $tName, $argNode);
+            TemplateManager::lockCallTemplate($effectiveFunction, $tName);
+
+            if ($templateTag->bound !== null) {
+                $toCheckBounds[] = [$templateTag, $argNode];
+            }
+        }
+
+        if ($toCheckBounds !== []) {
+            $currentBindings = TemplateManager::getBoundTemplates($effectiveFunction, $thisObj, $allTemplates);
+
+            foreach ($toCheckBounds as [$templateTag, $argNode]) {
+                $boundNode = $templateTag->bound;
+                if ($boundNode === null) {
+                    continue;
+                }
+
+                if (
+                    TemplateManager::isFBounded($templateTag, $effectiveFunction)
+                    || DocblockParser::typeReferencesTemplate($boundNode, $allTemplates)
+                ) {
+                    $unboundTemplates = array_diff_key($allTemplates, $currentBindings);
+                    if ($unboundTemplates !== [] && DocblockParser::typeReferencesTemplate($boundNode, $unboundTemplates)) {
+                        continue;
+                    }
+
+                    $boundNode = TemplateSubstitutor::substitute($boundNode, $currentBindings);
+                }
+
+                $resolvedBound = SpecialTypeResolver::resolve($boundNode, $effectiveFunction, $thisObj);
+
+                if (! TemplateManager::checkVariance($argNode, $resolvedBound, GenericTypeNode::VARIANCE_COVARIANT)) {
+                    return ErrorFactory::createError(
+                        $effectiveFunction . "(): Generic type argument {$argNode} does not satisfy upper bound {$resolvedBound} of template {$templateTag->name}"
+                    );
+                }
+            }
+        }
+
+        return null;
     }
 
     private static function refineInferredTypeFromBound(mixed $val, TypeNode $bound, TypeNode $defaultInferred): TypeNode
@@ -3870,7 +3973,12 @@ final class ParamChecker
         ErrorMessage $originalError,
         TypeValidatorRegistry $registry
     ): ?ErrorMessage {
-        if ($isClassLevelTemplate || $templateNode->bound === null || TemplateManager::isFBounded($templateNode, $function)) {
+        if (
+            $isClassLevelTemplate
+            || $templateNode->bound === null
+            || TemplateManager::isFBounded($templateNode, $function)
+            || TemplateManager::isCallTemplateLocked($function, $templateName)
+        ) {
             return $originalError;
         }
 
