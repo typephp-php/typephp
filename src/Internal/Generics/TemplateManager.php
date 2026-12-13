@@ -528,6 +528,14 @@ final class TemplateManager
     private static array $pendingTemplateBinds = [];
 
     /**
+     * Memoized generic argument projections from a subtype onto an ancestor class/interface:
+     * [$subClass][$targetAncestor] => list<TypeNode>|false (expressed in $subClass's template names).
+     *
+     * @var array<string, array<string, list<TypeNode>|false>>
+     */
+    private static array $genericProjectionCache = [];
+
+    /**
      * Tracks template names explicitly locked via @template-bind in the active top call frame,
      * preventing implicit widening in ParamChecker::tryWidenTemplate().
      *
@@ -931,6 +939,7 @@ final class TemplateManager
         self::$callStackLockedTemplates = [];
         self::$parsedTemplateBindArgsCache = [];
         self::$explicitBoundTemplates = null;
+        self::$genericProjectionCache = [];
     }
 
     public static function pushPendingCloneSource(object $original): void
@@ -5372,6 +5381,14 @@ final class TemplateManager
             return false;
         }
 
+        $existingArgs = $existing->genericTypes;
+        if (strcasecmp($existingClassName, $normalizedExpectedClass) !== 0) {
+            $projected = self::projectGenericArgsToAncestor($existingClassName, $existingArgs, $normalizedExpectedClass);
+            if ($projected !== null) {
+                $existingArgs = $projected;
+            }
+        }
+
         $declaredVariances = self::declaredVarianceList($expectedClassName);
 
         foreach ($expected->genericTypes as $idx => $expectedInner) {
@@ -5383,7 +5400,7 @@ final class TemplateManager
                 }
             }
 
-            $existingInner = $existing->genericTypes[$idx] ?? new IdentifierTypeNode('mixed');
+            $existingInner = $existingArgs[$idx] ?? new IdentifierTypeNode('mixed');
             $useSiteVariance = $expected->variances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
             $declaredVariance = $declaredVariances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
 
@@ -5403,6 +5420,149 @@ final class TemplateManager
         }
 
         return true;
+    }
+
+    /**
+     * Projects generic type arguments of a subtype (e.g. HktBox<Dog>) onto an ancestor
+     * class or interface (e.g. Kind<BoxWitness, Dog>) via @extends/@implements/@use.
+     *
+     * @param array<TypeNode> $subArgs
+     *
+     * @return list<TypeNode>|null
+     */
+    private static function projectGenericArgsToAncestor(string $subClass, array $subArgs, string $targetAncestor): ?array
+    {
+        $subClass = ltrim($subClass, '\\');
+        $targetAncestor = ltrim($targetAncestor, '\\');
+
+        if (! isset(self::$genericProjectionCache[$subClass]) || ! \array_key_exists($targetAncestor, self::$genericProjectionCache[$subClass])) {
+            self::$genericProjectionCache[$subClass][$targetAncestor] = self::computeGenericProjection($subClass, $targetAncestor) ?? false;
+        }
+
+        $projectionPattern = self::$genericProjectionCache[$subClass][$targetAncestor];
+        if ($projectionPattern === false) {
+            return null;
+        }
+
+        $subDeclaredNames = self::getDeclaredClassTemplateNames($subClass);
+        [$subHierarchyTemplates] = self::hierarchyTemplatesForClass($subClass);
+        $subTemplateList = $subDeclaredNames !== []
+            ? array_values(array_intersect_key($subHierarchyTemplates, array_fill_keys($subDeclaredNames, true)))
+            : array_values($subHierarchyTemplates);
+
+        $normalizedSubArgs = self::normalizeGenericArguments($subArgs, $subTemplateList);
+        /** @var array<string, TypeNode> $subBindings */
+        $subBindings = [];
+        foreach ($subTemplateList as $idx => $tTag) {
+            if (isset($normalizedSubArgs[$idx])) {
+                $subBindings[$tTag->name] = $normalizedSubArgs[$idx];
+            }
+        }
+
+        $projected = [];
+        foreach ($projectionPattern as $patternArg) {
+            $projected[] = $subBindings !== []
+                ? TemplateSubstitutor::substitute($patternArg, $subBindings)
+                : $patternArg;
+        }
+
+        return $projected;
+    }
+
+    /**
+     * Walks @extends/@implements/@use upward from $subClass to $targetAncestor, returning
+     * the target's positional generic arguments expressed in $subClass's own template names.
+     *
+     * @return list<TypeNode>|null
+     */
+    private static function computeGenericProjection(string $subClass, string $targetAncestor): ?array
+    {
+        if (! ClassNameValidator::isValid($subClass) || ! ClassNameValidator::isValid($targetAncestor)) {
+            return null;
+        }
+
+        if (! self::isRealTypeSymbol($subClass) || ! self::isRealTypeSymbol($targetAncestor)) {
+            return null;
+        }
+
+        try {
+            /** @var class-string<object> $subClass */
+            /** @var list<array{0: class-string<object>, 1: array<string, TypeNode>}> $queue */
+            $queue = [[$subClass, []]];
+            /** @var array<string, true> $visited */
+            $visited = [strtolower($subClass) => true];
+            $qIdx = 0;
+
+            while (isset($queue[$qIdx])) {
+                [$currClass, $currBindings] = $queue[$qIdx++];
+                $refClass = self::$refClassCache[$currClass] ??= new \ReflectionClass($currClass);
+                $currAliases = DocblockParser::parseClassAliases($currClass);
+                $currDeclaredNames = self::getDeclaredClassTemplateNames($currClass);
+                /** @var array<string, true> $currIgnoredTemplates */
+                $currIgnoredTemplates = $currDeclaredNames !== [] ? array_fill_keys($currDeclaredNames, true) : [];
+                $docs = self::collectDocsForClassHierarchyMember($refClass);
+
+                foreach ($docs as $rawDoc) {
+                    $phpDocNode = DocblockExtractor::parseDocString($rawDoc);
+
+                    foreach (DocblockExtractor::getInheritedTags($phpDocNode) as $inheritedTag) {
+                        $genericNode = $inheritedTag->type;
+                        if (! ($genericNode instanceof GenericTypeNode)) {
+                            continue;
+                        }
+
+                        $parentFqcn = ltrim(SpecialTypeResolver::resolveFqcn((string) $genericNode->type, $refClass), '\\');
+                        if (! ClassNameValidator::isValid($parentFqcn) || ! self::isRealTypeSymbol($parentFqcn)) {
+                            continue;
+                        }
+
+                        if (strcasecmp($parentFqcn, $targetAncestor) !== 0 && ! is_a($parentFqcn, $targetAncestor, true) && ! trait_exists($parentFqcn)) {
+                            continue;
+                        }
+
+                        $parentDeclaredNames = self::getDeclaredClassTemplateNames($parentFqcn);
+                        [$parentHierarchyTemplates] = self::hierarchyTemplatesForClass($parentFqcn);
+                        $parentTemplateList = $parentDeclaredNames !== []
+                            ? array_values(array_intersect_key($parentHierarchyTemplates, array_fill_keys($parentDeclaredNames, true)))
+                            : array_values($parentHierarchyTemplates);
+
+                        $resolvedArgs = [];
+                        foreach ($genericNode->genericTypes as $gt) {
+                            $arg = $currAliases !== [] ? DocblockParser::substituteAliases($gt, $currAliases) : $gt;
+                            $arg = SpecialTypeResolver::resolve($arg, $refClass, null, $currIgnoredTemplates);
+                            if ($currBindings !== []) {
+                                $arg = TemplateSubstitutor::substitute($arg, $currBindings);
+                            }
+                            $resolvedArgs[] = $arg;
+                        }
+
+                        $normalizedArgs = array_values(self::normalizeGenericArguments($resolvedArgs, $parentTemplateList));
+
+                        if (strcasecmp($parentFqcn, $targetAncestor) === 0) {
+                            return $normalizedArgs;
+                        }
+
+                        $lowerParent = strtolower($parentFqcn);
+                        if (! isset($visited[$lowerParent])) {
+                            $visited[$lowerParent] = true;
+                            /** @var array<string, TypeNode> $nextBindings */
+                            $nextBindings = [];
+                            foreach ($parentTemplateList as $idx => $pTag) {
+                                if (isset($normalizedArgs[$idx])) {
+                                    $nextBindings[$pTag->name] = $normalizedArgs[$idx];
+                                }
+                            }
+                            /** @var class-string<object> $parentFqcn */
+                            $queue[] = [$parentFqcn, $nextBindings];
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return null;
     }
 
     private static function checkDependentCollectionVariance(

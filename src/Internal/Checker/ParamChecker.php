@@ -2584,13 +2584,35 @@ final class ParamChecker
             }
 
             $typeName = (string) $typeNode->type;
-            $contextRef = self::genericObjectContext($effectiveFunction);
-            $contextKey = $contextRef !== null ? $effectiveFunction : '@' . $value::class;
+            $targetClassFqcn = null;
 
-            $targetClassFqcn = self::$genericObjectTargetCache[$contextKey][$typeName] ?? null;
+            if ($typeNode->type instanceof IdentifierTypeNode && isset($templates[$typeName])) {
+                $isFClassLevel = ! TemplateManager::isMethodTemplate($effectiveFunction, $typeName) && isset($classTemplates[$typeName]);
+                $fTargetObj = $isFClassLevel ? $thisObj : null;
+
+                if (! TemplateManager::isBound($effectiveFunction, $fTargetObj, $typeName)) {
+                    $inferredF = TemplateManager::$classNodeCache[$value::class] ??= new IdentifierTypeNode($value::class);
+                    if (self::doesInferredTypeSatisfyBound($typeName, $inferredF, $effectiveFunction, $thisObj, $templates)) {
+                        TemplateManager::bindTemplate($effectiveFunction, $fTargetObj, $typeName, $inferredF);
+                        $targetClassFqcn = $value::class;
+                    } else {
+                        return;
+                    }
+                } else {
+                    $boundF = TemplateManager::getBoundType($effectiveFunction, $fTargetObj, $typeName);
+                    $targetClassFqcn = $boundF instanceof IdentifierTypeNode ? $boundF->name : null;
+                }
+            }
+
             if ($targetClassFqcn === null) {
-                $targetClassFqcn = SpecialTypeResolver::resolveFqcn($typeName, $contextRef ?? new \ReflectionClass($value));
-                self::$genericObjectTargetCache[$contextKey][$typeName] = $targetClassFqcn;
+                $contextRef = self::genericObjectContext($effectiveFunction);
+                $contextKey = $contextRef !== null ? $effectiveFunction : '@' . $value::class;
+
+                $targetClassFqcn = self::$genericObjectTargetCache[$contextKey][$typeName] ?? null;
+                if ($targetClassFqcn === null) {
+                    $targetClassFqcn = SpecialTypeResolver::resolveFqcn($typeName, $contextRef ?? new \ReflectionClass($value));
+                    self::$genericObjectTargetCache[$contextKey][$typeName] = $targetClassFqcn;
+                }
             }
 
             if (! is_a($value, $targetClassFqcn)) {
