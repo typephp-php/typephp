@@ -1757,4 +1757,157 @@ PHP;
             expect($caughtLine)->toBe(15);
         });
     });
+
+    describe('Single-Line Non-Empty Block Line-Drift Preservation', function () {
+        test('preserves exact line numbers when instrumenting single-line non-empty methods and functions', function () {
+            $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/** @template E */
+class SingleLineMethodDrift
+{
+    /** @param list<E> $items */
+    public function __construct(public array $items = []) {}
+
+    /** @param E $item */
+    public function add(mixed $item): void { $this->items[] = $item; }
+
+    /** @param Closure(E): string $fn */
+    public function run(Closure $fn): void { $fn($this->items[0]); }
+
+    public function afterSingleLineMethods(): int
+    {
+        $marker = __LINE__;
+
+        return $marker;
+    }
+}
+
+/** @param positive-int $n */
+function singleLineStandaloneFn(int $n): int { return $n * 2; }
+
+$finalMarker = __LINE__;
+PHP;
+
+            $transformed = StreamWrapper::transformSource($source);
+
+            expect(StreamWrapper::getParser()->parse($transformed))->not()->toBeNull()
+                ->and(substr_count($transformed, "\n"))->toBe(substr_count($source, "\n"))
+            ;
+
+            $origLines = explode("\n", $source);
+            $transLines = explode("\n", $transformed);
+
+            foreach (['        $marker = __LINE__;', '$finalMarker = __LINE__;'] as $anchor) {
+                $idx = array_search($anchor, $origLines, true);
+                expect($idx)->not()->toBeFalse()
+                    ->and($transLines[$idx])->toContain(trim($anchor))
+                ;
+            }
+        });
+
+        test('preserves exact line numbers with both prepended and appended checks in a single-line method', function () {
+            $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/** @template TState of 'init'|'ready' */
+class SingleLineSelfOutDrift
+{
+    public int $val = 0;
+
+    /**
+     * @param positive-int $v
+     * @self-out self<'ready'>
+     */
+    public function ready(int $v): void { $this->val = $v; }
+
+    public function markerAfter(): int
+    {
+        return __LINE__;
+    }
+}
+PHP;
+
+            $transformed = StreamWrapper::transformSource($source);
+
+            expect(StreamWrapper::getParser()->parse($transformed))->not()->toBeNull()
+                ->and(substr_count($transformed, "\n"))->toBe(substr_count($source, "\n"))
+            ;
+
+            $origLines = explode("\n", $source);
+            $transLines = explode("\n", $transformed);
+            $idx = array_search('        return __LINE__;', $origLines, true);
+
+            expect($idx)->not()->toBeFalse()
+                ->and($transLines[$idx])->toContain('__LINE__')
+            ;
+        });
+
+        test('preserves exact line numbers for single-line blocks with unset checks and @template-bind calls', function () {
+            $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/** @template E */
+class SingleLineTemplateBindDrift
+{
+    /** @param list<E> $items */
+    public function __construct(public array $items = []) {}
+
+    /** @param E $item */
+    public function add(mixed $item): void { $this->items[] = $item; }
+
+    /**
+     * @template R
+     * @param Closure(E): R $fn
+     * @return self<R>
+     */
+    public function map(Closure $fn): self
+    {
+        $out = [];
+        foreach ($this->items as $item) {
+            $out[] = $fn($item);
+        }
+
+        return new self($out);
+    }
+}
+
+/** @var array{a: int} $shape */
+$shape = ['a' => 1];
+if (isset($shape['a'])) { unset($shape['a']); }
+
+$box = new SingleLineTemplateBindDrift([1]);
+$box->
+    /** @template-bind <non-empty-string> */
+    map(fn (int $n): string => '');
+PHP;
+
+            $transformed = StreamWrapper::transformSource($source);
+
+            expect(StreamWrapper::getParser()->parse($transformed))->not()->toBeNull()
+                ->and(substr_count($transformed, "\n"))->toBe(substr_count($source, "\n"))
+            ;
+
+            $origLines = explode("\n", $source);
+            $transLines = explode("\n", $transformed);
+
+            foreach (
+                [
+                    ['            $out[] = $fn($item);', '            $out[] = $fn($item);'],
+                    ["    map(fn (int \$n): string => '');", "map(fn (int \$n): string => '')"],
+                ] as [$anchor, $expected]
+            ) {
+                $idx = array_search($anchor, $origLines, true);
+                expect($idx)->not()->toBeFalse()
+                    ->and($transLines[$idx])->toContain($expected)
+                ;
+            }
+        });
+    });
 });

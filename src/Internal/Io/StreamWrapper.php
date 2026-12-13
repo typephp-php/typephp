@@ -308,16 +308,6 @@ final class StreamWrapper implements StreamWrapperInterface
             $printer = self::getPrinter();
             $transformed = $printer->printFormatPreserving($newStmts, $oldStmts, $oldTokens);
 
-            $transformed = self::neutralizeTrailingLineComments($transformed);
-
-            if (str_contains($transformed, '/*__TYPEPHP_INJECTED_START__*/')) {
-                $transformed = preg_replace(
-                    '/[ \t]*\r?\n[ \t]*\/\*__TYPEPHP_INJECTED_START__\*\//',
-                    ' /*__TYPEPHP_INJECTED_START__*/',
-                    $transformed
-                ) ?? $transformed;
-            }
-
             $transformedLineCount = substr_count($transformed, "\n");
             $drift = $transformedLineCount - $originalLineCount;
 
@@ -326,66 +316,9 @@ final class StreamWrapper implements StreamWrapperInterface
                 $transformed .= str_repeat($nl, abs($drift));
             }
 
-            return str_replace(['/*__TYPEPHP_INJECTED_START__*/', '/*__TYPEPHP_INJECTED_END__*/'], '', $transformed);
+            return $transformed;
         } finally {
             CacheManager::endDependencyTracking($filePath);
-        }
-    }
-
-    /**
-     * Safely neutralises trailing single-line comments (// or #) preceding an injected check
-     * into block comments without corrupting string literals containing '//' or '#'.
-     */
-    private static function neutralizeTrailingLineComments(string $code): string
-    {
-        if (! str_contains($code, '/*__TYPEPHP_INJECTED_START__*/')) {
-            return $code;
-        }
-
-        try {
-            $tokens = \PhpToken::tokenize($code);
-            $count = \count($tokens);
-            $result = '';
-
-            for ($i = 0; $i < $count; $i++) {
-                $token = $tokens[$i];
-
-                if ($token->id === T_COMMENT && (str_starts_with($token->text, '//') || str_starts_with($token->text, '#'))) {
-                    $isPrecedingInjection = false;
-
-                    for ($j = $i + 1; $j < $count; $j++) {
-                        $next = $tokens[$j];
-                        if ($next->id === T_WHITESPACE) {
-                            continue;
-                        }
-                        if ($next->id === T_COMMENT && str_starts_with($next->text, '/*__TYPEPHP_INJECTED_START__*/')) {
-                            $isPrecedingInjection = true;
-                        }
-
-                        break;
-                    }
-
-                    if ($isPrecedingInjection) {
-                        $commentText = rtrim($token->text, "\r\n");
-                        $trailingNewlines = substr($token->text, \strlen($commentText));
-                        $cleaned = str_starts_with($commentText, '//')
-                            ? substr($commentText, 2)
-                            : substr($commentText, 1);
-                        $cleaned = str_replace('*/', '* /', trim($cleaned));
-                        $result .= ($cleaned !== '' ? '/* ' . $cleaned . ' */' : '/* */') . $trailingNewlines;
-
-                        continue;
-                    }
-                }
-
-                $result .= $token->text;
-            }
-
-            return $result;
-        } catch (\Throwable $e) {
-            DebugLog::swallowed($e); // @codeCoverageIgnore
-
-            return $code;
         }
     }
 
