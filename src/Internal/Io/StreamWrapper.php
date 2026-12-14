@@ -15,6 +15,7 @@ use TypePHP\Internal\Ast\TypePHPPrinter;
 use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\Config;
+use TypePHP\Internal\Util\FileFilter;
 use TypePHP\Internal\Util\IgnoreManager;
 use TypePHP\Internal\Util\PathMatcher;
 
@@ -130,6 +131,96 @@ final class StreamWrapper implements StreamWrapperInterface
      * Whether telemetry tracking is explicitly forced (e.g. in tests).
      */
     private static bool $forceTelemetry = false;
+
+    /**
+     * Registered Phase 1 source preprocessors keyed by lowercase extension without leading dot (e.g. 'tphp').
+     *
+     * @var array<string, \Closure(string, string): string>
+     */
+    private static array $preprocessors = [];
+
+    /**
+     * Registers a Phase 1 source preprocessor for a custom extension (e.g. 'tphp').
+     *
+     * @param callable(string, string): string $preprocessor
+     */
+    public static function registerPreprocessor(string $extension, callable $preprocessor): void
+    {
+        $ext = ltrim(strtolower(trim($extension)), '.');
+        if ($ext === '') {
+            return;
+        }
+
+        self::$preprocessors[$ext] = \Closure::fromCallable($preprocessor);
+        self::$appFileDecisionCache = [];
+        self::$bypassedPathCache = [];
+        self::$statCache = [];
+        self::$verifiedCachedFiles = [];
+        FileFilter::reset();
+        CacheManager::reset();
+    }
+
+    /**
+     * Unregisters a previously registered source preprocessor.
+     */
+    public static function unregisterPreprocessor(string $extension): void
+    {
+        $ext = ltrim(strtolower(trim($extension)), '.');
+        if ($ext === '') {
+            return;
+        }
+
+        unset(self::$preprocessors[$ext]);
+        self::$appFileDecisionCache = [];
+        self::$bypassedPathCache = [];
+        self::$statCache = [];
+        self::$verifiedCachedFiles = [];
+        FileFilter::reset();
+        CacheManager::reset();
+    }
+
+    /**
+     * @return list<string>
+     */
+    public static function getPreprocessorExtensions(): array
+    {
+        return array_keys(self::$preprocessors);
+    }
+
+    public static function hasPreprocessorExtension(string $filePath): bool
+    {
+        return self::$preprocessors !== [] && self::getPreprocessorForFile($filePath) !== null;
+    }
+
+    public static function preprocessSource(string $source, string $filePath): string
+    {
+        if (self::$preprocessors === [] || $filePath === '') {
+            return $source;
+        }
+
+        $preprocessor = self::getPreprocessorForFile($filePath);
+
+        return $preprocessor !== null ? $preprocessor($source, $filePath) : $source;
+    }
+
+    /**
+     * @return (\Closure(string, string): string)|null
+     */
+    private static function getPreprocessorForFile(string $filePath): ?\Closure
+    {
+        if (self::$preprocessors === []) {
+            return null;
+        }
+
+        $dotPos = strrpos($filePath, '.');
+        if ($dotPos === false) {
+            return null;
+        }
+
+        $ext = strtolower(substr($filePath, $dotPos + 1));
+
+        return self::$preprocessors[$ext] ?? null;
+    }
 
     /**
      * Returns a shared singleton instance of the PHP-Parser parser.
@@ -265,6 +356,10 @@ final class StreamWrapper implements StreamWrapperInterface
         CacheManager::beginDependencyTracking($filePath);
 
         try {
+            if ($filePath !== '' && self::$preprocessors !== []) {
+                $source = self::preprocessSource($source, $filePath);
+            }
+
             if (str_contains($source, '@typephp-ignore-file') || str_contains($source, '@typephp-disable-file')) {
                 if ($filePath !== '') {
                     IgnoreManager::registerIgnoredFile($filePath);
@@ -332,7 +427,7 @@ final class StreamWrapper implements StreamWrapperInterface
     {
         $isInclude = ($options & self::STREAM_OPEN_FOR_INCLUDE) !== 0;
 
-        if (! $isInclude || ($mode !== 'r' && $mode !== 'rb' && $mode !== 'rt') || ! Config::isEnabled()) {
+        if (! $isInclude || ($mode !== 'r' && $mode !== 'rb' && $mode !== 'rt')) {
             return $this->openDirectHandle($path, $mode, $options, $openedPath);
         }
 
@@ -343,7 +438,14 @@ final class StreamWrapper implements StreamWrapperInterface
         }
 
         $isPhp = str_ends_with($path, '.php') || str_ends_with(strtolower($path), '.php');
-        if (! $isPhp) {
+        $hasPreprocessor = self::$preprocessors !== [] && self::hasPreprocessorExtension($path);
+
+        if (! $isPhp && ! $hasPreprocessor) {
+            return $this->openDirectHandle($path, $mode, $options, $openedPath);
+        }
+
+        $isTypePhpEnabled = Config::isEnabled();
+        if (! $isTypePhpEnabled && ! $hasPreprocessor) {
             return $this->openDirectHandle($path, $mode, $options, $openedPath);
         }
 
@@ -364,7 +466,8 @@ final class StreamWrapper implements StreamWrapperInterface
         }
 
         $normalizedRaw = str_replace('\\', '/', $path);
-        if (! PathMatcher::mayPathBeIncluded($normalizedRaw)) {
+        $mayBeIncluded = PathMatcher::mayPathBeIncluded($normalizedRaw);
+        if (! $mayBeIncluded && ! $hasPreprocessor) {
             return $this->openDirectHandle($path, $mode, $options, $openedPath);
         }
 
@@ -399,8 +502,10 @@ final class StreamWrapper implements StreamWrapperInterface
                 }
             }
 
-            if ($resolvedPath === false || ! self::isApplicationFile($path, $resolvedPath)) {
-                if (! $useIncludePath && $resolvedPath !== false) {
+            $isAppFile = $resolvedPath !== false && $mayBeIncluded && self::isApplicationFile($path, $resolvedPath);
+
+            if ($resolvedPath === false || (! $isAppFile && ! $hasPreprocessor)) {
+                if (! $useIncludePath && $resolvedPath !== false && ! $hasPreprocessor) {
                     self::$bypassedPathCache[$path] = true;
                 }
 
@@ -427,13 +532,14 @@ final class StreamWrapper implements StreamWrapperInterface
                     $missingTarget = $target;
                 }
             } else {
+                $instrumentPhase2 = $isAppFile && $isTypePhpEnabled;
                 $success = self::$cacheEnabled
-                    ? $this->openCachedStream($resolvedPath, $mode)
-                    : $this->openMemoryStream($resolvedPath);
+                    ? $this->openCachedStream($resolvedPath, $mode, $instrumentPhase2)
+                    : $this->openMemoryStream($resolvedPath, $instrumentPhase2);
 
                 if ($success) {
                     $openedPath = $resolvedPath;
-                    if (self::shouldTrackTelemetry()) {
+                    if ($instrumentPhase2 && self::shouldTrackTelemetry()) {
                         self::$instrumentedFiles[$resolvedPath] = true;
                     }
                 }
@@ -741,7 +847,9 @@ final class StreamWrapper implements StreamWrapperInterface
         }
 
         if ($result !== false) {
-            $isPhp = str_ends_with($normalized, '.php') || str_ends_with(strtolower($normalized), '.php');
+            $isPhp = str_ends_with($normalized, '.php')
+                || str_ends_with(strtolower($normalized), '.php')
+                || (self::$preprocessors !== [] && self::hasPreprocessorExtension($normalized));
             $isStatic = PathMatcher::isStaticSourcePath($normalized);
 
             if ($isPhp || PathMatcher::isVendorPath($normalized) || $isStatic) {
@@ -985,11 +1093,12 @@ final class StreamWrapper implements StreamWrapperInterface
      */
     private static function isApplicationFile(string $path, string|false $resolvedPath): bool
     {
-        if (! Config::isEnabled()) {
+        if (! Config::isEnabled() || $resolvedPath === false) {
             return false;
         }
 
-        if (! str_ends_with($path, '.php') || $resolvedPath === false) {
+        $isPhp = str_ends_with($path, '.php') || str_ends_with(strtolower($path), '.php');
+        if (! $isPhp && ! self::hasPreprocessorExtension($path)) {
             return false;
         }
 
@@ -1021,7 +1130,7 @@ final class StreamWrapper implements StreamWrapperInterface
     /**
      * Transforms and loads source code in-memory via a RAM stream handle.
      */
-    private function openMemoryStream(string $resolvedPath): bool
+    private function openMemoryStream(string $resolvedPath, bool $instrumentPhase2 = true): bool
     {
         $source = file_get_contents($resolvedPath);
         if ($source === false) {
@@ -1031,7 +1140,9 @@ final class StreamWrapper implements StreamWrapperInterface
         self::register();
 
         try {
-            $transformed = self::transformSource($source, $resolvedPath);
+            $transformed = $instrumentPhase2
+                ? self::transformSource($source, $resolvedPath)
+                : self::preprocessSource($source, $resolvedPath);
         } finally {
             self::unregister();
         }
@@ -1049,12 +1160,12 @@ final class StreamWrapper implements StreamWrapperInterface
     /**
      * Transforms, persists, and loads cached source code from disk in a single handle open.
      */
-    private function openCachedStream(string $resolvedPath, string $mode): bool
+    private function openCachedStream(string $resolvedPath, string $mode, bool $instrumentPhase2 = true): bool
     {
-        $cachedFile = CacheManager::getCachedFilePath($resolvedPath);
+        $cachedFile = CacheManager::getCachedFilePath($resolvedPath, $instrumentPhase2);
 
         if (! CacheManager::ensureSecureCacheDir()) {
-            return $this->openMemoryStream($resolvedPath);
+            return $this->openMemoryStream($resolvedPath, $instrumentPhase2);
         }
 
         if (! isset(self::$verifiedCachedFiles[$cachedFile])) {
@@ -1067,13 +1178,15 @@ final class StreamWrapper implements StreamWrapperInterface
                 self::register();
 
                 try {
-                    $transformed = self::transformSource($source, $resolvedPath);
+                    $transformed = $instrumentPhase2
+                        ? self::transformSource($source, $resolvedPath)
+                        : self::preprocessSource($source, $resolvedPath);
                 } finally {
                     self::unregister();
                 }
 
                 if (! CacheManager::writeCachedFileSafely($cachedFile, $transformed, $resolvedPath)) {
-                    return $this->openMemoryStream($resolvedPath);
+                    return $this->openMemoryStream($resolvedPath, $instrumentPhase2);
                 }
             }
 

@@ -159,6 +159,26 @@ final class ContractVisitor extends NodeVisitorAbstract
     }
 
     /**
+     * Custom class file locators for non-.php extensions (e.g. .tphp PSR-4 / classmap).
+     *
+     * @var list<\Closure(string): ?string>
+     */
+    private static array $classLocators = [];
+
+    /**
+     * @param callable(string): ?string $locator
+     */
+    public static function registerClassLocator(callable $locator): void
+    {
+        self::$classLocators[] = \Closure::fromCallable($locator);
+    }
+
+    public static function clearClassLocators(): void
+    {
+        self::$classLocators = [];
+    }
+
+    /**
      * @var array<string, array<string, string>>
      */
     private array $localClassPropertyTypes = [];
@@ -3364,12 +3384,18 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         try {
-            return @file_get_contents($filePath);
+            $source = @file_get_contents($filePath);
         } finally {
             if ($wasRegistered) {
                 StreamWrapper::register();
             }
         }
+
+        if ($source !== false && StreamWrapper::hasPreprocessorExtension($filePath)) {
+            return StreamWrapper::preprocessSource($source, $filePath);
+        }
+
+        return $source;
     }
 
     /**
@@ -3396,20 +3422,34 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
+        foreach (self::$classLocators as $locator) {
+            $file = $locator($fqcn);
+            if (\is_string($file) && $file !== '' && is_file($file)) {
+                return $file;
+            }
+        }
+
         if ($currentFile !== '') {
             $dir = \dirname($currentFile);
+            $extensions = ['php', ...StreamWrapper::getPreprocessorExtensions()];
+
             if ($currentNamespace !== null && $currentNamespace !== '' && str_starts_with($fqcn, $currentNamespace . '\\')) {
                 $rel = substr($fqcn, \strlen($currentNamespace) + 1);
-                $candidate = $dir . '/' . str_replace('\\', '/', $rel) . '.php';
-                if (is_file($candidate)) {
-                    return $candidate;
+                $relPath = str_replace('\\', '/', $rel);
+                foreach ($extensions as $ext) {
+                    $candidate = $dir . '/' . $relPath . '.' . $ext;
+                    if (is_file($candidate)) {
+                        return $candidate;
+                    }
                 }
             }
 
             $short = ($pos = strrpos($fqcn, '\\')) !== false ? substr($fqcn, $pos + 1) : $fqcn;
-            $candidate = $dir . '/' . $short . '.php';
-            if (is_file($candidate)) {
-                return $candidate;
+            foreach ($extensions as $ext) {
+                $candidate = $dir . '/' . $short . '.' . $ext;
+                if (is_file($candidate)) {
+                    return $candidate;
+                }
             }
         }
 

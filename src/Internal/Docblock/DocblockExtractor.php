@@ -25,6 +25,7 @@ use PHPStan\PhpDocParser\Parser\PhpDocParser;
 use PHPStan\PhpDocParser\Parser\TokenIterator;
 use PHPStan\PhpDocParser\Parser\TypeParser;
 use PHPStan\PhpDocParser\ParserConfig;
+use TypePHP\Internal\Ast\ContractVisitor;
 use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Resolver\HierarchyResolver;
 use TypePHP\Internal\Resolver\SpecialTypeResolver;
@@ -983,8 +984,31 @@ final class DocblockExtractor
         }
 
         $fqcnSource = SpecialTypeResolver::resolveFqcn($rawFrom, $ref);
+        $refFile = $ref->getFileName();
+        $refNs = $ref instanceof \ReflectionMethod
+            ? $ref->getDeclaringClass()->getNamespaceName()
+            : $ref->getNamespaceName();
 
-        return self::resolveImportedTypeAlias($fqcnSource, $importTag->importedAlias, $visited);
+        if (
+            ! str_starts_with($rawFrom, '\\')
+            && $fqcnSource === $rawFrom
+            && $refNs !== ''
+            && ! str_contains($rawFrom, '\\')
+            && ! class_exists($rawFrom, false)
+            && ! interface_exists($rawFrom, false)
+            && ! trait_exists($rawFrom, false)
+            && ! enum_exists($rawFrom, false)
+        ) {
+            $fqcnSource = $refNs . '\\' . $rawFrom;
+        }
+
+        return self::resolveImportedTypeAlias(
+            $fqcnSource,
+            $importTag->importedAlias,
+            $visited,
+            $refFile !== false ? $refFile : '',
+            $refNs
+        );
     }
 
     /**
@@ -992,8 +1016,13 @@ final class DocblockExtractor
      *
      * @param array<string, true> $visited
      */
-    public static function resolveImportedTypeAlias(string $fqcn, string $importedAlias, array $visited = []): TypeNode|GenericTypeAlias|null
-    {
+    public static function resolveImportedTypeAlias(
+        string $fqcn,
+        string $importedAlias,
+        array $visited = [],
+        string $currentFile = '',
+        ?string $currentNamespace = null
+    ): TypeNode|GenericTypeAlias|null {
         while (ClassNameValidator::isValid($fqcn) && (class_exists($fqcn) || interface_exists($fqcn) || trait_exists($fqcn) || enum_exists($fqcn))) {
             $chainKey = 'class:' . $fqcn . '::' . $importedAlias;
             if (isset($visited[$chainKey])) {
@@ -1041,6 +1070,13 @@ final class DocblockExtractor
                 DebugLog::swallowed($e); // @codeCoverageIgnore
 
                 return null;
+            }
+        }
+
+        if (ClassNameValidator::isValid($fqcn)) {
+            $astAliases = ContractVisitor::resolveClassAliasesNoAutoload($fqcn, [], [], $currentFile, $currentNamespace);
+            if (isset($astAliases[$importedAlias])) {
+                return $astAliases[$importedAlias];
             }
         }
 

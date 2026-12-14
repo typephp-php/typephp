@@ -66,6 +66,13 @@ final class PathMatcher
     private static array $mayIncludeCache = [];
 
     /**
+     * Externally registered library paths treated as internal (e.g. .tphp transpiler/autoloader).
+     *
+     * @var list<array{path: string, isDir: bool}>
+     */
+    private static array $registeredInternalPaths = [];
+
+    /**
      * Resets compiled pattern, prefix, directory, and canonical path caches.
      */
     public static function reset(): void
@@ -79,6 +86,41 @@ final class PathMatcher
         self::$cachedLibSrcDir = null;
         self::$cachedLibBinPath = null;
         CacheManager::reset();
+    }
+
+    /**
+     * Registers a directory or file path as library-internal.
+     */
+    public static function registerInternalPath(string $path): void
+    {
+        if ($path === '') {
+            return;
+        }
+
+        $real = realpath($path);
+        $target = $real !== false ? $real : $path;
+        $canon = strtolower(self::canonicalizePath(self::normalizePath($target)));
+        $isDir = is_dir($target);
+
+        if ($isDir) {
+            $canon = rtrim($canon, '/') . '/';
+        }
+
+        foreach (self::$registeredInternalPaths as $existing) {
+            if ($existing['path'] === $canon && $existing['isDir'] === $isDir) {
+                return;
+            }
+        }
+
+        self::$registeredInternalPaths[] = ['path' => $canon, 'isDir' => $isDir];
+    }
+
+    /**
+     * Clears all externally registered internal library paths.
+     */
+    public static function clearInternalPaths(): void
+    {
+        self::$registeredInternalPaths = [];
     }
 
     /**
@@ -231,6 +273,16 @@ final class PathMatcher
         $canon = self::canonicalizePath($normalizedPath);
         $lowerCanon = strtolower($canon);
         $lowerLibSrcDir = strtolower($libSrcDir);
+
+        foreach (self::$registeredInternalPaths as $entry) {
+            if ($entry['isDir']) {
+                if (str_starts_with($lowerCanon, $entry['path']) || ($lowerCanon . '/') === $entry['path']) {
+                    return true;
+                }
+            } elseif ($lowerCanon === $entry['path']) {
+                return true;
+            }
+        }
 
         if (
             (self::$cachedLibBinPath !== null && self::$cachedLibBinPath !== '' && $lowerCanon === self::$cachedLibBinPath)

@@ -87,9 +87,9 @@ final class CacheManager
             return;
         }
 
-        unset(self::$cacheKeyMap[$path]);
+        unset(self::$cacheKeyMap[$path], self::$cacheKeyMap[$path . "\0p1"]);
         $norm = str_replace('\\', '/', $path);
-        unset(self::$cacheKeyMap[$norm]);
+        unset(self::$cacheKeyMap[$norm], self::$cacheKeyMap[$norm . "\0p1"]);
     }
 
     public static function beginDependencyTracking(string $targetFile): void
@@ -221,22 +221,25 @@ final class CacheManager
 
     /**
      * Generates a unique cache key for a given file path based on its mtime, version prefix,
-     * and the configuration the transformation depends on.
+     * phase mode, and the configuration the transformation depends on.
      */
-    public static function getCacheKey(string $resolvedPath): string
+    public static function getCacheKey(string $resolvedPath, bool $instrumentPhase2 = true): string
     {
-        if (isset(self::$cacheKeyMap[$resolvedPath])) {
-            return self::$cacheKeyMap[$resolvedPath];
+        $mapKey = $instrumentPhase2 ? $resolvedPath : ($resolvedPath . "\0p1");
+        if (isset(self::$cacheKeyMap[$mapKey])) {
+            return self::$cacheKeyMap[$mapKey];
         }
+
+        $phaseSuffix = $instrumentPhase2 ? '' : ':phase1';
 
         if (Config::isCacheCheckMtimeEnabled()) {
             $mtime = @filemtime($resolvedPath);
             $mtimeStr = $mtime !== false ? (string) $mtime : '0';
 
-            return self::$cacheKeyMap[$resolvedPath] = hash('xxh128', self::VERSION_PREFIX . self::getTransformFingerprint() . $resolvedPath . $mtimeStr);
+            return self::$cacheKeyMap[$mapKey] = hash('xxh128', self::VERSION_PREFIX . self::getTransformFingerprint() . $phaseSuffix . $resolvedPath . $mtimeStr);
         }
 
-        return self::$cacheKeyMap[$resolvedPath] = hash('xxh128', self::VERSION_PREFIX . self::getTransformFingerprint() . $resolvedPath);
+        return self::$cacheKeyMap[$mapKey] = hash('xxh128', self::VERSION_PREFIX . self::getTransformFingerprint() . $phaseSuffix . $resolvedPath);
     }
 
     /**
@@ -261,6 +264,7 @@ final class CacheManager
                 . (Config::isEliminateStaticallyProvenChecksEnabled() ? '1' : '0')
                 // FunctionContractInjector::collectTrustedParamTypes() only trusts params in 'throw' mode.
                 . (Config::getOnViolation() === 'throw' ? '1' : '0')
+                . implode(',', StreamWrapper::getPreprocessorExtensions())
                 . (Config::isCacheCheckMtimeEnabled() ? StubManager::getFilesFingerprint() : '')
         );
     }
@@ -268,9 +272,9 @@ final class CacheManager
     /**
      * Returns the full absolute disk path to the cached transformed PHP file.
      */
-    public static function getCachedFilePath(string $resolvedPath): string
+    public static function getCachedFilePath(string $resolvedPath, bool $instrumentPhase2 = true): string
     {
-        return self::getCacheDir() . '/' . self::getCacheKey($resolvedPath) . '.php';
+        return self::getCacheDir() . '/' . self::getCacheKey($resolvedPath, $instrumentPhase2) . '.php';
     }
 
     /**
@@ -534,9 +538,11 @@ final class CacheManager
 
         $files = [];
         $seen = [];
+        $allowedExtensions = ['php', ...StreamWrapper::getPreprocessorExtensions()];
 
         foreach (array_unique($rootsToScan) as $root) {
-            if (is_file($root) && str_ends_with(strtolower($root), '.php')) {
+            $rootExt = strtolower(pathinfo($root, PATHINFO_EXTENSION));
+            if (is_file($root) && \in_array($rootExt, $allowedExtensions, true)) {
                 $realPath = realpath($root);
                 if ($realPath !== false) {
                     $path = str_replace('\\', '/', $realPath);
@@ -559,7 +565,7 @@ final class CacheManager
                 );
 
                 foreach ($iterator as $fileInfo) {
-                    if ($fileInfo instanceof \SplFileInfo && $fileInfo->isFile() && strtolower($fileInfo->getExtension()) === 'php') {
+                    if ($fileInfo instanceof \SplFileInfo && $fileInfo->isFile() && \in_array(strtolower($fileInfo->getExtension()), $allowedExtensions, true)) {
                         $realPath = $fileInfo->getRealPath();
                         if ($realPath !== false) {
                             $path = str_replace('\\', '/', $realPath);

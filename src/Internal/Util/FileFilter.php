@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace TypePHP\Internal\Util;
 
+use TypePHP\Internal\Io\StreamWrapper;
+
 /**
  * @internal Checks file paths against vendor directories, file extensions, and user-configured include/exclude globs.
  */
@@ -43,7 +45,7 @@ final class FileFilter
 
         $lower = strtolower($normalizedPath);
 
-        if (! str_ends_with($lower, '.php')) {
+        if (! str_ends_with($lower, '.php') && ! StreamWrapper::hasPreprocessorExtension($lower)) {
             return self::$pathFilterCache[$normalizedPath] = true;
         }
 
