@@ -179,6 +179,16 @@ final class ContractVisitor extends NodeVisitorAbstract
     private array $localMethodDocs = [];
 
     /**
+     * @var array<string, array{parent: Node\Name, ns: string}>
+     */
+    private array $localClassExtends = [];
+
+    /**
+     * @var array<string, array<string, true>>
+     */
+    private array $localClassDeclaredMethods = [];
+
+    /**
      * Stack of active alias maps for functions, methods, closures, and arrow functions.
      *
      * @var list<array<string, TypeNode|GenericTypeAlias>>
@@ -324,11 +334,15 @@ final class ContractVisitor extends NodeVisitorAbstract
                 && $stmt->name !== null
             ) {
                 $fqcn = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
+                if ($stmt instanceof Node\Stmt\Class_ && $stmt->extends !== null) {
+                    $this->localClassExtends[$fqcn] = ['parent' => $stmt->extends, 'ns' => $namespace];
+                }
                 foreach ($stmt->stmts as $member) {
                     if ($member instanceof Node\Stmt\ClassMethod) {
+                        $mName = $member->name->toString();
+                        $this->localClassDeclaredMethods[$fqcn][strtolower($mName)] = true;
                         $mDoc = $member->getDocComment();
                         if ($mDoc !== null && (str_contains($mDoc->getText(), '-type') || str_contains($mDoc->getText(), 'import-type'))) {
-                            $mName = $member->name->toString();
                             $this->localMethodDocs[$fqcn][$mName] = ['doc' => $mDoc->getText(), 'ns' => $namespace];
                         }
                     }
@@ -1341,6 +1355,51 @@ final class ContractVisitor extends NodeVisitorAbstract
         return $result;
     }
 
+    private function hasInternalClassOrMethodStubForAst(string $fqcn, string $methodName): bool
+    {
+        $fqcn = ltrim($fqcn, '\\');
+        if (StubManager::hasInternalClassOrMethodStub($fqcn, $methodName)) {
+            return true;
+        }
+
+        $lowerMethod = strtolower($methodName);
+        if (! StubManager::isStubbedInternalMethodName($methodName)) {
+            return false;
+        }
+
+        $curr = $fqcn;
+        $visited = [];
+        while (isset($this->localClassExtends[$curr]) && ! isset($visited[$curr])) {
+            $visited[$curr] = true;
+            if (isset($this->localClassDeclaredMethods[$curr][$lowerMethod])) {
+                return false;
+            }
+
+            $parentNode = $this->localClassExtends[$curr]['parent'];
+            $parentNs = $this->localClassExtends[$curr]['ns'];
+            $rawParent = $parentNode->toString();
+
+            if ($parentNode->isFullyQualified()) {
+                $parentFqcn = $rawParent;
+            } else {
+                $resolved = $this->currentFile !== ''
+                    ? SpecialTypeResolver::resolveFqcnForFile($rawParent, $this->currentFile, false, $parentNs)
+                    : $rawParent;
+                $parentFqcn = ($resolved === $rawParent && $parentNs !== '' && ! class_exists($rawParent, false))
+                    ? $parentNs . '\\' . $rawParent
+                    : $resolved;
+            }
+
+            if (StubManager::hasInternalClassOrMethodStub($parentFqcn, $methodName)) {
+                return true;
+            }
+
+            $curr = ltrim($parentFqcn, '\\');
+        }
+
+        return false;
+    }
+
     private function wrapInternalStubNew(Node\Expr\New_ $node): ?Node\Expr
     {
         if (
@@ -1353,7 +1412,7 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         $fqcn = $this->resolveClassNameFromNode($node->class);
-        if ($fqcn === null || ! StubManager::hasInternalClassOrMethodStub($fqcn, '__construct')) {
+        if ($fqcn === null || ! $this->hasInternalClassOrMethodStubForAst($fqcn, '__construct')) {
             return null;
         }
 
@@ -1521,7 +1580,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
 
             $fqcn = $this->resolveClassNameFromNode($node->class);
-            if ($fqcn === null || ! StubManager::hasInternalClassOrMethodStub($fqcn, $methodName)) {
+            if ($fqcn === null || ! $this->hasInternalClassOrMethodStubForAst($fqcn, $methodName)) {
                 return null;
             }
 

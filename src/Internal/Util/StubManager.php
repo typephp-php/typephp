@@ -238,7 +238,8 @@ final class StubManager
         }
 
         if (! class_exists($className, false) && ! interface_exists($className, false) && ! class_exists($className)) {
-            return self::$internalClassCache[$className] = false;
+            // Do not cache: at AST transform time a class declared in the same file has not been executed yet.
+            return false;
         }
 
         try {
@@ -252,8 +253,8 @@ final class StubManager
     }
 
     /**
-     * Returns true if $className is a built-in internal PHP class and has a method stub
-     * for $methodName (directly on $className or inherited from a stubbed ancestor/interface).
+     * Returns true if $className is a built-in internal PHP class (or a subclass inheriting an unoverridden
+     * internal method) and has a method stub for $methodName (directly or inherited from a stubbed ancestor/interface).
      */
     public static function hasInternalClassOrMethodStub(string $className, string $methodName): bool
     {
@@ -271,14 +272,17 @@ final class StubManager
         }
 
         if (! class_exists($className, false) && ! interface_exists($className, false) && ! class_exists($className)) {
-            return self::$internalMethodStubCache[$className][$lowerMethod] = false;
+            // Do not cache: at AST transform time a class declared in the same file has not been executed yet.
+            return false;
         }
 
         try {
             /** @var class-string<object> $className */
             $ref = new \ReflectionClass($className);
             if (! $ref->isInternal()) {
-                return self::$internalMethodStubCache[$className][$lowerMethod] = false;
+                if (! $ref->hasMethod($methodName) || ! $ref->getMethod($methodName)->isInternal()) {
+                    return self::$internalMethodStubCache[$className][$lowerMethod] = false;
+                }
             }
 
             if (self::findCaseInsensitiveMethodStub($className, $lowerMethod) !== null) {

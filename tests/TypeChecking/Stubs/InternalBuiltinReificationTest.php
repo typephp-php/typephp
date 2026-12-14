@@ -387,4 +387,86 @@ PHP;
             expect($invalidPushItem)->toThrow(TypeError::class, FixtureBuiltinDog::class);
         });
     });
+
+    test('ArrayObject subclass (@extends ArrayObject<string, FixtureBuiltinDog>) enforces inherited internal methods and constructor', function () use ($runWithBuiltinStub) {
+        $stub = <<<'PHP'
+<?php
+
+/**
+ * @template TKey of array-key
+ * @template TValue
+ */
+class ArrayObject
+{
+    /** @param array<TKey, TValue>|object $array */
+    public function __construct(array|object $array = [], int $flags = 0, string $iteratorClass = ArrayIterator::class) {}
+
+    /**
+     * @param TKey|null $key
+     * @param TValue $value
+     */
+    public function offsetSet(mixed $key, mixed $value): void {}
+
+    /**
+     * @param TKey $key
+     * @return TValue
+     */
+    public function offsetGet(mixed $key): mixed {}
+
+    /** @param TValue $value */
+    public function append(mixed $value): void {}
+}
+PHP;
+
+        $runner = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/**
+ * @extends ArrayObject<string, FixtureBuiltinDog>
+ */
+class FixtureDogArrayObject extends ArrayObject
+{
+}
+
+$dogs = new FixtureDogArrayObject();
+$dogs->offsetSet('a', new FixtureBuiltinDog('Rex'));
+
+return [
+    'dogs' => $dogs,
+    'offsetSetInvalidValue' => static fn () => $dogs->offsetSet('b', new FixtureBuiltinCar()),
+    'offsetSetInvalidKey' => static fn () => $dogs->offsetSet(123, new FixtureBuiltinDog('Rex')),
+    'offsetGetInvalidKey' => static fn () => $dogs->offsetGet(123),
+    'appendInvalidValue' => static fn () => $dogs->append(new FixtureBuiltinCar()),
+    'ctorInvalidValue' => static fn () => new FixtureDogArrayObject(['a' => new FixtureBuiltinCar()]),
+];
+PHP;
+
+        $runWithBuiltinStub($stub, $runner, static function (array $res): void {
+            /** @var ArrayObject<string, FixtureBuiltinDog> $dogs */
+            $dogs = $res['dogs'];
+            /** @var Closure(): mixed $offsetSetInvalidValue */
+            $offsetSetInvalidValue = $res['offsetSetInvalidValue'];
+            /** @var Closure(): mixed $offsetSetInvalidKey */
+            $offsetSetInvalidKey = $res['offsetSetInvalidKey'];
+            /** @var Closure(): mixed $offsetGetInvalidKey */
+            $offsetGetInvalidKey = $res['offsetGetInvalidKey'];
+            /** @var Closure(): mixed $appendInvalidValue */
+            $appendInvalidValue = $res['appendInvalidValue'];
+            /** @var Closure(): mixed $ctorInvalidValue */
+            $ctorInvalidValue = $res['ctorInvalidValue'];
+
+            expect(TypePHP::getGenericTypes($dogs))->toBe([
+                'TKey' => 'string',
+                'TValue' => FixtureBuiltinDog::class,
+            ]);
+
+            expect($offsetSetInvalidValue)->toThrow(TypeError::class, FixtureBuiltinDog::class);
+            expect($offsetSetInvalidKey)->toThrow(TypeError::class, 'string');
+            expect($offsetGetInvalidKey)->toThrow(TypeError::class, 'string');
+            expect($appendInvalidValue)->toThrow(TypeError::class, FixtureBuiltinDog::class);
+            expect($ctorInvalidValue)->toThrow(TypeError::class, FixtureBuiltinDog::class);
+        });
+    });
 });
