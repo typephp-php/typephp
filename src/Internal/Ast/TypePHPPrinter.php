@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace TypePHP\Internal\Ast;
 
+use PhpParser\Comment;
 use PhpParser\Node;
 use PhpParser\PrettyPrinter\Standard;
 use PhpParser\PrettyPrinterAbstract;
@@ -68,8 +69,18 @@ final class TypePHPPrinter extends Standard
             return '(' . parent::p($node, PrettyPrinterAbstract::MAX_PRECEDENCE, PrettyPrinterAbstract::MAX_PRECEDENCE, $parentFormatPreserved) . ')';
         }
 
-        if ($node instanceof Node\Expr\StaticCall && $node->getAttribute('typephp_multiline_call') !== null) {
-            return $this->printMultilineStaticCall($node);
+        if ($this->injectedDepth === 0) {
+            if ($node instanceof Node\Expr\StaticCall && $node->getAttribute('typephp_multiline_call') !== null) {
+                return $this->printMultilineStaticCall($node);
+            }
+
+            if ($node instanceof Node\Expr\MethodCall && $node->getAttribute('typephp_multiline_call') !== null) {
+                return $this->printMultilineMethodCall($node);
+            }
+
+            if ($node instanceof Node\Expr\Array_ && $node->getAttribute('typephp_multiline_array') !== null) {
+                return $this->printMultilineArray($node);
+            }
         }
 
         $isInjected = $node instanceof Node\Stmt && $node->getAttribute('typephp_injected') === true;
@@ -105,43 +116,196 @@ final class TypePHPPrinter extends Standard
     }
 
     /**
-     * Prints a wrapped constructor StaticCall while preserving the exact start/end lines
-     * of its forwarded multi-line constructor arguments.
+     * Prints a wrapped StaticCall while preserving the exact start/end lines
+     * of its forwarded multi-line arguments and comments.
      */
     private function printMultilineStaticCall(Node\Expr\StaticCall $node): string
     {
         /** @var array{startLine: int, endLine: int, forwardedStartIndex: int} $info */
         $info = $node->getAttribute('typephp_multiline_call');
-        $startLine = $info['startLine'];
-        $endLine = $info['endLine'];
-        $fwdStart = $info['forwardedStartIndex'];
+        $prefix = $this->p($node->class) . '::' . $this->p($node->name) . '(';
 
-        $prefixArgs = [];
-        for ($i = 0; $i < $fwdStart && isset($node->args[$i]); $i++) {
-            $prefixArgs[] = $this->p($node->args[$i]);
+        return $this->printMultilineCallArgs($prefix, $node->args, $info['startLine'], $info['endLine'], $info['forwardedStartIndex']);
+    }
+
+    /**
+     * Prints a wrapped MethodCall while preserving the exact start/end lines
+     * of its forwarded multi-line arguments and comments.
+     */
+    private function printMultilineMethodCall(Node\Expr\MethodCall $node): string
+    {
+        /** @var array{startLine: int, endLine: int, forwardedStartIndex: int} $info */
+        $info = $node->getAttribute('typephp_multiline_call');
+        $prefix = $this->pDereferenceLhs($node->var) . '->' . $this->pObjectProperty($node->name) . '(';
+
+        return $this->printMultilineCallArgs($prefix, $node->args, $info['startLine'], $info['endLine'], $info['forwardedStartIndex']);
+    }
+
+    /**
+     * Prints a synthetic Array_ node (e.g. for by-ref internal stub argument capture)
+     * while preserving each original argument's line number and comments.
+     */
+    private function printMultilineArray(Node\Expr\Array_ $node): string
+    {
+        /** @var array{startLine: int, itemsMeta: array<int, array{startLine: int, comments: array<Comment>}>} $info */
+        $info = $node->getAttribute('typephp_multiline_array');
+        $cursorLine = $info['startLine'];
+        $itemsMeta = $info['itemsMeta'];
+
+        $output = '[';
+        $hasPrintedItem = false;
+        $itemIdx = 0;
+
+        foreach ($node->items as $item) {
+            if ($item === null) {
+                $itemIdx++;
+
+                continue;
+            }
+
+            $meta = $itemsMeta[$itemIdx] ?? ['startLine' => $item->getStartLine(), 'comments' => $item->getComments()];
+            $output .= $this->printPositionedItem($item, $meta['comments'], $meta['startLine'], $hasPrintedItem, $cursorLine);
+            $hasPrintedItem = true;
+            $itemIdx++;
         }
 
-        $output = $this->p($node->class) . '::' . $this->p($node->name) . '(' . implode(', ', $prefixArgs);
-        $cursorLine = $startLine + substr_count($output, "\n");
+        return $output . ']';
+    }
 
-        $totalArgs = \count($node->args);
+    /**
+     * @param array<Node> $args
+     */
+    private function printMultilineCallArgs(
+        string $callPrefix,
+        array $args,
+        int $startLine,
+        int $endLine,
+        int $fwdStart
+    ): string {
+        $prefixArgs = [];
+        for ($i = 0; $i < $fwdStart && isset($args[$i]); $i++) {
+            $prefixArgs[] = $this->p($args[$i]);
+        }
+
+        $hasPrintedArg = $prefixArgs !== [];
+        $output = $callPrefix . implode(', ', $prefixArgs);
+        $cursorLine = $startLine + $this->countFinalNewlines($output);
+
+        $totalArgs = \count($args);
         for ($i = $fwdStart; $i < $totalArgs; $i++) {
-            $arg = $node->args[$i];
-            $comments = $arg->getComments();
-            $argStartLine = $comments !== [] ? $comments[0]->getStartLine() : $arg->getStartLine();
-            $leadingNewlines = ($argStartLine > $cursorLine) ? ($argStartLine - $cursorLine) : 0;
+            if (! isset($args[$i])) {
+                continue;
+            }
 
-            $printedArg = $this->p($arg);
-            $argNewlines = substr_count($printedArg, "\n");
-
-            $output .= ($leadingNewlines > 0 ? ',' . str_repeat("\n", $leadingNewlines) : ', ') . $printedArg;
-            $cursorLine += $leadingNewlines + $argNewlines;
+            $arg = $args[$i];
+            $output .= $this->printPositionedItem($arg, $arg->getComments(), $arg->getStartLine(), $hasPrintedArg, $cursorLine);
+            $hasPrintedArg = true;
         }
 
         $trailingNewlines = ($endLine > $cursorLine) ? ($endLine - $cursorLine) : 0;
-        $output .= str_repeat("\n", $trailingNewlines) . ')';
+        $output .= str_repeat($this->nl, $trailingNewlines) . ')';
 
         return $output;
+    }
+
+    /**
+     * Prints an argument or array item at its original source line, preserving
+     * attached comments and exact line gaps before the item.
+     *
+     * @param array<Comment> $comments
+     */
+    private function printPositionedItem(
+        Node $item,
+        array $comments,
+        int $itemStartLine,
+        bool $needsComma,
+        int &$cursorLine
+    ): string {
+        $chunk = '';
+
+        if ($comments !== []) {
+            $firstCommentLine = $comments[0]->getStartLine();
+            $leadingGap = ($firstCommentLine > $cursorLine) ? ($firstCommentLine - $cursorLine) : 0;
+
+            if ($needsComma) {
+                $chunk .= $leadingGap > 0 ? ',' . str_repeat($this->nl, $leadingGap) : ', ';
+            } elseif ($leadingGap > 0) {
+                $chunk .= str_repeat($this->nl, $leadingGap);
+            }
+            $cursorLine += $leadingGap;
+
+            $lastWasLineComment = false;
+            foreach ($comments as $cIdx => $comment) {
+                if ($cIdx > 0) {
+                    $cStart = $comment->getStartLine();
+                    $cGap = ($cStart > $cursorLine) ? ($cStart - $cursorLine) : 0;
+                    if ($lastWasLineComment && $cGap === 0) {
+                        $cGap = 1;
+                    }
+                    if ($cGap > 0) {
+                        $chunk .= str_repeat($this->nl, $cGap);
+                        $cursorLine += $cGap;
+                    } else {
+                        $chunk .= ' ';
+                    }
+                }
+
+                $cText = rtrim($comment->getText(), "\r\n");
+                $chunk .= $cText;
+                $cursorLine += substr_count($cText, "\n");
+                $lastWasLineComment = str_starts_with($cText, '//') || (str_starts_with($cText, '#') && ! str_starts_with($cText, '#['));
+            }
+
+            $argGap = ($itemStartLine > $cursorLine) ? ($itemStartLine - $cursorLine) : 0;
+            if ($lastWasLineComment && $argGap === 0) {
+                $argGap = 1;
+            }
+            if ($argGap > 0) {
+                $chunk .= str_repeat($this->nl, $argGap);
+                $cursorLine += $argGap;
+            } else {
+                $chunk .= ' ';
+            }
+
+            $origComments = $item->getComments();
+            $item->setAttribute('comments', []);
+
+            try {
+                $printedItem = $this->p($item);
+            } finally {
+                $item->setAttribute('comments', $origComments);
+            }
+        } else {
+            $leadingGap = ($itemStartLine > $cursorLine) ? ($itemStartLine - $cursorLine) : 0;
+            if ($needsComma) {
+                $chunk .= $leadingGap > 0 ? ',' . str_repeat($this->nl, $leadingGap) : ', ';
+            } elseif ($leadingGap > 0) {
+                $chunk .= str_repeat($this->nl, $leadingGap);
+            }
+            $cursorLine += $leadingGap;
+
+            $printedItem = $this->p($item);
+        }
+
+        $chunk .= $printedItem;
+        $cursorLine += $this->countFinalNewlines($printedItem);
+
+        return $chunk;
+    }
+
+    /**
+     * Counts the exact number of newlines a printed fragment will occupy after
+     * injected statement markers are finalized.
+     */
+    private function countFinalNewlines(string $fragment): int
+    {
+        if (! str_contains($fragment, self::MARKER_START)) {
+            return substr_count($fragment, "\n");
+        }
+
+        $finalized = $this->finalizeInjectedOutput('<?php ' . $fragment);
+
+        return substr_count($finalized, "\n");
     }
 
     /**

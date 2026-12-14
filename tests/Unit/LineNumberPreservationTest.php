@@ -1910,4 +1910,339 @@ PHP;
             }
         });
     });
+
+    describe('Internal Stub Call Line Number Preservation', function () {
+        $createInternalStubFixture = static function (): array {
+            $sysTemp = realpath(sys_get_temp_dir());
+            $baseTemp = str_replace('\\', '/', $sysTemp !== false ? $sysTemp : sys_get_temp_dir());
+            $tempDir = $baseTemp . '/typephp_stub_drift_' . uniqid();
+            mkdir($tempDir, 0777, true);
+
+            $canonicalDir = str_replace('\\', '/', realpath($tempDir) ?: $tempDir);
+            $stubPath = $canonicalDir . '/internal.stub.php';
+
+            $stubCode = <<<'PHP'
+<?php
+
+/**
+ * @template TKey
+ * @template TValue
+ * @template TResult
+ * @param (callable(TValue): TResult)|null $callback
+ * @param array<TKey, TValue> $array
+ * @return array<TKey, TResult>
+ */
+function array_map(?callable $callback, array $array, array ...$arrays): array {}
+
+/**
+ * @template TKey
+ * @template TValue
+ * @param array<TKey, TValue> $array
+ * @param (callable(TValue): bool)|null $callback
+ * @return array<TKey, TValue>
+ */
+function array_filter(array $array, ?callable $callback = null, int $mode = 0): array {}
+
+/**
+ * @template T
+ * @param array<int|string, T> &$array
+ * @param callable(T, T): int $callback
+ * @param-out list<T> $array
+ */
+function usort(array &$array, callable $callback): true {}
+
+/**
+ * @template TValue
+ */
+class SplStack
+{
+    /** @param TValue $value */
+    public function push(mixed $value): void {}
+}
+
+/**
+ * @template TValue
+ */
+class SplFixedArray
+{
+    /**
+     * @template T
+     * @param array<int, T> $array
+     * @return SplFixedArray<T>
+     */
+    public static function fromArray(array $array, bool $preserveKeys = true): SplFixedArray {}
+}
+
+/**
+ * @template TKey of array-key
+ * @template TValue
+ */
+class ArrayObject
+{
+    /**
+     * @param array<TKey, TValue> $array
+     */
+    public function __construct(array|object $array = [], int $flags = 0, string $iteratorClass = ArrayIterator::class) {}
+}
+PHP;
+
+            file_put_contents($stubPath, $stubCode);
+
+            return [$tempDir, $canonicalDir, $stubPath];
+        };
+
+        $cleanupFixture = static function (string $tempDir): void {
+            Config::reset();
+            if (is_dir($tempDir)) {
+                foreach (glob($tempDir . '/*') ?: [] as $f) {
+                    @unlink($f);
+                }
+                @rmdir($tempDir);
+            }
+        };
+
+        test('preserves exact line numbers for multi-line stubbed array_map with @template-bind (repro)', function () use ($createInternalStubFixture, $cleanupFixture) {
+            [$tempDir,, $stubPath] = $createInternalStubFixture();
+
+            try {
+                Config::set(['stubs' => [$stubPath]]);
+
+                $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/** @template-bind <object, int, int> */
+array_map(
+    fn (int $n): int => $n,
+    ['a' => 1]
+);
+
+$afterCall = __LINE__;
+PHP;
+
+                $transformed = StreamWrapper::transformSource($source, 'test_stub_array_map_repro.php');
+
+                $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+                $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
+
+                expect(StreamWrapper::getParser()->parse($transformed))->not()->toBeNull()
+                    ->and(\count($transLines))->toBe(\count($origLines))
+                    ->and($transLines[4])->toContain('/** @template-bind <object, int, int> */')
+                    ->and($transLines[5])->toContain("callInternalStubFunction('array_map'")
+                    ->and(trim($transLines[6]))->toBe('fn (int $n): int => $n,')
+                    ->and(trim($transLines[7]))->toBe("['a' => 1]")
+                    ->and(trim($transLines[8]))->toBe('));')
+                    ->and(trim($transLines[10]))->toBe('$afterCall = __LINE__;')
+                ;
+            } finally {
+                $cleanupFixture($tempDir);
+            }
+        });
+
+        test('preserves exact line numbers for nested stubbed calls, comments with blank lines, and annotated closures inside args', function () use ($createInternalStubFixture, $cleanupFixture) {
+            [$tempDir,, $stubPath] = $createInternalStubFixture();
+
+            try {
+                Config::set(['stubs' => [$stubPath]]);
+
+                $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+$result = array_map(
+    /**
+     * @param positive-int $n
+     * @return positive-int
+     */
+    function (int $n): int {
+        return $n * 2;
+    }, // trailing inline comment
+
+    array_filter(
+        [1, 2, 3],
+        fn (int $n): bool => $n > 1
+    )
+);
+
+$landmarkAfterNested = __LINE__;
+PHP;
+
+                $transformed = StreamWrapper::transformSource($source, 'test_stub_nested_calls.php');
+
+                $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+                $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
+
+                expect(StreamWrapper::getParser()->parse($transformed))->not()->toBeNull()
+                    ->and(\count($transLines))->toBe(\count($origLines))
+                    ->and($transLines[4])->toContain("callInternalStubFunction('array_map'")
+                    ->and($transLines[9])->toContain('function (int $n): int {')
+                    ->and($transLines[10])->toContain('$n * 2')
+                    ->and($transLines[11])->toContain('// trailing inline comment')
+                    ->and($transLines[13])->toContain("callInternalStubFunction('array_filter'")
+                    ->and(trim($transLines[14]))->toBe('[1, 2, 3],')
+                    ->and(trim($transLines[15]))->toBe('fn (int $n): bool => $n > 1')
+                    ->and(trim($transLines[16]))->toBe(')')
+                    ->and(trim($transLines[17]))->toBe(');')
+                    ->and(trim($transLines[19]))->toBe('$landmarkAfterNested = __LINE__;')
+                ;
+            } finally {
+                $cleanupFixture($tempDir);
+            }
+        });
+
+        test('preserves exact line numbers for multi-line stubbed by-ref function calls (usort)', function () use ($createInternalStubFixture, $cleanupFixture) {
+            [$tempDir,, $stubPath] = $createInternalStubFixture();
+
+            try {
+                Config::set(['stubs' => [$stubPath]]);
+
+                $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+$items = [3, 1, 2];
+
+usort(
+    $items,
+    // comparator comment
+    fn (int $a, int $b): int => $a <=> $b
+);
+
+$afterUsort = __LINE__;
+PHP;
+
+                $transformed = StreamWrapper::transformSource($source, 'test_stub_usort_drift.php');
+
+                $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+                $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
+
+                expect(StreamWrapper::getParser()->parse($transformed))->not()->toBeNull()
+                    ->and(\count($transLines))->toBe(\count($origLines))
+                    ->and($transLines[6])->toContain('finishInternalStubByRefFunction')
+                    ->and(trim($transLines[7]))->toBe('$items,')
+                    ->and(trim($transLines[8]))->toBe('// comparator comment')
+                    ->and($transLines[9])->toContain('fn (int $a, int $b): int => $a <=> $b')
+                    ->and(trim($transLines[10]))->toBe(');')
+                    ->and(trim($transLines[12]))->toBe('$afterUsort = __LINE__;')
+                ;
+            } finally {
+                $cleanupFixture($tempDir);
+            }
+        });
+
+        test('preserves exact line numbers for multi-line stubbed constructor, method, nullsafe method, and static method calls', function () use ($createInternalStubFixture, $cleanupFixture) {
+            [$tempDir,, $stubPath] = $createInternalStubFixture();
+
+            try {
+                Config::set(['stubs' => [$stubPath]]);
+
+                $source = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+$ao = new ArrayObject(
+    ['a' => 1],
+    ArrayObject::ARRAY_AS_PROPS
+);
+
+$stack = new SplStack();
+$stack
+    ->push(
+        42
+    );
+
+$maybeStack = $stack;
+$maybeStack
+    ?->push(
+        99
+    );
+
+$fixed = SplFixedArray::fromArray(
+    [1, 2, 3],
+    true
+);
+
+$finalStubLandmark = __LINE__;
+PHP;
+
+                $transformed = StreamWrapper::transformSource($source, 'test_stub_oop_drift.php');
+
+                $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+                $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
+
+                expect(StreamWrapper::getParser()->parse($transformed))->not()->toBeNull()
+                    ->and(\count($transLines))->toBe(\count($origLines))
+                    ->and($transLines[4])->toContain("constructInternalStub('ArrayObject'")
+                    ->and(trim($transLines[5]))->toBe("['a' => 1],")
+                    ->and(trim($transLines[6]))->toBe('ArrayObject::ARRAY_AS_PROPS')
+                    ->and(trim($transLines[7]))->toBe(');')
+                    ->and(trim($transLines[12]))->toBe('42')
+                    ->and(trim($transLines[13]))->toBe(');')
+                    ->and(trim($transLines[18]))->toBe('99')
+                    ->and(trim($transLines[19]))->toBe(');')
+                    ->and($transLines[21])->toContain('callInternalStubStaticMethod(SplFixedArray::class')
+                    ->and(trim($transLines[22]))->toBe('[1, 2, 3],')
+                    ->and(trim($transLines[23]))->toBe('true')
+                    ->and(trim($transLines[24]))->toBe(');')
+                    ->and(trim($transLines[26]))->toBe('$finalStubLandmark = __LINE__;')
+                ;
+            } finally {
+                $cleanupFixture($tempDir);
+            }
+        });
+
+        test('preserves exact runtime __LINE__ and TypeError::getLine() after a multi-line stubbed array_map call', function () use ($createInternalStubFixture, $cleanupFixture) {
+            [$tempDir, $canonicalDir, $stubPath] = $createInternalStubFixture();
+            $scriptPath = $canonicalDir . '/stub_runtime_line_check.php';
+
+            $code = <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/** @template-bind <string, int, int> */
+$mapped = array_map(
+    fn (int $n): int => $n + 1,
+    ['a' => 1]
+);
+
+$afterLine = __LINE__;
+
+/** @template-bind <object, int, int> */
+array_map(
+    fn (int $n): int => $n,
+    ['a' => 1]
+);
+PHP;
+
+            file_put_contents($scriptPath, $code);
+
+            try {
+                Config::set([
+                    'include' => [$canonicalDir . '/**'],
+                    'exclude' => ['vendor/**'],
+                    'stubs' => [$stubPath],
+                ]);
+                StreamWrapper::register();
+
+                $caughtLine = null;
+
+                try {
+                    require $scriptPath;
+                } catch (TypePHP\Exception\TypeError $e) {
+                    $caughtLine = $e->getLine();
+                }
+
+                expect($afterLine ?? null)->toBe(11)
+                    ->and($caughtLine)->toBe(14)
+                ;
+            } finally {
+                $cleanupFixture($tempDir);
+            }
+        });
+    });
 });

@@ -1257,6 +1257,90 @@ final class ContractVisitor extends NodeVisitorAbstract
         );
     }
 
+    private static function markMultilineCallIfNeeded(
+        Node\Expr\StaticCall|Node\Expr\MethodCall $call,
+        int $startLine,
+        int $endLine,
+        int $forwardedStartIndex
+    ): void {
+        if ($startLine > 0 && $endLine > $startLine) {
+            $call->setAttribute('typephp_multiline_call', [
+                'startLine' => $startLine,
+                'endLine' => $endLine,
+                'forwardedStartIndex' => $forwardedStartIndex,
+            ]);
+        }
+    }
+
+    /**
+     * @param list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments
+     */
+    private static function countPreAssignmentNewlines(array $preAssignments): int
+    {
+        $newlines = 0;
+        foreach ($preAssignments as $assign) {
+            $start = $assign->expr->getStartLine();
+            $end = $assign->expr->getEndLine();
+            if ($start > 0 && $end > $start) {
+                $newlines += $end - $start;
+            }
+        }
+
+        return $newlines;
+    }
+
+    private static function shiftMultilineStartLine(Node\Expr $expr, int $offset): void
+    {
+        if ($offset <= 0) {
+            return;
+        }
+
+        if ($expr instanceof Node\Expr\Ternary) {
+            self::shiftMultilineStartLine($expr->else, $offset);
+
+            return;
+        }
+
+        $callInfo = $expr->getAttribute('typephp_multiline_call');
+        if (\is_array($callInfo) && isset($callInfo['startLine']) && \is_int($callInfo['startLine'])) {
+            $callInfo['startLine'] += $offset;
+            $expr->setAttribute('typephp_multiline_call', $callInfo);
+        }
+
+        if ($expr instanceof Node\Expr\StaticCall && isset($expr->args[0]) && $expr->args[0] instanceof Node\Arg) {
+            $firstArg = $expr->args[0]->value;
+            if ($firstArg instanceof Node\Expr\StaticCall && isset($firstArg->args[1]) && $firstArg->args[1] instanceof Node\Arg) {
+                $arrExpr = $firstArg->args[1]->value;
+                $arrInfo = $arrExpr->getAttribute('typephp_multiline_array');
+                if (\is_array($arrInfo) && isset($arrInfo['startLine']) && \is_int($arrInfo['startLine'])) {
+                    $arrInfo['startLine'] += $offset;
+                    $arrExpr->setAttribute('typephp_multiline_array', $arrInfo);
+                }
+            }
+        }
+    }
+
+    private static function stripOrigNodeRecursive(Node\Expr $expr): Node\Expr
+    {
+        $traverser = new NodeTraverser();
+        $traverser->addVisitor(new \PhpParser\NodeVisitor\CloningVisitor());
+        $traverser->addVisitor(new class () extends NodeVisitorAbstract {
+            public function enterNode(Node $n): ?int
+            {
+                $n->setAttribute('origNode', null);
+
+                return null;
+            }
+        });
+
+        /** @var array<Node> $cloned */
+        $cloned = $traverser->traverse([$expr]);
+        /** @var Node\Expr $result */
+        $result = $cloned[0];
+
+        return $result;
+    }
+
     private function wrapInternalStubNew(Node\Expr\New_ $node): ?Node\Expr
     {
         if (
@@ -1295,7 +1379,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             'expr' => $innerNew,
         ]);
 
-        return new Node\Expr\StaticCall(
+        $wrapped = new Node\Expr\StaticCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
             'constructInternalStub',
             [
@@ -1304,6 +1388,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                 ...$node->args,
             ]
         );
+
+        self::markMultilineCallIfNeeded($wrapped, $node->getStartLine(), $node->getEndLine(), 2);
+
+        return $wrapped;
     }
 
     private function wrapInternalStubCall(
@@ -1338,7 +1426,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 'expr' => $innerCall,
             ]);
 
-            return new Node\Expr\StaticCall(
+            $wrapped = new Node\Expr\StaticCall(
                 new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
                 'callInternalStubFunction',
                 [
@@ -1347,6 +1435,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                     ...$node->args,
                 ]
             );
+
+            self::markMultilineCallIfNeeded($wrapped, $node->getStartLine(), $node->getEndLine(), 2);
+
+            return $wrapped;
         }
 
         if (
@@ -1389,6 +1481,9 @@ final class ContractVisitor extends NodeVisitorAbstract
                     ]
                 );
 
+                $nullsafeStartLine = $node->var->getEndLine() > 0 ? $node->var->getEndLine() : $node->getStartLine();
+                self::markMultilineCallIfNeeded($staticCall, $nullsafeStartLine, $node->getEndLine(), 3);
+
                 return new Node\Expr\Ternary(
                     new Node\Expr\BinaryOp\Identical(
                         new Node\Expr\Assign($recvTemp, $node->var),
@@ -1399,7 +1494,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 );
             }
 
-            return new Node\Expr\StaticCall(
+            $wrapped = new Node\Expr\StaticCall(
                 new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
                 'callInternalStubMethod',
                 [
@@ -1409,6 +1504,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                     ...$node->args,
                 ]
             );
+
+            self::markMultilineCallIfNeeded($wrapped, $node->getStartLine(), $node->getEndLine(), 3);
+
+            return $wrapped;
         }
 
         if (
@@ -1441,7 +1540,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 'expr' => $innerStaticCall,
             ]);
 
-            return new Node\Expr\StaticCall(
+            $wrapped = new Node\Expr\StaticCall(
                 new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
                 'callInternalStubStaticMethod',
                 [
@@ -1451,6 +1550,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                     ...$node->args,
                 ]
             );
+
+            self::markMultilineCallIfNeeded($wrapped, $node->getStartLine(), $node->getEndLine(), 3);
+
+            return $wrapped;
         }
 
         return null;
@@ -1478,13 +1581,20 @@ final class ContractVisitor extends NodeVisitorAbstract
         /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
         $preAssignments = [];
         $beginArgItems = [];
+        /** @var array<int, array{startLine: int, comments: array<\PhpParser\Comment>}> $beginArgMeta */
+        $beginArgMeta = [];
         $innerCallArgs = [];
         $finishByRefItems = [];
+        $metaIdx = 0;
 
         foreach ($node->args as $idx => $arg) {
             /** @var Node\Arg $arg */
             $intIdx = (int) $idx;
             $isByRefSlot = $byRefMap[$intIdx] ?? false;
+            $beginArgMeta[$metaIdx++] = [
+                'startLine' => $arg->getStartLine(),
+                'comments' => $arg->getComments(),
+            ];
 
             if ($isByRefSlot) {
                 $slotExpr = $arg->value;
@@ -1496,9 +1606,12 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
 
                 $this->markWriteContext($slotExpr);
+                $isMultilineSlot = $slotExpr->getStartLine() > 0 && $slotExpr->getEndLine() > $slotExpr->getStartLine();
+                $compactSlot = $isMultilineSlot ? self::stripOrigNodeRecursive($slotExpr) : null;
+
                 $beginArgItems[] = new Node\ArrayItem(clone $slotExpr);
-                $innerCallArgs[] = new Node\Arg($slotExpr, $arg->byRef, false, $arg->getAttributes(), $arg->name);
-                $finishByRefItems[] = new Node\ArrayItem(clone $slotExpr, new Node\Scalar\LNumber($intIdx));
+                $innerCallArgs[] = new Node\Arg($compactSlot ?? $slotExpr, $arg->byRef, false, $arg->getAttributes(), $arg->name);
+                $finishByRefItems[] = new Node\ArrayItem($compactSlot !== null ? clone $compactSlot : clone $slotExpr, new Node\Scalar\LNumber($intIdx));
             } else {
                 $tempVar = new Node\Expr\Variable('__typephpStubArg' . $this->hoistTempCounter++);
                 $beginArgItems[] = new Node\ArrayItem(new Node\Expr\Assign(clone $tempVar, $arg->value));
@@ -1516,12 +1629,14 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
+        $beginArgsArray = new Node\Expr\Array_($beginArgItems);
+
         $beginCall = new Node\Expr\StaticCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
             'beginInternalStubByRefFunction',
             [
                 new Node\Arg(new Node\Scalar\String_($resolvedFn)),
-                new Node\Arg(new Node\Expr\Array_($beginArgItems)),
+                new Node\Arg($beginArgsArray),
             ]
         );
 
@@ -1540,6 +1655,15 @@ final class ContractVisitor extends NodeVisitorAbstract
                 new Node\Arg(new Node\Expr\Array_($finishByRefItems)),
             ]
         );
+
+        if ($node->getStartLine() > 0 && $node->getEndLine() > $node->getStartLine()) {
+            $effectiveStartLine = $node->getStartLine() + self::countPreAssignmentNewlines($preAssignments);
+            $beginArgsArray->setAttribute('typephp_multiline_array', [
+                'startLine' => $effectiveStartLine,
+                'itemsMeta' => $beginArgMeta,
+            ]);
+            self::markMultilineCallIfNeeded($finishCall, $effectiveStartLine, $node->getEndLine(), 3);
+        }
 
         return $this->wrapWithPreEvaluations($preAssignments, $finishCall);
     }
@@ -1717,15 +1841,23 @@ final class ContractVisitor extends NodeVisitorAbstract
         $isNullsafe = $node instanceof Node\Expr\NullsafeMethodCall;
         $nullsafeRecvVar = null;
 
+        $origStartLine = $node->getStartLine();
+        $origEndLine = $node->getEndLine();
+
         if ($isNullsafe) {
+            $origVarEndLine = $node->var->getEndLine() > 0 ? $node->var->getEndLine() : $origStartLine;
             if ($node->var instanceof Node\Expr\Variable && \is_string($node->var->name)) {
                 $nullsafeRecvVar = clone $node->var;
             } else {
                 $nullsafeRecvVar = $this->createHoistedTemp($node->var, $preAssignments);
             }
 
-            $node = new Node\Expr\MethodCall(clone $nullsafeRecvVar, $node->name, $node->args);
+            $node = new Node\Expr\MethodCall(clone $nullsafeRecvVar, $node->name, $node->args, [
+                'startLine' => $origVarEndLine,
+                'endLine' => $origEndLine,
+            ]);
             $node->setAttribute('typephp_template_bind_handled', true);
+            self::markMultilineCallIfNeeded($node, $origVarEndLine, $origEndLine, 0);
         }
 
         if ($node instanceof Node\Expr\MethodCall) {
@@ -1791,6 +1923,13 @@ final class ContractVisitor extends NodeVisitorAbstract
         );
 
         $innerCallExpr = $this->wrapInternalStubCall($node) ?? $node;
+
+        $preNewlines = $isNullsafe
+            ? self::countPreAssignmentNewlines($argPreAssignments)
+            : self::countPreAssignmentNewlines([...$preAssignments, ...$argPreAssignments]);
+        if ($preNewlines > 0) {
+            self::shiftMultilineStartLine($innerCallExpr, $preNewlines);
+        }
 
         $finishCall = new Node\Expr\StaticCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
