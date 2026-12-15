@@ -99,8 +99,14 @@ final class ErrorFactory
                 continue;
             }
 
-            // Sanitize internal closure class prefixes from remaining frames
-            if (isset($frame['class']) && \is_string($frame['class']) && str_starts_with($frame['class'], 'TypePHP\\')) {
+            if (
+                isset($frame['class'])
+                && \is_string($frame['class'])
+                && (
+                    str_starts_with($frame['class'], 'TypePHP\\Internal\\')
+                    || str_starts_with($frame['class'], 'TypePHP\\Lang\\Internal\\')
+                )
+            ) {
                 unset($frame['class'], $frame['type']);
                 $frame['function'] = '{closure}';
             }
