@@ -82,6 +82,26 @@ final class StubManager
     private static array $callableByRefMapCache = [];
 
     /**
+     * @var array<string, array{byRef: array<int, bool>, nameToIndex: array<string, int>, variadicIndex: ?int}>
+     */
+    private static array $callableParamMetaCache = [];
+
+    /**
+     * Lowercase method name => map of 0-based parameter indices that are passed by reference
+     * on at least one stubbed internal PHP class.
+     *
+     * @var array<string, array<int, bool>>
+     */
+    private static array $internalByRefMethodCandidates = [];
+
+    private static bool $hasInternalTraversableStubs = false;
+
+    /**
+     * @var array<string, bool>
+     */
+    private static array $internalTraversableClassCache = [];
+
+    /**
      * Resets the indexed stub cache. Useful for test isolation.
      */
     public static function reset(): void
@@ -98,6 +118,10 @@ final class StubManager
         self::$methodStubParamNames = [];
         self::$functionStubParamNames = [];
         self::$callableByRefMapCache = [];
+        self::$callableParamMetaCache = [];
+        self::$internalByRefMethodCandidates = [];
+        self::$hasInternalTraversableStubs = false;
+        self::$internalTraversableClassCache = [];
     }
 
     /**
@@ -143,7 +167,23 @@ final class StubManager
             return self::$callableByRefMapCache[$callable];
         }
 
-        $map = [];
+        return self::$callableByRefMapCache[$callable] = self::getCallableParamMeta($callable)['byRef'];
+    }
+
+    /**
+     * Returns native reflection parameter metadata (by-ref indices, parameter name to 0-based index, and variadic index).
+     *
+     * @return array{byRef: array<int, bool>, nameToIndex: array<string, int>, variadicIndex: ?int}
+     */
+    public static function getCallableParamMeta(string $callable): array
+    {
+        if (isset(self::$callableParamMetaCache[$callable])) {
+            return self::$callableParamMetaCache[$callable];
+        }
+
+        $byRef = [];
+        $nameToIndex = [];
+        $variadicIndex = null;
 
         try {
             $ref = str_contains($callable, '::')
@@ -151,15 +191,121 @@ final class StubManager
                 : new \ReflectionFunction($callable);
 
             foreach ($ref->getParameters() as $idx => $param) {
+                $nameToIndex[$param->getName()] = $idx;
                 if ($param->isPassedByReference()) {
-                    $map[$idx] = true;
+                    $byRef[$idx] = true;
+                }
+                if ($param->isVariadic()) {
+                    $variadicIndex = $idx;
                 }
             }
         } catch (Throwable $e) {
             DebugLog::swallowed($e); // @codeCoverageIgnore
         }
 
-        return self::$callableByRefMapCache[$callable] = $map;
+        return self::$callableParamMetaCache[$callable] = [
+            'byRef' => $byRef,
+            'nameToIndex' => $nameToIndex,
+            'variadicIndex' => $variadicIndex,
+        ];
+    }
+
+    /**
+     * Fast O(1) check: returns true if any stubbed internal PHP class method with this name has a by-reference parameter.
+     */
+    public static function mayInternalMethodHaveByRef(string $methodName): bool
+    {
+        self::init();
+
+        return isset(self::$internalByRefMethodCandidates[strtolower($methodName)]);
+    }
+
+    /**
+     * Returns the union of 0-based by-reference parameter indices across stubbed internal methods named $methodName.
+     *
+     * @return array<int, bool>
+     */
+    public static function getInternalMethodByRefCandidates(string $methodName): array
+    {
+        self::init();
+
+        return self::$internalByRefMethodCandidates[strtolower($methodName)] ?? [];
+    }
+
+    /**
+     * Fast O(1) check: returns true if at least one stubbed internal PHP class implements Traversable.
+     */
+    public static function hasInternalTraversableStub(): bool
+    {
+        self::init();
+
+        return self::$hasInternalTraversableStubs;
+    }
+
+    /**
+     * Returns true if $className is an internal Traversable class (or subclass inheriting from one)
+     * with a registered class or method stub.
+     */
+    public static function hasInternalTraversableClassStub(string $className): bool
+    {
+        self::init();
+
+        if (! self::$hasInternalTraversableStubs) {
+            return false;
+        }
+
+        $className = ltrim($className, '\\');
+        if ($className === \Generator::class) {
+            return false;
+        }
+
+        if (isset(self::$internalTraversableClassCache[$className])) {
+            return self::$internalTraversableClassCache[$className];
+        }
+
+        if (! class_exists($className, false) && ! interface_exists($className, false) && ! class_exists($className)) {
+            return false;
+        }
+
+        try {
+            /** @var class-string<object> $className */
+            $ref = new \ReflectionClass($className);
+            if (! $ref->implementsInterface(\Traversable::class)) {
+                return self::$internalTraversableClassCache[$className] = false;
+            }
+
+            $hasInternalAncestor = $ref->isInternal();
+            $hasAnyStub = isset(self::$classStubs[$className]) || isset(self::$methodStubs[$className]);
+
+            $parent = $ref->getParentClass();
+            while ($parent !== false) {
+                $pName = $parent->getName();
+                if ($parent->isInternal()) {
+                    $hasInternalAncestor = true;
+                }
+                if (isset(self::$classStubs[$pName]) || isset(self::$methodStubs[$pName])) {
+                    $hasAnyStub = true;
+                }
+                $parent = $parent->getParentClass();
+            }
+
+            if (! $hasAnyStub) {
+                foreach ($ref->getInterfaces() as $iface) {
+                    $iName = $iface->getName();
+                    if (isset(self::$classStubs[$iName]) || isset(self::$methodStubs[$iName])) {
+                        $hasAnyStub = true;
+
+                        break;
+                    }
+                }
+            }
+
+            return self::$internalTraversableClassCache[$className] = ($hasInternalAncestor && $hasAnyStub);
+        } catch (Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return self::$internalTraversableClassCache[$className] = false;
     }
 
     /**
@@ -532,10 +678,15 @@ final class StubManager
 
                 $className = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
                 $isInternalClass = false;
+                $refClass = null;
                 if (class_exists($className, false) || interface_exists($className, false) || class_exists($className)) {
                     try {
                         /** @var class-string<object> $className */
-                        $isInternalClass = (new \ReflectionClass($className))->isInternal();
+                        $refClass = new \ReflectionClass($className);
+                        $isInternalClass = $refClass->isInternal();
+                        if ($isInternalClass && $refClass->implementsInterface(\Traversable::class) && $className !== \Generator::class) {
+                            self::$hasInternalTraversableStubs = true;
+                        }
                     } catch (Throwable $e) {
                         DebugLog::swallowed($e); // @codeCoverageIgnore
                     }
@@ -553,14 +704,25 @@ final class StubManager
                             $mName = $member->name->toString();
                             self::$methodStubs[$className][$mName] = $mDoc->getText();
                             $paramNames = [];
-                            foreach ($member->params as $param) {
+                            foreach ($member->params as $pIdx => $param) {
                                 if ($param->var instanceof Node\Expr\Variable && \is_string($param->var->name)) {
                                     $paramNames[] = $param->var->name;
+                                }
+                                if ($isInternalClass && $param->byRef) {
+                                    self::$internalByRefMethodCandidates[strtolower($mName)][(int) $pIdx] = true;
                                 }
                             }
                             self::$methodStubParamNames[$className][$mName] = $paramNames;
                             if ($isInternalClass) {
-                                self::$internalMethodNames[strtolower($mName)] = true;
+                                $lowerMethod = strtolower($mName);
+                                self::$internalMethodNames[$lowerMethod] = true;
+                                if ($refClass !== null && $refClass->hasMethod($mName)) {
+                                    foreach ($refClass->getMethod($mName)->getParameters() as $rIdx => $rParam) {
+                                        if ($rParam->isPassedByReference()) {
+                                            self::$internalByRefMethodCandidates[$lowerMethod][(int) $rIdx] = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                     } elseif ($member instanceof Node\Stmt\Property) {

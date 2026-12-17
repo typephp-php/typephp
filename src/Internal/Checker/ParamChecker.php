@@ -3131,7 +3131,20 @@ final class ParamChecker
                         }
 
                         $base = strtolower(ltrim((string) $genericNode->type, '\\'));
-                        if ($base !== 'iteratoraggregate' && $base !== 'iterator' && $base !== 'traversable') {
+                        if (! \in_array($base, [
+                            'iteratoraggregate',
+                            'iterator',
+                            'traversable',
+                            'seekableiterator',
+                            'recursiveiterator',
+                            'outeriterator',
+                            'arrayiterator',
+                            'arrayobject',
+                            'spldoublylinkedlist',
+                            'splstack',
+                            'splqueue',
+                            'splfixedarray',
+                        ], true)) {
                             continue;
                         }
 
@@ -3154,6 +3167,31 @@ final class ParamChecker
 
                         break 2;
                     }
+                }
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+        }
+
+        if ($plan === null && $value instanceof \Iterator) {
+            try {
+                $refClass = new \ReflectionClass($className);
+                $currentContract = DocblockParser::parse($className . '::current');
+                $keyContract = DocblockParser::parse($className . '::key');
+                $valNode = $currentContract['return'];
+                $keyNode = $keyContract['return'];
+
+                if ($valNode !== null || $keyNode !== null) {
+                    $plan = [
+                        'key' => $keyNode,
+                        'value' => $valNode,
+                        'templates' => [
+                            ...($currentContract['classTemplates'] ?? []),
+                            ...($keyContract['classTemplates'] ?? []),
+                            ...DocblockParser::parseClassTemplates($className),
+                        ],
+                        'context' => $refClass,
+                    ];
                 }
             } catch (\Throwable $e) {
                 DebugLog::swallowed($e); // @codeCoverageIgnore

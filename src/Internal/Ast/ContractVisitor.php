@@ -424,7 +424,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
             }
 
-            // Built-in functions with by-reference parameters
+            // Built-in and stubbed internal functions/methods with by-reference parameters
             if ($node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name) {
                 $funcLower = strtolower($node->name->getLast());
                 if (isset(self::BY_REF_BUILTIN_FUNCTIONS[$funcLower])) {
@@ -435,13 +435,42 @@ final class ContractVisitor extends NodeVisitorAbstract
                         }
                     }
                 }
+                $stubFn = $this->resolveStubFunctionName($node->name);
+                if ($stubFn !== null) {
+                    $stubMeta = StubManager::getCallableParamMeta($stubFn);
+                    if ($stubMeta['byRef'] !== []) {
+                        foreach ($node->getArgs() as $idx => $arg) {
+                            $pIdx = $arg->name !== null
+                                ? ($stubMeta['nameToIndex'][$arg->name->toString()] ?? null)
+                                : $idx;
+                            if ($pIdx !== null && isset($stubMeta['byRef'][$pIdx])) {
+                                $this->markWriteContext($arg->value);
+                            }
+                        }
+                    }
+                }
+            } elseif (
+                ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\NullsafeMethodCall || $node instanceof Node\Expr\StaticCall)
+                && $node->name instanceof Node\Identifier
+                && StubManager::mayInternalMethodHaveByRef($node->name->toString())
+            ) {
+                $candByRef = StubManager::getInternalMethodByRefCandidates($node->name->toString());
+                foreach ($node->getArgs() as $idx => $arg) {
+                    if ($arg->name !== null || isset($candByRef[$idx])) {
+                        $this->markWriteContext($arg->value);
+                    }
+                }
             }
 
             // Any static property (or dim/prop chain rooted at one) passed as a CallLike argument
             // must preserve referenceability in case the callee (user function, closure, method, constructor) accepts by-ref.
+            $mayPassByRef = ! $this->isKnownByValueOnlyFuncCall($node);
             foreach ($node->getArgs() as $arg) {
                 if (! $arg->unpack) {
                     $this->markCallArgStaticPropertyRoot($arg->value);
+                    if ($mayPassByRef) {
+                        $this->markCallArgDimFetch($arg->value);
+                    }
                 }
             }
         }
@@ -522,6 +551,8 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         } elseif ($node instanceof Node\Expr\Empty_) {
             $this->markWriteContext($node->expr);
+        } elseif ($node instanceof Node\Expr\BinaryOp\Coalesce) {
+            $this->markCoalesceLhsDimFetch($node->left);
         }
 
         if ($node instanceof Node\Stmt\Class_) {
@@ -572,6 +603,9 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $this->scopeManager->extractVarDocblock($doc->getText(), $node->valueVar);
             }
 
+            if ($node->byRef) {
+                $this->markWriteContext($node->expr);
+            }
             if ($node->keyVar !== null) {
                 $this->markWriteContext($node->keyVar);
             }
@@ -580,6 +614,10 @@ final class ContractVisitor extends NodeVisitorAbstract
             $this->handleForeachTypePropagation($node);
 
             return null;
+        }
+
+        if ($node instanceof Node\Expr\Yield_ && $node->value !== null && $this->byRefStack !== [] && end($this->byRefStack)) {
+            $this->markWriteContext($node->value);
         }
 
         if ($node instanceof Node\Expr\Assign) {
@@ -762,12 +800,73 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
+        if (
+            $node instanceof Node\Expr\ArrayDimFetch
+            && ($dim = $node->dim) !== null
+            && $node->getAttribute('typephp_checked') !== true
+            && $node->getAttribute('typephp_write_context') !== true
+            && $node->getAttribute('typephp_call_arg_dim') !== true
+            && $node->getAttribute('typephp_coalesce_lhs') !== true
+            && StubManager::isStubbedInternalMethodName('offsetGet')
+        ) {
+            $node->setAttribute('typephp_checked', true);
+            $innerDim = new Node\Expr\ArrayDimFetch(
+                new Node\Expr\Variable('_typephpTarget'),
+                new Node\Expr\Variable('_typephpKey')
+            );
+            $innerDim->setAttribute('typephp_checked', true);
+
+            $readerArrow = new Node\Expr\ArrowFunction([
+                'static' => true,
+                'params' => [
+                    new Node\Param(new Node\Expr\Variable('_typephpTarget')),
+                    new Node\Param(new Node\Expr\Variable('_typephpKey')),
+                ],
+                'expr' => $innerDim,
+            ]);
+
+            $readCall = new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'readInternalStubOffsetGet',
+                [
+                    new Node\Arg($node->var),
+                    new Node\Arg($dim),
+                    new Node\Arg($readerArrow),
+                ]
+            );
+            self::markMultilineCallIfNeeded($readCall, $node->getStartLine(), $node->getEndLine(), 0);
+
+            return $readCall;
+        }
+
         $isLoopNode = $node instanceof Node\Stmt\Foreach_
             || $node instanceof Node\Stmt\For_
             || $node instanceof Node\Stmt\While_
             || $node instanceof Node\Stmt\Do_;
         $loopHoistStmts = $isLoopNode ? $this->leaveLoopPropContractHoist() : [];
         $fastLoopSpec = $isLoopNode ? (array_pop($this->pendingFastLoopStack) ?? null) : null;
+
+        if (
+            $node instanceof Node\Stmt\Foreach_
+            && ! $node->byRef
+            && ! ($node->expr instanceof Node\Expr\Array_)
+            && $node->expr->getAttribute('typephp_foreach_wrapped') !== true
+            && StubManager::hasInternalTraversableStub()
+        ) {
+            $origForeachExpr = $node->expr;
+            $origForeachExpr->setAttribute('typephp_foreach_wrapped', true);
+            $wrappedForeachExpr = new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'wrapInternalStubForeach',
+                [new Node\Arg($origForeachExpr)]
+            );
+            $wrappedForeachExpr->setAttribute('typephp_foreach_wrapped', true);
+            self::markMultilineCallIfNeeded($wrappedForeachExpr, $origForeachExpr->getStartLine(), $origForeachExpr->getEndLine(), 0);
+            $node->expr = $wrappedForeachExpr;
+            if ($fastLoopSpec !== null) {
+                $fastLoopSpec['cleanLoop']->expr = clone $wrappedForeachExpr;
+            }
+        }
 
         if ($node instanceof Node\Stmt\Foreach_ && $node->byRef) {
             $boundaryCheck = $this->createForeachBoundaryCheck($node);
@@ -1425,7 +1524,6 @@ final class ContractVisitor extends NodeVisitorAbstract
         if (
             $node->getAttribute('typephp_internal_stub_wrapped') === true
             || $node->isFirstClassCallable()
-            || $node->args === []
             || ! ($node->class instanceof Node\Name)
         ) {
             return null;
@@ -1438,7 +1536,7 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $ctorHasByRef = StubManager::callableHasByRefParam($fqcn . '::__construct');
         foreach ($node->args as $arg) {
-            if (! ($arg instanceof Node\Arg) || $arg->unpack || ($ctorHasByRef && self::isReferenceableArg($arg))) {
+            if (! ($arg instanceof Node\Arg) || ($ctorHasByRef && ($arg->unpack || self::isReferenceableArg($arg)))) {
                 return null;
             }
         }
@@ -1476,8 +1574,12 @@ final class ContractVisitor extends NodeVisitorAbstract
     private function wrapInternalStubCall(
         Node\Expr\FuncCall|Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall $node
     ): ?Node\Expr {
-        if ($node->getAttribute('typephp_internal_stub_wrapped') === true || $node->isFirstClassCallable()) {
+        if ($node->getAttribute('typephp_internal_stub_wrapped') === true) {
             return null;
+        }
+
+        if ($node->isFirstClassCallable()) {
+            return $this->wrapInternalStubFirstClassCallable($node);
         }
 
         if ($node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name) {
@@ -1488,7 +1590,7 @@ final class ContractVisitor extends NodeVisitorAbstract
 
             $byRefMap = StubManager::getCallableByRefMap($resolvedFn);
             if ($byRefMap !== []) {
-                return $this->wrapInternalStubByRefFuncCall($node, $resolvedFn, $byRefMap);
+                return $this->wrapInternalStubByRefFuncCall($node, $resolvedFn);
             }
 
             $node->setAttribute('typephp_internal_stub_wrapped', true);
@@ -1527,6 +1629,17 @@ final class ContractVisitor extends NodeVisitorAbstract
             $methodName = $node->name->toString();
             if (! StubManager::isStubbedInternalMethodName($methodName)) {
                 return null;
+            }
+
+            if (StubManager::mayInternalMethodHaveByRef($methodName)) {
+                $byRefMethodWrapped = $this->wrapInternalStubByRefMethodCall(
+                    $node,
+                    $methodName,
+                    StubManager::getInternalMethodByRefCandidates($methodName)
+                );
+                if ($byRefMethodWrapped !== null) {
+                    return $byRefMethodWrapped;
+                }
             }
 
             $node->setAttribute('typephp_internal_stub_wrapped', true);
@@ -1604,6 +1717,13 @@ final class ContractVisitor extends NodeVisitorAbstract
                 return null;
             }
 
+            if (StubManager::callableHasByRefParam($fqcn . '::' . $methodName)) {
+                $byRefStaticWrapped = $this->wrapInternalStubByRefStaticCall($node, $fqcn, $methodName);
+                if ($byRefStaticWrapped !== null) {
+                    return $byRefStaticWrapped;
+                }
+            }
+
             $node->setAttribute('typephp_internal_stub_wrapped', true);
 
             $innerStaticCall = new Node\Expr\StaticCall(
@@ -1638,20 +1758,137 @@ final class ContractVisitor extends NodeVisitorAbstract
         return null;
     }
 
+    private function wrapInternalStubFirstClassCallable(
+        Node\Expr\FuncCall|Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall $node
+    ): ?Node\Expr {
+        if ($node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name) {
+            $resolvedFn = $this->resolveStubFunctionName($node->name);
+            if ($resolvedFn === null || StubManager::callableHasByRefParam($resolvedFn)) {
+                return null;
+            }
+
+            $node->setAttribute('typephp_internal_stub_wrapped', true);
+            $innerFirstClass = new Node\Expr\FuncCall(
+                new Node\Name\FullyQualified($resolvedFn),
+                [new Node\VariadicPlaceholder()]
+            );
+            $innerFirstClass->setAttribute('typephp_internal_stub_wrapped', true);
+
+            return new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'createInternalStubFunctionCallable',
+                [
+                    new Node\Arg(new Node\Scalar\String_($resolvedFn)),
+                    new Node\Arg($innerFirstClass),
+                ]
+            );
+        }
+
+        if ($node instanceof Node\Expr\MethodCall && $node->name instanceof Node\Identifier) {
+            $methodName = $node->name->toString();
+            if (! StubManager::isStubbedInternalMethodName($methodName) || StubManager::mayInternalMethodHaveByRef($methodName)) {
+                return null;
+            }
+
+            $node->setAttribute('typephp_internal_stub_wrapped', true);
+            $innerFirstClass = new Node\Expr\MethodCall(
+                new Node\Expr\Variable('_typephpObj'),
+                $methodName,
+                [new Node\VariadicPlaceholder()]
+            );
+            $innerFirstClass->setAttribute('typephp_internal_stub_wrapped', true);
+
+            $factoryArrow = new Node\Expr\ArrowFunction([
+                'static' => true,
+                'params' => [new Node\Param(new Node\Expr\Variable('_typephpObj'))],
+                'expr' => $innerFirstClass,
+            ]);
+
+            return new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'createInternalStubMethodCallable',
+                [
+                    new Node\Arg($node->var),
+                    new Node\Arg(new Node\Scalar\String_($methodName)),
+                    new Node\Arg($factoryArrow),
+                ]
+            );
+        }
+
+        if (
+            $node instanceof Node\Expr\StaticCall
+            && $node->class instanceof Node\Name
+            && $node->name instanceof Node\Identifier
+        ) {
+            $methodName = $node->name->toString();
+            if (! StubManager::isStubbedInternalMethodName($methodName)) {
+                return null;
+            }
+
+            $fqcn = $this->resolveClassNameFromNode($node->class);
+            if (
+                $fqcn === null
+                || ! $this->hasInternalClassOrMethodStubForAst($fqcn, $methodName)
+                || StubManager::callableHasByRefParam($fqcn . '::' . $methodName)
+            ) {
+                return null;
+            }
+
+            $node->setAttribute('typephp_internal_stub_wrapped', true);
+            $innerFirstClass = new Node\Expr\StaticCall(
+                clone $node->class,
+                $methodName,
+                [new Node\VariadicPlaceholder()]
+            );
+            $innerFirstClass->setAttribute('typephp_internal_stub_wrapped', true);
+
+            return new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'createInternalStubStaticCallable',
+                [
+                    new Node\Arg(new Node\Expr\ClassConstFetch(clone $node->class, 'class')),
+                    new Node\Arg(new Node\Scalar\String_($methodName)),
+                    new Node\Arg($innerFirstClass),
+                ]
+            );
+        }
+
+        return null;
+    }
+
     /**
      * Wraps an internal stubbed function that takes by-reference parameters (e.g. `usort`, `array_push`),
      * preserving native by-reference binding on reference slots while validating pre/post contracts and wrapping callbacks.
-     *
-     * @param array<int, bool> $byRefMap
      */
     private function wrapInternalStubByRefFuncCall(
         Node\Expr\FuncCall $node,
-        string $resolvedFn,
-        array $byRefMap
+        string $resolvedFn
     ): ?Node\Expr {
-        foreach ($node->args as $arg) {
-            if (! ($arg instanceof Node\Arg) || $arg->unpack || $arg->name !== null) {
+        $meta = StubManager::getCallableParamMeta($resolvedFn);
+        $byRefMap = $meta['byRef'];
+        $nameToIndex = $meta['nameToIndex'];
+        $variadicIndex = $meta['variadicIndex'];
+        $maxByRefIdx = $byRefMap !== [] ? max(array_keys($byRefMap)) : -1;
+
+        $seenNamed = false;
+        foreach ($node->args as $idx => $arg) {
+            if (! ($arg instanceof Node\Arg)) {
                 return null;
+            }
+            $intIdx = (int) $idx;
+            if ($arg->unpack) {
+                if ($seenNamed || $intIdx <= $maxByRefIdx) {
+                    return null;
+                }
+
+                continue;
+            }
+            if ($arg->name !== null) {
+                $seenNamed = true;
+                $argName = $arg->name->toString();
+                if (! isset($nameToIndex[$argName]) && $variadicIndex === null) {
+                    return null;
+                }
             }
         }
 
@@ -1669,11 +1906,46 @@ final class ContractVisitor extends NodeVisitorAbstract
         foreach ($node->args as $idx => $arg) {
             /** @var Node\Arg $arg */
             $intIdx = (int) $idx;
-            $isByRefSlot = $byRefMap[$intIdx] ?? false;
+            $argName = $arg->name?->toString();
+            $itemKey = $argName !== null ? new Node\Scalar\String_($argName) : null;
             $beginArgMeta[$metaIdx++] = [
                 'startLine' => $arg->getStartLine(),
                 'comments' => $arg->getComments(),
             ];
+
+            if ($arg->unpack) {
+                $tempVar = new Node\Expr\Variable('__typephpStubArg' . $this->hoistTempCounter++);
+                $normalizedCall = new Node\Expr\StaticCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                    'normalizeUnpackedArgs',
+                    [new Node\Arg($arg->value)]
+                );
+                $beginArgItems[] = new Node\ArrayItem(
+                    new Node\Expr\Assign(clone $tempVar, $normalizedCall),
+                    null,
+                    false,
+                    [],
+                    true
+                );
+                $innerCallArgs[] = new Node\Arg(
+                    new Node\Expr\StaticCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                        'wrapInternalStubByRefUnpackedArgs',
+                        [
+                            new Node\Arg(new Node\Scalar\String_($resolvedFn)),
+                            new Node\Arg(new Node\Scalar\LNumber($intIdx)),
+                            new Node\Arg(clone $tempVar),
+                        ]
+                    ),
+                    false,
+                    true
+                );
+
+                continue;
+            }
+
+            $paramIdx = $argName !== null ? ($nameToIndex[$argName] ?? $variadicIndex) : $intIdx;
+            $isByRefSlot = $paramIdx !== null && ($byRefMap[$paramIdx] ?? false);
 
             if ($isByRefSlot) {
                 $slotExpr = $arg->value;
@@ -1688,22 +1960,27 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $isMultilineSlot = $slotExpr->getStartLine() > 0 && $slotExpr->getEndLine() > $slotExpr->getStartLine();
                 $compactSlot = $isMultilineSlot ? self::stripOrigNodeRecursive($slotExpr) : null;
 
-                $beginArgItems[] = new Node\ArrayItem(clone $slotExpr);
+                $beginArgItems[] = new Node\ArrayItem(clone $slotExpr, $itemKey);
                 $innerCallArgs[] = new Node\Arg($compactSlot ?? $slotExpr, $arg->byRef, false, $arg->getAttributes(), $arg->name);
-                $finishByRefItems[] = new Node\ArrayItem($compactSlot !== null ? clone $compactSlot : clone $slotExpr, new Node\Scalar\LNumber($intIdx));
+                $finishByRefItems[] = new Node\ArrayItem($compactSlot !== null ? clone $compactSlot : clone $slotExpr, new Node\Scalar\LNumber($paramIdx));
             } else {
                 $tempVar = new Node\Expr\Variable('__typephpStubArg' . $this->hoistTempCounter++);
-                $beginArgItems[] = new Node\ArrayItem(new Node\Expr\Assign(clone $tempVar, $arg->value));
+                $argKeyScalar = $argName !== null ? new Node\Scalar\String_($argName) : new Node\Scalar\LNumber($intIdx);
+                $beginArgItems[] = new Node\ArrayItem(new Node\Expr\Assign(clone $tempVar, $arg->value), $itemKey);
                 $innerCallArgs[] = new Node\Arg(
                     new Node\Expr\StaticCall(
                         new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
                         'wrapInternalStubByRefArg',
                         [
                             new Node\Arg(new Node\Scalar\String_($resolvedFn)),
-                            new Node\Arg(new Node\Scalar\LNumber($intIdx)),
+                            new Node\Arg($argKeyScalar),
                             new Node\Arg(clone $tempVar),
                         ]
-                    )
+                    ),
+                    false,
+                    false,
+                    [],
+                    $arg->name
                 );
             }
         }
@@ -1728,6 +2005,317 @@ final class ContractVisitor extends NodeVisitorAbstract
         $finishCall = new Node\Expr\StaticCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
             'finishInternalStubByRefFunction',
+            [
+                new Node\Arg($beginCall),
+                new Node\Arg($innerCall),
+                new Node\Arg(new Node\Expr\Array_($finishByRefItems)),
+            ]
+        );
+
+        if ($node->getStartLine() > 0 && $node->getEndLine() > $node->getStartLine()) {
+            $effectiveStartLine = $node->getStartLine() + self::countPreAssignmentNewlines($preAssignments);
+            $beginArgsArray->setAttribute('typephp_multiline_array', [
+                'startLine' => $effectiveStartLine,
+                'itemsMeta' => $beginArgMeta,
+            ]);
+            self::markMultilineCallIfNeeded($finishCall, $effectiveStartLine, $node->getEndLine(), 3);
+        }
+
+        return $this->wrapWithPreEvaluations($preAssignments, $finishCall);
+    }
+
+    /**
+     * Wraps an internal stubbed instance or nullsafe method call when at least one stubbed internal class
+     * declares a by-reference parameter on $methodName (e.g. `SplFileObject::flock`).
+     *
+     * @param array<int, bool> $candidateByRefMap
+     */
+    private function wrapInternalStubByRefMethodCall(
+        Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall $node,
+        string $methodName,
+        array $candidateByRefMap
+    ): ?Node\Expr {
+        $maxByRefIdx = $candidateByRefMap !== [] ? max(array_keys($candidateByRefMap)) : -1;
+        foreach ($node->args as $idx => $arg) {
+            if (! ($arg instanceof Node\Arg) || $arg->name !== null) {
+                return null;
+            }
+            if ($arg->unpack && (int) $idx <= $maxByRefIdx) {
+                return null;
+            }
+        }
+
+        $node->setAttribute('typephp_internal_stub_wrapped', true);
+        $recvTemp = new Node\Expr\Variable('__typephpRecv' . $this->hoistTempCounter++);
+
+        /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
+        $preAssignments = [];
+        $beginArgItems = [];
+        /** @var array<int, array{startLine: int, comments: array<\PhpParser\Comment>}> $beginArgMeta */
+        $beginArgMeta = [];
+        $innerCallArgs = [];
+        $finishByRefItems = [];
+        $metaIdx = 0;
+
+        foreach ($node->args as $idx => $arg) {
+            /** @var Node\Arg $arg */
+            $intIdx = (int) $idx;
+            $beginArgMeta[$metaIdx++] = [
+                'startLine' => $arg->getStartLine(),
+                'comments' => $arg->getComments(),
+            ];
+
+            if ($arg->unpack) {
+                $tempVar = new Node\Expr\Variable('__typephpStubArg' . $this->hoistTempCounter++);
+                $normalizedCall = new Node\Expr\StaticCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                    'normalizeUnpackedArgs',
+                    [new Node\Arg($arg->value)]
+                );
+                $beginArgItems[] = new Node\ArrayItem(
+                    new Node\Expr\Assign(clone $tempVar, $normalizedCall),
+                    null,
+                    false,
+                    [],
+                    true
+                );
+                $innerCallArgs[] = new Node\Arg(clone $tempVar, false, true);
+
+                continue;
+            }
+
+            $isByRefCandidate = ($candidateByRefMap[$intIdx] ?? false) && self::isReferenceableArg($arg);
+            if ($isByRefCandidate) {
+                $slotExpr = $arg->value;
+                if (
+                    ($slotExpr instanceof Node\Expr\PropertyFetch || $slotExpr instanceof Node\Expr\ArrayDimFetch)
+                    && $this->containsEagerCallLike($slotExpr)
+                ) {
+                    $slotExpr = $this->hoistEagerCallLikeSubExpressions($slotExpr, $preAssignments);
+                }
+
+                $this->markWriteContext($slotExpr);
+                $isMultilineSlot = $slotExpr->getStartLine() > 0 && $slotExpr->getEndLine() > $slotExpr->getStartLine();
+                $compactSlot = $isMultilineSlot ? self::stripOrigNodeRecursive($slotExpr) : null;
+
+                $beginArgItems[] = new Node\ArrayItem(clone $slotExpr);
+                $innerCallArgs[] = new Node\Arg($compactSlot ?? $slotExpr, $arg->byRef, false, $arg->getAttributes());
+                $finishByRefItems[] = new Node\ArrayItem($compactSlot !== null ? clone $compactSlot : clone $slotExpr, new Node\Scalar\LNumber($intIdx));
+            } else {
+                $tempVar = new Node\Expr\Variable('__typephpStubArg' . $this->hoistTempCounter++);
+                $beginArgItems[] = new Node\ArrayItem(new Node\Expr\Assign(clone $tempVar, $arg->value));
+                $innerCallArgs[] = new Node\Arg(
+                    new Node\Expr\StaticCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                        'wrapInternalStubByRefMethodArg',
+                        [
+                            new Node\Arg(clone $recvTemp),
+                            new Node\Arg(new Node\Scalar\String_($methodName)),
+                            new Node\Arg(new Node\Scalar\LNumber($intIdx)),
+                            new Node\Arg(clone $tempVar),
+                        ]
+                    )
+                );
+            }
+        }
+
+        $beginArgsArray = new Node\Expr\Array_($beginArgItems);
+        $isNullsafe = $node instanceof Node\Expr\NullsafeMethodCall;
+        $recvBeginArg = $isNullsafe
+            ? clone $recvTemp
+            : new Node\Expr\Assign(clone $recvTemp, $node->var);
+
+        $beginCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'beginInternalStubByRefMethod',
+            [
+                new Node\Arg($recvBeginArg),
+                new Node\Arg(new Node\Scalar\String_($methodName)),
+                new Node\Arg($beginArgsArray),
+            ]
+        );
+
+        $innerCall = new Node\Expr\MethodCall(clone $recvTemp, $methodName, $innerCallArgs);
+        $innerCall->setAttribute('typephp_internal_stub_wrapped', true);
+
+        $finishCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'finishInternalStubByRefMethod',
+            [
+                new Node\Arg($beginCall),
+                new Node\Arg($innerCall),
+                new Node\Arg(new Node\Expr\Array_($finishByRefItems)),
+            ]
+        );
+
+        $baseStartLine = $isNullsafe
+            ? ($node->var->getEndLine() > 0 ? $node->var->getEndLine() : $node->getStartLine())
+            : $node->getStartLine();
+        if ($baseStartLine > 0 && $node->getEndLine() > $baseStartLine) {
+            $effectiveStartLine = $baseStartLine + self::countPreAssignmentNewlines($preAssignments);
+            $beginArgsArray->setAttribute('typephp_multiline_array', [
+                'startLine' => $effectiveStartLine,
+                'itemsMeta' => $beginArgMeta,
+            ]);
+            self::markMultilineCallIfNeeded($finishCall, $effectiveStartLine, $node->getEndLine(), 3);
+        }
+
+        $coreExpr = $this->wrapWithPreEvaluations($preAssignments, $finishCall);
+
+        if ($isNullsafe) {
+            return new Node\Expr\Ternary(
+                new Node\Expr\BinaryOp\Identical(
+                    new Node\Expr\Assign($recvTemp, $node->var),
+                    new Node\Expr\ConstFetch(new Node\Name('null'))
+                ),
+                new Node\Expr\ConstFetch(new Node\Name('null')),
+                $coreExpr
+            );
+        }
+
+        return $coreExpr;
+    }
+
+    /**
+     * Wraps an internal stubbed static method call that declares by-reference parameters.
+     */
+    private function wrapInternalStubByRefStaticCall(
+        Node\Expr\StaticCall $node,
+        string $fqcn,
+        string $methodName
+    ): ?Node\Expr {
+        if (! ($node->class instanceof Node\Name)) {
+            return null;
+        }
+
+        $meta = StubManager::getCallableParamMeta($fqcn . '::' . $methodName);
+        $byRefMap = $meta['byRef'];
+        $nameToIndex = $meta['nameToIndex'];
+        $variadicIndex = $meta['variadicIndex'];
+        $maxByRefIdx = $byRefMap !== [] ? max(array_keys($byRefMap)) : -1;
+
+        $seenNamed = false;
+        foreach ($node->args as $idx => $arg) {
+            if (! ($arg instanceof Node\Arg)) {
+                return null;
+            }
+            $intIdx = (int) $idx;
+            if ($arg->unpack) {
+                if ($seenNamed || $intIdx <= $maxByRefIdx) {
+                    return null;
+                }
+
+                continue;
+            }
+            if ($arg->name !== null) {
+                $seenNamed = true;
+                $argName = $arg->name->toString();
+                if (! isset($nameToIndex[$argName]) && $variadicIndex === null) {
+                    return null;
+                }
+            }
+        }
+
+        $node->setAttribute('typephp_internal_stub_wrapped', true);
+
+        /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
+        $preAssignments = [];
+        $beginArgItems = [];
+        /** @var array<int, array{startLine: int, comments: array<\PhpParser\Comment>}> $beginArgMeta */
+        $beginArgMeta = [];
+        $innerCallArgs = [];
+        $finishByRefItems = [];
+        $metaIdx = 0;
+
+        foreach ($node->args as $idx => $arg) {
+            /** @var Node\Arg $arg */
+            $intIdx = (int) $idx;
+            $argName = $arg->name?->toString();
+            $itemKey = $argName !== null ? new Node\Scalar\String_($argName) : null;
+            $beginArgMeta[$metaIdx++] = [
+                'startLine' => $arg->getStartLine(),
+                'comments' => $arg->getComments(),
+            ];
+
+            if ($arg->unpack) {
+                $tempVar = new Node\Expr\Variable('__typephpStubArg' . $this->hoistTempCounter++);
+                $normalizedCall = new Node\Expr\StaticCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                    'normalizeUnpackedArgs',
+                    [new Node\Arg($arg->value)]
+                );
+                $beginArgItems[] = new Node\ArrayItem(
+                    new Node\Expr\Assign(clone $tempVar, $normalizedCall),
+                    null,
+                    false,
+                    [],
+                    true
+                );
+                $innerCallArgs[] = new Node\Arg(clone $tempVar, false, true);
+
+                continue;
+            }
+
+            $paramIdx = $argName !== null ? ($nameToIndex[$argName] ?? $variadicIndex) : $intIdx;
+            $isByRefSlot = $paramIdx !== null && ($byRefMap[$paramIdx] ?? false);
+
+            if ($isByRefSlot) {
+                $slotExpr = $arg->value;
+                if (
+                    ($slotExpr instanceof Node\Expr\PropertyFetch || $slotExpr instanceof Node\Expr\ArrayDimFetch)
+                    && $this->containsEagerCallLike($slotExpr)
+                ) {
+                    $slotExpr = $this->hoistEagerCallLikeSubExpressions($slotExpr, $preAssignments);
+                }
+
+                $this->markWriteContext($slotExpr);
+                $isMultilineSlot = $slotExpr->getStartLine() > 0 && $slotExpr->getEndLine() > $slotExpr->getStartLine();
+                $compactSlot = $isMultilineSlot ? self::stripOrigNodeRecursive($slotExpr) : null;
+
+                $beginArgItems[] = new Node\ArrayItem(clone $slotExpr, $itemKey);
+                $innerCallArgs[] = new Node\Arg($compactSlot ?? $slotExpr, $arg->byRef, false, $arg->getAttributes(), $arg->name);
+                $finishByRefItems[] = new Node\ArrayItem($compactSlot !== null ? clone $compactSlot : clone $slotExpr, new Node\Scalar\LNumber($paramIdx));
+            } else {
+                $tempVar = new Node\Expr\Variable('__typephpStubArg' . $this->hoistTempCounter++);
+                $argKeyScalar = $argName !== null ? new Node\Scalar\String_($argName) : new Node\Scalar\LNumber($intIdx);
+                $beginArgItems[] = new Node\ArrayItem(new Node\Expr\Assign(clone $tempVar, $arg->value), $itemKey);
+                $innerCallArgs[] = new Node\Arg(
+                    new Node\Expr\StaticCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                        'wrapInternalStubByRefMethodArg',
+                        [
+                            new Node\Arg(new Node\Expr\ClassConstFetch(clone $node->class, 'class')),
+                            new Node\Arg(new Node\Scalar\String_($methodName)),
+                            new Node\Arg($argKeyScalar),
+                            new Node\Arg(clone $tempVar),
+                        ]
+                    ),
+                    false,
+                    false,
+                    [],
+                    $arg->name
+                );
+            }
+        }
+
+        $beginArgsArray = new Node\Expr\Array_($beginArgItems);
+
+        $beginCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'beginInternalStubByRefStaticMethod',
+            [
+                new Node\Arg(new Node\Expr\ClassConstFetch(clone $node->class, 'class')),
+                new Node\Arg(new Node\Scalar\String_($methodName)),
+                new Node\Arg($beginArgsArray),
+            ]
+        );
+
+        $innerCall = new Node\Expr\StaticCall(clone $node->class, $methodName, $innerCallArgs);
+        $innerCall->setAttribute('typephp_internal_stub_wrapped', true);
+
+        $finishCall = new Node\Expr\StaticCall(
+            new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+            'finishInternalStubByRefMethod',
             [
                 new Node\Arg($beginCall),
                 new Node\Arg($innerCall),
@@ -2182,6 +2770,61 @@ final class ContractVisitor extends NodeVisitorAbstract
         if ($curr instanceof Node\Expr\StaticPropertyFetch) {
             $curr->setAttribute('typephp_call_arg_context', true);
         }
+    }
+
+    private function markCallArgDimFetch(Node\Expr $expr): void
+    {
+        $curr = $expr;
+        while (
+            $curr instanceof Node\Expr\ArrayDimFetch
+            || $curr instanceof Node\Expr\PropertyFetch
+            || $curr instanceof Node\Expr\NullsafePropertyFetch
+        ) {
+            if ($curr instanceof Node\Expr\ArrayDimFetch) {
+                $curr->setAttribute('typephp_call_arg_dim', true);
+            }
+            $curr = $curr->var;
+        }
+    }
+
+    private function markCoalesceLhsDimFetch(Node\Expr $expr): void
+    {
+        $curr = $expr;
+        while (
+            $curr instanceof Node\Expr\ArrayDimFetch
+            || $curr instanceof Node\Expr\PropertyFetch
+            || $curr instanceof Node\Expr\NullsafePropertyFetch
+        ) {
+            if ($curr instanceof Node\Expr\ArrayDimFetch) {
+                $curr->setAttribute('typephp_coalesce_lhs', true);
+            }
+            $curr = $curr->var;
+        }
+    }
+
+    private function isKnownByValueOnlyFuncCall(Node\Expr\CallLike $node): bool
+    {
+        if (! ($node instanceof Node\Expr\FuncCall) || ! ($node->name instanceof Node\Name)) {
+            return false;
+        }
+
+        $raw = $node->name->toString();
+        $lower = strtolower($node->name->getLast());
+        if (isset(self::BY_REF_BUILTIN_FUNCTIONS[$lower])) {
+            return false;
+        }
+
+        $candidate = $node->name->isFullyQualified()
+            ? $raw
+            : ($this->currentNamespace !== '' && \function_exists($this->currentNamespace . '\\' . $raw)
+                ? ($this->currentNamespace . '\\' . $raw)
+                : $raw);
+
+        if (! \function_exists($candidate)) {
+            return false;
+        }
+
+        return ! StubManager::callableHasByRefParam($candidate);
     }
 
     private function processClassPropertyDefaults(Node\Stmt\Class_ $node): void
@@ -4381,6 +5024,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 [new Node\Arg(new Node\Expr\Variable('_typephpCtorArgs'), false, true)]
             );
             $innerNew->setAttribute('typephp_new_var_handled', true);
+            $innerNew->setAttribute('typephp_internal_stub_wrapped', true);
 
             $factoryArrow = new Node\Expr\ArrowFunction([
                 'params' => [new Node\Param(new Node\Expr\Variable('_typephpCtorArgs'), null, null, false, true)],
@@ -4437,12 +5081,18 @@ final class ContractVisitor extends NodeVisitorAbstract
             ]
         );
 
+        $innerNewExpr = $this->wrapInternalStubNew($expr) ?? $expr;
+        $preNewlines = self::countPreAssignmentNewlines($preAssignments);
+        if ($preNewlines > 0) {
+            self::shiftMultilineStartLine($innerNewExpr, $preNewlines);
+        }
+
         $finishCall = new Node\Expr\StaticCall(
             new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
             'finishPendingGeneric',
             [
                 new Node\Arg($beginCall),
-                new Node\Arg($expr),
+                new Node\Arg($innerNewExpr),
             ]
         );
 
@@ -5755,6 +6405,29 @@ final class ContractVisitor extends NodeVisitorAbstract
         } elseif ($target instanceof Node\Expr\StaticPropertyFetch && $target->name instanceof Node\VarLikeIdentifier) {
             $classArg = $this->resolveStaticClassArg($target->class);
             $wrapped = $this->wrapPropertyCheck($valueExpr, $classArg, $target->name->toString(), $line);
+        }
+
+        if ($wrapped === null && $target instanceof Node\Expr\ArrayDimFetch && StubManager::isStubbedInternalMethodName('offsetSet')) {
+            $targetVarForArg = ($target->var->getStartLine() > 0 && $target->var->getEndLine() > $target->var->getStartLine())
+                ? self::stripOrigNodeRecursive($target->var)
+                : clone $target->var;
+            $targetDimForArg = $target->dim === null
+                ? new Node\Expr\ConstFetch(new Node\Name('null'))
+                : (($target->dim->getStartLine() > 0 && $target->dim->getEndLine() > $target->dim->getStartLine())
+                    ? self::stripOrigNodeRecursive($target->dim)
+                    : clone $target->dim);
+
+            $offsetSetCall = new Node\Expr\StaticCall(
+                new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                'checkInternalStubOffsetSet',
+                [
+                    new Node\Arg($targetVarForArg),
+                    new Node\Arg($targetDimForArg),
+                    new Node\Arg($valueExpr),
+                ]
+            );
+            self::markMultilineCallIfNeeded($offsetSetCall, $valueExpr->getStartLine(), $valueExpr->getEndLine(), 2);
+            $wrapped = $offsetSetCall;
         }
 
         if ($includePeerRefConstraints) {
@@ -7662,6 +8335,8 @@ final class ContractVisitor extends NodeVisitorAbstract
         $varUnsetGroups = [];
         /** @var array<string, array{targetExpr: Node\Expr, propName: string, chains: list<list<array{0: 'dim'|'prop', 1: Node\Expr|string|null}>>}> $propUnsetGroups */
         $propUnsetGroups = [];
+        /** @var list<array{0: Node\Expr, 1: Node\Expr}> $internalOffsetUnsets */
+        $internalOffsetUnsets = [];
         /** @var list<string> $sourceKeysToDetach */
         $sourceKeysToDetach = [];
 
@@ -7762,6 +8437,16 @@ final class ContractVisitor extends NodeVisitorAbstract
                     ];
                 }
                 $propUnsetGroups[$groupKey]['chains'][] = $propDimInfo['chain'];
+
+                continue;
+            }
+
+            if (
+                $v instanceof Node\Expr\ArrayDimFetch
+                && $v->dim !== null
+                && StubManager::isStubbedInternalMethodName('offsetUnset')
+            ) {
+                $internalOffsetUnsets[] = [clone $v->var, clone $v->dim];
             }
         }
 
@@ -7791,6 +8476,21 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $this->resolvePropertyScopeClassExpr($group['propName'])
             );
             $checkStmts[] = NodeBuilder::createIfErrorThrowStmt($checkCall, $line);
+        }
+
+        foreach ($internalOffsetUnsets as [$unsetTargetExpr, $unsetKeyExpr]) {
+            $unsetCheckStmt = new Node\Stmt\Expression(
+                new Node\Expr\StaticCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                    'checkInternalStubOffsetUnset',
+                    [
+                        new Node\Arg($unsetTargetExpr),
+                        new Node\Arg($unsetKeyExpr),
+                    ]
+                )
+            );
+            $unsetCheckStmt->setAttribute('typephp_injected', true);
+            $checkStmts[] = $unsetCheckStmt;
         }
 
         foreach ($varsToUnregister as $varName) {

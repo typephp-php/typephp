@@ -48,6 +48,7 @@ use TypePHP\Internal\Util\StubManager;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
 use TypePHP\Internal\Wrapper\CallableWrapper;
 use TypePHP\Internal\Wrapper\IterableWrapper;
+use TypePHP\Internal\Wrapper\IteratorProxy;
 
 /**
  * Core runtime type checking engine facade for parameter validation, return type enforcement,
@@ -1118,7 +1119,6 @@ final class RuntimeTypeChecker
                 TemplateManager::applyPendingInstantiationIfUnconsumed($result);
                 if (
                     self::$paramsEnabled
-                    && $__typephpArgs !== []
                     && StubManager::hasInternalClassOrMethodStub($result::class, '__construct')
                 ) {
                     $ctorTarget = $result::class . '::__construct';
@@ -1636,20 +1636,54 @@ final class RuntimeTypeChecker
         }
 
         $specs = self::$internalStubParamSpecsCache[$target] ??= self::resolveInternalStubParamSpecs($target);
+        $claimedKeys = [];
 
         foreach ($specs as $idx => $spec) {
+            $pName = $spec['name'];
+            $pType = $contract['types'][$pName] ?? null;
+
             if ($spec['variadic']) {
+                if ($pType === null) {
+                    break;
+                }
+
+                $elemType = self::resolveInternalStubVariadicElementType(
+                    $target,
+                    $thisOrClass,
+                    $contract['classTemplates'],
+                    $contract['templates'],
+                    $contract['allTemplates'] ?? null,
+                    $pType
+                );
+                foreach ($args as $k => $val) {
+                    if (isset($claimedKeys[$k]) || (\is_int($k) && $k < $idx) || $val === null) {
+                        continue;
+                    }
+
+                    $args[$k] = self::wrapInternalStubVariadicValue(
+                        $target,
+                        $pName,
+                        $k,
+                        $idx,
+                        $val,
+                        $elemType,
+                        $contract['aliases']
+                    );
+                }
+
                 break;
             }
 
-            $pName = $spec['name'];
-            $pType = $contract['types'][$pName] ?? null;
-            if ($pType === null) {
+            if (\array_key_exists($pName, $args)) {
+                $argKey = $pName;
+            } elseif (\array_key_exists($idx, $args)) {
+                $argKey = $idx;
+            } else {
                 continue;
             }
 
-            $argKey = \array_key_exists($pName, $args) ? $pName : (\array_key_exists($idx, $args) ? $idx : null);
-            if ($argKey === null || $args[$argKey] === null) {
+            $claimedKeys[$argKey] = true;
+            if ($pType === null || $args[$argKey] === null) {
                 continue;
             }
 
@@ -1661,6 +1695,206 @@ final class RuntimeTypeChecker
         }
 
         return $args;
+    }
+
+    /**
+     * @param array<string, TemplateTagValueNode> $classTemplates
+     * @param array<string, TemplateTagValueNode> $methodTemplates
+     * @param ?array<string, TemplateTagValueNode> $allTemplates
+     */
+    private static function resolveInternalStubVariadicElementType(
+        string $target,
+        object|string|null $thisOrClass,
+        array $classTemplates,
+        array $methodTemplates,
+        ?array $allTemplates,
+        TypeNode $pType
+    ): TypeNode {
+        $elemType = $pType instanceof ArrayTypeNode ? $pType->type : $pType;
+        $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
+        $effectiveFunction = $thisOrClass === null
+            ? $target
+            : ParamChecker::resolveEffectiveFunction($target, $thisOrClass, $thisObj);
+
+        $resolvedTemplates = $allTemplates ?? [...$classTemplates, ...$methodTemplates];
+        if ($resolvedTemplates !== []) {
+            $bound = TemplateManager::getBoundTemplates($effectiveFunction, $thisObj, $resolvedTemplates);
+            $elemType = Generics\TemplateSubstitutor::substitute($elemType, $bound, $resolvedTemplates);
+        }
+
+        return SpecialTypeResolver::resolve($elemType, $effectiveFunction, $thisObj);
+    }
+
+    /**
+     * @param array<string, TypeNode|Docblock\GenericTypeAlias> $aliases
+     */
+    private static function wrapInternalStubVariadicValue(
+        string $target,
+        string $paramName,
+        int|string $argKey,
+        int $variadicIdx,
+        mixed $val,
+        TypeNode $elemType,
+        array $aliases
+    ): mixed {
+        $registry = self::$registry ??= new TypeValidatorRegistry();
+        $suffix = \is_int($argKey) ? '[' . ($argKey - $variadicIdx) . ']' : "['" . $argKey . "']";
+
+        if (CallableWrapper::isCallable($val)) {
+            return CallableWrapper::wrapTypeNode(
+                $elemType,
+                $val,
+                "{$target}(): Callback \${$paramName}{$suffix}",
+                $registry,
+                $target,
+                $paramName
+            );
+        }
+
+        if ($val instanceof Traversable && IterableWrapper::containsTraversableIterable($elemType)) {
+            return IterableWrapper::wrapTypeNode(
+                $elemType,
+                $val,
+                "{$target}(): Iterator \${$paramName}{$suffix}",
+                $registry,
+                $target,
+                $aliases
+            );
+        }
+
+        return $val;
+    }
+
+    /**
+     * Normalizes an unpacked iterable (`...$args`) into an array once so it can be inspected
+     * before execution and unpacked into the native internal call without exhausting Generators.
+     *
+     * @return array<int|string, mixed>
+     */
+    public static function normalizeUnpackedArgs(mixed $iterable): array
+    {
+        if (\is_array($iterable)) {
+            return $iterable;
+        }
+
+        if ($iterable instanceof Traversable) {
+            return iterator_to_array($iterable);
+        }
+
+        throw new \TypeError('Only arrays and Traversables can be unpacked');
+    }
+
+    /**
+     * Wraps callable and Traversable elements inside an unpacked trailing argument list for a by-reference internal stub call.
+     *
+     * @param array<int|string, mixed> $unpacked
+     *
+     * @return array<int|string, mixed>
+     */
+    public static function wrapInternalStubByRefUnpackedArgs(
+        string $function,
+        int $startIndex,
+        array $unpacked,
+        object|string|null $thisOrClass = null
+    ): array {
+        if (! self::$isEnabled || $unpacked === []) {
+            return $unpacked;
+        }
+
+        $numericOffset = 0;
+        foreach ($unpacked as $k => $val) {
+            if (\is_int($k)) {
+                $unpacked[$k] = self::wrapInternalStubSingleArg($function, $thisOrClass, $startIndex + $numericOffset, $val);
+                $numericOffset++;
+            } else {
+                $unpacked[$k] = self::wrapInternalStubSingleArg($function, $thisOrClass, $k, $val);
+            }
+        }
+
+        return $unpacked;
+    }
+
+    private static function wrapInternalStubSingleArg(
+        string $target,
+        object|string|null $thisOrClass,
+        int|string $argKey,
+        mixed $argValue
+    ): mixed {
+        if (! self::$isEnabled || $argValue === null) {
+            return $argValue;
+        }
+
+        $specs = self::$internalStubParamSpecsCache[$target] ??= self::resolveInternalStubParamSpecs($target);
+        if ($specs === []) {
+            return $argValue;
+        }
+
+        $matchedSpec = null;
+        $variadicSpec = null;
+        $variadicIdx = 0;
+
+        foreach ($specs as $idx => $spec) {
+            if ($spec['variadic']) {
+                $variadicSpec = $spec;
+                $variadicIdx = $idx;
+
+                break;
+            }
+            if (\is_string($argKey) ? ($spec['name'] === $argKey) : ($idx === $argKey)) {
+                $matchedSpec = $spec;
+
+                break;
+            }
+        }
+
+        $contract = DocblockParser::parse($target);
+
+        if ($matchedSpec !== null) {
+            $pName = $matchedSpec['name'];
+            $pType = $contract['types'][$pName] ?? null;
+            if ($pType === null) {
+                return $argValue;
+            }
+
+            if (CallableWrapper::isCallable($argValue) || \is_array($argValue)) {
+                return self::wrapCallable($target, $pName, $argValue, $thisOrClass);
+            }
+
+            if ($argValue instanceof Traversable && IterableWrapper::containsTraversableIterable($pType)) {
+                return self::wrapIterable($target, $pName, $argValue, $thisOrClass);
+            }
+
+            return $argValue;
+        }
+
+        if ($variadicSpec !== null && (\is_string($argKey) || $argKey >= $variadicIdx)) {
+            $pName = $variadicSpec['name'];
+            $pType = $contract['types'][$pName] ?? null;
+            if ($pType === null) {
+                return $argValue;
+            }
+
+            $elemType = self::resolveInternalStubVariadicElementType(
+                $target,
+                $thisOrClass,
+                $contract['classTemplates'],
+                $contract['templates'],
+                $contract['allTemplates'] ?? null,
+                $pType
+            );
+
+            return self::wrapInternalStubVariadicValue(
+                $target,
+                $pName,
+                $argKey,
+                $variadicIdx,
+                $argValue,
+                $elemType,
+                $contract['aliases']
+            );
+        }
+
+        return $argValue;
     }
 
     /**
@@ -1690,33 +1924,9 @@ final class RuntimeTypeChecker
      * Wraps a non-by-reference callback or Traversable argument for an active by-reference
      * internal stubbed function call while its generic call frame is active.
      */
-    public static function wrapInternalStubByRefArg(string $function, int $argIndex, mixed $argValue): mixed
+    public static function wrapInternalStubByRefArg(string $function, int|string $argIndex, mixed $argValue): mixed
     {
-        if (! self::$isEnabled || $argValue === null) {
-            return $argValue;
-        }
-
-        $specs = self::$internalStubParamSpecsCache[$function] ??= self::resolveInternalStubParamSpecs($function);
-        if (! isset($specs[$argIndex]) || $specs[$argIndex]['variadic']) {
-            return $argValue;
-        }
-
-        $pName = $specs[$argIndex]['name'];
-        $contract = DocblockParser::parse($function);
-        $pType = $contract['types'][$pName] ?? null;
-        if ($pType === null) {
-            return $argValue;
-        }
-
-        if (CallableWrapper::isCallable($argValue) || \is_array($argValue)) {
-            return self::wrapCallable($function, $pName, $argValue, null);
-        }
-
-        if ($argValue instanceof Traversable && IterableWrapper::containsTraversableIterable($pType)) {
-            return self::wrapIterable($function, $pName, $argValue, null);
-        }
-
-        return $argValue;
+        return self::wrapInternalStubSingleArg($function, null, $argIndex, $argValue);
     }
 
     /**
@@ -1753,6 +1963,298 @@ final class RuntimeTypeChecker
         }
 
         return $checked;
+    }
+
+    /**
+     * Validates pre-conditions and sets up generic call-frame state for a by-reference
+     * internal stubbed instance method (such as `SplFileObject::flock`) before native execution.
+     *
+     * @param array<int|string, mixed> $args
+     *
+     * @return array{0: string, 1: object|string, 2: array<string, mixed>, 3: ?ScopeCleaner}|null
+     */
+    public static function beginInternalStubByRefMethod(mixed $object, string $method, array $args): ?array
+    {
+        if (! \is_object($object) || ! self::$isEnabled || ! StubManager::hasInternalClassOrMethodStub($object::class, $method)) {
+            return null;
+        }
+
+        $target = $object::class . '::' . $method;
+        $vars = self::mapInternalStubArgs($target, $args);
+        $scope = self::setupScope($target, $vars, $object);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        return [$target, $object, $vars, $scope];
+    }
+
+    /**
+     * Validates pre-conditions and sets up generic call-frame state for a by-reference
+     * internal stubbed static method before native execution.
+     *
+     * @param array<int|string, mixed> $args
+     *
+     * @return array{0: string, 1: object|string, 2: array<string, mixed>, 3: ?ScopeCleaner}|null
+     */
+    public static function beginInternalStubByRefStaticMethod(string $class, string $method, array $args): ?array
+    {
+        if (! self::$isEnabled || ! StubManager::hasInternalClassOrMethodStub($class, $method)) {
+            return null;
+        }
+
+        $target = $class . '::' . $method;
+        $vars = self::mapInternalStubArgs($target, $args);
+        $scope = self::setupScope($target, $vars, $class);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        return [$target, $class, $vars, $scope];
+    }
+
+    /**
+     * Wraps a non-by-reference callback or Traversable argument for an active by-reference
+     * internal stubbed instance or static method call.
+     */
+    public static function wrapInternalStubByRefMethodArg(
+        mixed $objectOrClass,
+        string $method,
+        int|string $argKey,
+        mixed $argValue
+    ): mixed {
+        if (! self::$isEnabled || $argValue === null || (! \is_object($objectOrClass) && ! \is_string($objectOrClass))) {
+            return $argValue;
+        }
+
+        $className = \is_object($objectOrClass) ? $objectOrClass::class : $objectOrClass;
+        if (! StubManager::hasInternalClassOrMethodStub($className, $method)) {
+            return $argValue;
+        }
+
+        return self::wrapInternalStubSingleArg($className . '::' . $method, $objectOrClass, $argKey, $argValue);
+    }
+
+    /**
+     * Validates by-reference `@param-out`, `@phpstan-self-out`, and `@return` post-conditions
+     * after a by-reference internal stubbed instance or static method finishes executing.
+     *
+     * @param array{0: string, 1: object|string, 2: array<string, mixed>, 3: ?ScopeCleaner}|null $state
+     * @param array<int, mixed> $mutatedByRefArgs
+     */
+    public static function finishInternalStubByRefMethod(?array $state, mixed $result, array $mutatedByRefArgs = []): mixed
+    {
+        if ($state === null || ! self::$isEnabled) {
+            return $result;
+        }
+
+        [$target, $thisOrClass, $vars] = $state;
+        $byRefMap = StubManager::getCallableByRefMap($target);
+        $specs = self::$internalStubParamSpecsCache[$target] ??= self::resolveInternalStubParamSpecs($target);
+
+        foreach ($mutatedByRefArgs as $idx => $mutatedValue) {
+            if (! isset($byRefMap[$idx]) || ! isset($specs[$idx])) {
+                continue;
+            }
+            $pName = $specs[$idx]['name'];
+            $vars[$pName] = $mutatedValue;
+            $outErr = self::checkParamOut($target, $pName, $mutatedValue, $thisOrClass, $vars);
+            if ($outErr instanceof ErrorMessage) {
+                throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($outErr->getMessage()));
+            }
+        }
+
+        if (\is_object($thisOrClass)) {
+            self::checkSelfOut($target, $thisOrClass, $vars);
+        }
+
+        $checked = self::checkReturn($target, $result, $thisOrClass, $vars);
+        if ($checked instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($checked->getMessage()));
+        }
+
+        return $checked;
+    }
+
+    /**
+     * Wraps a first-class callable for an internal stubbed function (e.g. `abs(...)`).
+     */
+    public static function createInternalStubFunctionCallable(string $function, \Closure $nativeCallable): \Closure
+    {
+        if (! self::$isEnabled) {
+            return $nativeCallable;
+        }
+
+        return static fn (mixed ...$__typephpArgs): mixed => self::callInternalStubFunction(
+            $function,
+            $nativeCallable,
+            ...$__typephpArgs
+        );
+    }
+
+    /**
+     * Wraps a first-class callable for an internal stubbed instance method (e.g. `$stack->push(...)`),
+     * eagerly evaluating the native Closure creation on the receiver.
+     *
+     * @param \Closure(mixed): \Closure $callableFactory
+     */
+    public static function createInternalStubMethodCallable(
+        mixed $object,
+        string $method,
+        \Closure $callableFactory
+    ): \Closure {
+        $nativeCallable = $callableFactory($object);
+        if (! self::$isEnabled || ! \is_object($object) || ! StubManager::hasInternalClassOrMethodStub($object::class, $method)) {
+            return $nativeCallable;
+        }
+
+        return static fn (mixed ...$__typephpArgs): mixed => self::callInternalStubMethod(
+            $object,
+            $method,
+            static fn (object $_, mixed ...$_args): mixed => $nativeCallable(...$_args),
+            ...$__typephpArgs
+        );
+    }
+
+    /**
+     * Wraps a first-class callable for an internal stubbed static method (e.g. `SplFixedArray::fromArray(...)`).
+     */
+    public static function createInternalStubStaticCallable(
+        string $class,
+        string $method,
+        \Closure $nativeCallable
+    ): \Closure {
+        if (! self::$isEnabled || ! StubManager::hasInternalClassOrMethodStub($class, $method)) {
+            return $nativeCallable;
+        }
+
+        return static fn (mixed ...$__typephpArgs): mixed => self::callInternalStubStaticMethod(
+            $class,
+            $method,
+            $nativeCallable,
+            ...$__typephpArgs
+        );
+    }
+
+    /**
+     * Validates `ArrayAccess::offsetSet` `@param` contracts on a reified internal object for `$obj[$key] = $value` and `$obj[] = $value`.
+     */
+    public static function checkInternalStubOffsetSet(mixed $target, mixed $key, mixed $value): mixed
+    {
+        if (
+            ! \is_object($target)
+            || ! self::$isEnabled
+            || ! StubManager::hasInternalClassOrMethodStub($target::class, 'offsetSet')
+        ) {
+            return $value;
+        }
+
+        $methodTarget = $target::class . '::offsetSet';
+        $vars = self::mapInternalStubArgs($methodTarget, [$key, $value]);
+        $scope = self::setupScope($methodTarget, $vars, $target);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        return $value;
+    }
+
+    /**
+     * Validates `ArrayAccess::offsetGet` `@param` and `@return` contracts on a reified internal object for `$obj[$key]`.
+     *
+     * @param \Closure(mixed, mixed): mixed $__typephpReader
+     */
+    public static function readInternalStubOffsetGet(
+        mixed $__typephpTarget,
+        mixed $__typephpKey,
+        \Closure $__typephpReader
+    ): mixed {
+        if (
+            ! \is_object($__typephpTarget)
+            || ! self::$isEnabled
+            || ! StubManager::hasInternalClassOrMethodStub($__typephpTarget::class, 'offsetGet')
+        ) {
+            return $__typephpReader($__typephpTarget, $__typephpKey);
+        }
+
+        $methodTarget = $__typephpTarget::class . '::offsetGet';
+        $vars = self::mapInternalStubArgs($methodTarget, [$__typephpKey]);
+        $scope = self::setupScope($methodTarget, $vars, $__typephpTarget);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        $result = $__typephpReader($__typephpTarget, $__typephpKey);
+
+        $checked = self::checkReturn($methodTarget, $result, $__typephpTarget, $vars);
+        if ($checked instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($checked->getMessage()));
+        }
+
+        return $checked;
+    }
+
+    /**
+     * Validates `ArrayAccess::offsetUnset` `@param` contracts on a reified internal object for `unset($obj[$key])`.
+     */
+    public static function checkInternalStubOffsetUnset(mixed $target, mixed $key): void
+    {
+        if (
+            ! \is_object($target)
+            || ! self::$isEnabled
+            || ! StubManager::hasInternalClassOrMethodStub($target::class, 'offsetUnset')
+        ) {
+            return;
+        }
+
+        $methodTarget = $target::class . '::offsetUnset';
+        $vars = self::mapInternalStubArgs($methodTarget, [$key]);
+        $scope = self::setupScope($methodTarget, $vars, $target);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+    }
+
+    /**
+     * Wraps a reified internal `Traversable` (e.g. `ArrayIterator`, `ArrayObject`, `SplStack`)
+     * in an `IterableWrapper` proxy during `foreach` iteration so yielded keys and values are validated.
+     */
+    public static function wrapInternalStubForeach(mixed $iterable): mixed
+    {
+        if (
+            \is_array($iterable)
+            || ! ($iterable instanceof Traversable)
+            || ! self::$isEnabled
+            || $iterable instanceof IteratorProxy
+        ) {
+            return $iterable;
+        }
+
+        if (! StubManager::hasInternalTraversableClassStub($iterable::class)) {
+            return $iterable;
+        }
+
+        [$keyType, $valType] = ParamChecker::resolveTraversableItemTypes($iterable);
+        if ($keyType === null && $valType === null) {
+            return $iterable;
+        }
+
+        $traversableNode = new GenericTypeNode(
+            new IdentifierTypeNode('Traversable'),
+            [
+                $keyType ?? new IdentifierTypeNode('mixed'),
+                $valType ?? new IdentifierTypeNode('mixed'),
+            ]
+        );
+        $registry = self::$registry ??= new TypeValidatorRegistry();
+
+        return IterableWrapper::wrapTypeNode(
+            $traversableNode,
+            $iterable,
+            $iterable::class . ' foreach iterator',
+            $registry,
+            $iterable::class
+        );
     }
 
     /**
