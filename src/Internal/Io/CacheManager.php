@@ -225,7 +225,8 @@ final class CacheManager
      */
     public static function getCacheKey(string $resolvedPath, bool $instrumentPhase2 = true): string
     {
-        $mapKey = $instrumentPhase2 ? $resolvedPath : ($resolvedPath . "\0p1");
+        $normalizedPath = str_replace('\\', '/', $resolvedPath);
+        $mapKey = $instrumentPhase2 ? $normalizedPath : ($normalizedPath . "\0p1");
         if (isset(self::$cacheKeyMap[$mapKey])) {
             return self::$cacheKeyMap[$mapKey];
         }
@@ -233,13 +234,13 @@ final class CacheManager
         $phaseSuffix = $instrumentPhase2 ? '' : ':phase1';
 
         if (Config::isCacheCheckMtimeEnabled()) {
-            $mtime = @filemtime($resolvedPath);
+            $mtime = @filemtime($normalizedPath);
             $mtimeStr = $mtime !== false ? (string) $mtime : '0';
 
-            return self::$cacheKeyMap[$mapKey] = hash('xxh128', self::VERSION_PREFIX . self::getTransformFingerprint() . $phaseSuffix . $resolvedPath . $mtimeStr);
+            return self::$cacheKeyMap[$mapKey] = hash('xxh128', self::VERSION_PREFIX . self::getTransformFingerprint() . $phaseSuffix . $normalizedPath . $mtimeStr);
         }
 
-        return self::$cacheKeyMap[$mapKey] = hash('xxh128', self::VERSION_PREFIX . self::getTransformFingerprint() . $phaseSuffix . $resolvedPath);
+        return self::$cacheKeyMap[$mapKey] = hash('xxh128', self::VERSION_PREFIX . self::getTransformFingerprint() . $phaseSuffix . $normalizedPath);
     }
 
     /**
