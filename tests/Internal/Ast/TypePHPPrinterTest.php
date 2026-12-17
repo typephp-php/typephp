@@ -112,8 +112,10 @@ PHP;
             return [$stmts[0], $injected, $stmts[1]];
         });
 
-        expect($printed)->toContain("\$m = match (\$a) { 1 => 'x', default => 'y' };")
-            ->and($printed)->toContain("\$b = match (\$a) {\n    1 => 'one',\n    default => 'other',\n};")
+        $normalizedPrinted = str_replace("\r\n", "\n", $printed);
+
+        expect($normalizedPrinted)->toContain("\$m = match (\$a) { 1 => 'x', default => 'y' };")
+            ->and($normalizedPrinted)->toContain("\$b = match (\$a) {\n    1 => 'one',\n    default => 'other',\n};")
             ->and(substr_count($printed, "\n"))->toBe(substr_count($source, "\n"))
         ;
     });
@@ -241,8 +243,8 @@ PHP;
             ->and($printed)->toContain('$singleEmptyClosure = function (): void { $d = 1; };')
         ;
 
-        $origLines = explode("\n", $source);
-        $transLines = explode("\n", $printed);
+        $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+        $transLines = explode("\n", str_replace("\r\n", "\n", $printed));
         $closureIdx = array_search('$multiEmptyClosure = function (): void {', $origLines, true);
         expect($closureIdx)->not()->toBeFalse()
             ->and($transLines[$closureIdx])->toContain('$multiEmptyClosure = function (): void { $e = 1;')
@@ -387,11 +389,13 @@ PHP;
             return $stmts;
         });
 
+        $normalizedPrinted = str_replace("\r\n", "\n", $printed);
+
         expect((new ParserFactory())->createForNewestSupportedVersion()->parse($printed))->not()->toBeNull()
             ->and(substr_count($printed, "\n"))->toBe(substr_count($source, "\n"))
-            ->and($printed)->toContain('$guard = \'/*__TYPEPHP_INJECTED_END__*/\';')
-            ->and($printed)->toContain('$s = "/*__TYPEPHP_INJECTED_START__*/\n/*__TYPEPHP_INJECTED_END__*/";')
-            ->and($printed)->toContain("<<<TXT\n/*__TYPEPHP_INJECTED_START__*/\n/*__TYPEPHP_INJECTED_END__*/\nTXT;")
+            ->and($normalizedPrinted)->toContain('$guard = \'/*__TYPEPHP_INJECTED_END__*/\';')
+            ->and($normalizedPrinted)->toContain('$s = "/*__TYPEPHP_INJECTED_START__*/\n/*__TYPEPHP_INJECTED_END__*/";')
+            ->and($normalizedPrinted)->toContain("<<<TXT\n/*__TYPEPHP_INJECTED_START__*/\n/*__TYPEPHP_INJECTED_END__*/\nTXT;")
         ;
     });
 
