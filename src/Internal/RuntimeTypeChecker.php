@@ -708,7 +708,8 @@ final class RuntimeTypeChecker
         string $propName,
         array $chain,
         mixed $value,
-        string $file
+        string $file,
+        ?string $scopeClass = null
     ): mixed {
         if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
             return $value;
@@ -717,6 +718,7 @@ final class RuntimeTypeChecker
         if (
             self::$fastPropertyDimHybrid
             && \is_object($objectOrClass)
+            && ($scopeClass === null || $scopeClass === $objectOrClass::class)
             && MemberAssignChecker::$fastObjectContractCache !== null
             && isset($chain[0]) && ! isset($chain[1]) && $chain[0][0] === 'dim'
         ) {
@@ -779,9 +781,13 @@ final class RuntimeTypeChecker
             }
         }
 
-        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
-        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$objectOrClass][$propName])) {
-            unset(self::$checkedStaticProperties[$objectOrClass][$propName]);
+        $runtimeClass = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $ownerClass = ($runtimeClass !== '' && $scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
+        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$ownerClass][$propName])) {
+            unset(self::$checkedStaticProperties[$ownerClass][$propName]);
         }
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return $value;
@@ -793,11 +799,11 @@ final class RuntimeTypeChecker
             $chain,
             $value,
             $file,
-            self::$registry
+            self::$registry,
+            scopeClass: $scopeClass
         );
 
         if ($res instanceof ErrorMessage) {
-            $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
             if (
                 IgnoreManager::isCallerIgnored()
                 || (self::$vendorBoundaryOnly && CallerBoundaryResolver::isVendorFile($file))
@@ -919,15 +925,20 @@ final class RuntimeTypeChecker
         string $propName,
         array $chains,
         string $file,
-        int $line = -1
+        int $line = -1,
+        ?string $scopeClass = null
     ): ?ErrorMessage {
         if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
             return null;
         }
 
-        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
-        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$objectOrClass][$propName])) {
-            unset(self::$checkedStaticProperties[$objectOrClass][$propName]);
+        $runtimeClass = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $ownerClass = ($runtimeClass !== '' && $scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
+        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$ownerClass][$propName])) {
+            unset(self::$checkedStaticProperties[$ownerClass][$propName]);
         }
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return null;
@@ -938,7 +949,8 @@ final class RuntimeTypeChecker
             $propName,
             $chains,
             $file,
-            self::$registry
+            self::$registry,
+            scopeClass: $scopeClass
         );
 
         if ($res instanceof ErrorMessage) {
@@ -968,11 +980,13 @@ final class RuntimeTypeChecker
         string $propName,
         mixed $key,
         mixed $value,
-        string $file
+        string $file,
+        ?string $scopeClass = null
     ): mixed {
         if (
             self::$fastPropertyDimHybrid
             && \is_object($objectOrClass)
+            && ($scopeClass === null || $scopeClass === $objectOrClass::class)
             && MemberAssignChecker::$fastObjectContractCache !== null
         ) {
             $entry = MemberAssignChecker::$fastObjectContractCache[$objectOrClass] ?? null;
@@ -1037,12 +1051,16 @@ final class RuntimeTypeChecker
             return $value;
         }
 
-        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $runtimeClass = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $ownerClass = ($runtimeClass !== '' && $scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return $value;
         }
 
-        return self::checkPropertyMemberAssign($objectOrClass, $propName, [['dim', $key]], $value, $file);
+        return self::checkPropertyMemberAssign($objectOrClass, $propName, [['dim', $key]], $value, $file, scopeClass: $scopeClass);
     }
 
     /**
@@ -1054,7 +1072,8 @@ final class RuntimeTypeChecker
         mixed $objectOrClass,
         string $propName,
         bool $isAppend = false,
-        ?array $trustHint = null
+        ?array $trustHint = null,
+        ?string $scopeClass = null
     ): int|string|null {
         if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
             return 0;
@@ -1064,12 +1083,16 @@ final class RuntimeTypeChecker
             return null;
         }
 
-        $className = $objectOrClass::class;
+        $runtimeClass = $objectOrClass::class;
+        $ownerClass = ($scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
         if (isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
-            return property_exists($className, $propName) ? 0 : null;
+            return MemberAssignChecker::getReflectionProperty($className, $propName) !== null ? 0 : null;
         }
 
-        return MemberAssignChecker::resolveFastPropDimOp($objectOrClass, $className, $propName, $isAppend, $trustHint);
+        return MemberAssignChecker::resolveFastPropDimOp($objectOrClass, $className, $propName, $isAppend, $trustHint, scopeClass: $scopeClass);
     }
 
     /**
@@ -1979,11 +2002,15 @@ final class RuntimeTypeChecker
     /**
      * Evaluates class property validation dynamically based on configuration.
      */
-    public static function checkProperty(mixed $value, mixed $objectOrClass, string $propName, string $file): mixed
+    public static function checkProperty(mixed $value, mixed $objectOrClass, string $propName, string $file, ?string $scopeClass = null): mixed
     {
-        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
-        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$objectOrClass][$propName])) {
-            unset(self::$checkedStaticProperties[$objectOrClass][$propName]);
+        $runtimeClass = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $ownerClass = ($runtimeClass !== '' && $scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
+        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$ownerClass][$propName])) {
+            unset(self::$checkedStaticProperties[$ownerClass][$propName]);
         }
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return $value;
@@ -1993,7 +2020,7 @@ final class RuntimeTypeChecker
             return $value;
         }
 
-        $res = InlineChecker::checkProperty($value, $objectOrClass, $propName, $file, self::getRegistry());
+        $res = InlineChecker::checkProperty($value, $objectOrClass, $propName, $file, self::getRegistry(), scopeClass: $scopeClass);
 
         if ($res instanceof ErrorMessage) {
             if (

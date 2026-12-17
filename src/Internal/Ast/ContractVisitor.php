@@ -227,7 +227,7 @@ final class ContractVisitor extends NodeVisitorAbstract
     private string $currentNamespace = '';
 
     /**
-     * @var list<array{name: ?string, isAnonymous: bool, hasInheritance: bool, hasRealInheritance: bool, hasPropertyWithDoc: bool, isReadonly: bool, isFinal: bool, hasTemplates: bool, isTrait?: bool, aliases?: array<string, TypeNode|GenericTypeAlias>, templates?: array<string, TemplateTagValueNode>, unannotatedProps?: array<string, true>, unannotatedPrivateProps?: array<string, true>, unannotatedFinalProps?: array<string, true>}>
+     * @var list<array{name: ?string, isAnonymous: bool, hasInheritance: bool, hasRealInheritance: bool, hasPropertyWithDoc: bool, isReadonly: bool, isFinal: bool, hasTemplates: bool, isTrait?: bool, hasTraits?: bool, privateProps?: array<string, true>, aliases?: array<string, TypeNode|GenericTypeAlias>, templates?: array<string, TemplateTagValueNode>, unannotatedProps?: array<string, true>, unannotatedPrivateProps?: array<string, true>, unannotatedFinalProps?: array<string, true>}>
      */
     private array $classStack = [];
 
@@ -2250,6 +2250,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                             $defaultProps[] = [
                                 'name' => $p->name->toString(),
                                 'line' => $p->getStartLine(),
+                                'isPrivate' => $stmt->isPrivate(),
                             ];
                         }
                     }
@@ -2272,7 +2273,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $checkCall = NodeBuilder::createPropertyCheckCall(
                     new Node\Expr\PropertyFetch(new Node\Expr\Variable('this'), $dp['name']),
                     new Node\Expr\Variable('this'),
-                    $dp['name']
+                    $dp['name'],
+                    $dp['isPrivate'] ? new Node\Scalar\MagicConst\Class_() : null
                 );
                 $stmt = new Node\Stmt\Expression(NodeBuilder::createTernaryThrowExpr($checkCall, $dp['line']));
                 $stmt->setAttribute('typephp_injected', true);
@@ -2294,7 +2296,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                         $checkCall = NodeBuilder::createPropertyCheckCall(
                             new Node\Expr\PropertyFetch(new Node\Expr\Variable('this'), $dp['name']),
                             new Node\Expr\Variable('this'),
-                            $dp['name']
+                            $dp['name'],
+                            $dp['isPrivate'] ? new Node\Scalar\MagicConst\Class_() : null
                         );
                         $checkStmt = new Node\Stmt\Expression(NodeBuilder::createTernaryThrowExpr($checkCall, $dp['line']));
                         $checkStmt->setAttribute('typephp_injected', true);
@@ -2627,10 +2630,17 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $declaredPropsWithoutDoc = [];
         $declaredPrivatePropsWithoutDoc = [];
+        /** @var array<string, true> $declaredPrivateProps */
+        $declaredPrivateProps = [];
 
         if ($node instanceof Node\Stmt\Class_ || $node instanceof Node\Stmt\Trait_) {
             foreach ($node->stmts as $stmt) {
                 if ($stmt instanceof Node\Stmt\Property) {
+                    if ($stmt->isPrivate()) {
+                        foreach ($stmt->props as $p) {
+                            $declaredPrivateProps[$p->name->toString()] = true;
+                        }
+                    }
                     $pDoc = $stmt->getDocComment();
                     if ($pDoc !== null && str_contains($pDoc->getText(), '@var')) {
                         $varTag = DocblockExtractor::extractVarTagFromDoc($pDoc->getText());
@@ -2669,6 +2679,9 @@ final class ContractVisitor extends NodeVisitorAbstract
                     foreach ($stmt->params as $p) {
                         if ($p->isPromoted() && $p->var instanceof Node\Expr\Variable && \is_string($p->var->name)) {
                             $paramName = $p->var->name;
+                            if (($p->flags & Node\Stmt\Class_::MODIFIER_PRIVATE) !== 0) {
+                                $declaredPrivateProps[$paramName] = true;
+                            }
                             $pType = null;
                             $paramDoc = $p->getDocComment();
                             if ($paramDoc !== null) {
@@ -2707,6 +2720,8 @@ final class ContractVisitor extends NodeVisitorAbstract
             'isFinal' => $isFinal,
             'hasTemplates' => $hasTemplates,
             'isTrait' => $isTrait,
+            'hasTraits' => $hasTraits,
+            'privateProps' => $declaredPrivateProps,
             'aliases' => $classAliases,
             'templates' => $templates,
             'unannotatedProps' => (! $hasRealInheritance && ! $isTrait && ! $hasMagicPropertyDoc) ? $declaredPropsWithoutDoc : [],
@@ -6048,13 +6063,13 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
 
             $dimExpr = $dimNode ?? new Node\Expr\ConstFetch(new Node\Name('null'));
-            $checkCall = NodeBuilder::createPropertyDimAssignCheckCall($targetExpr, $propName, $dimExpr, $valueExpr);
+            $checkCall = NodeBuilder::createPropertyDimAssignCheckCall($targetExpr, $propName, $dimExpr, $valueExpr, $this->resolvePropertyScopeClassExpr($propName));
 
             return NodeBuilder::createTernaryThrowExpr($checkCall, $line);
         }
 
         $chainAst = $this->buildChainAst($chain);
-        $checkCall = NodeBuilder::createPropertyMemberAssignCheckCall($targetExpr, $propName, $chainAst, $valueExpr);
+        $checkCall = NodeBuilder::createPropertyMemberAssignCheckCall($targetExpr, $propName, $chainAst, $valueExpr, $this->resolvePropertyScopeClassExpr($propName));
 
         return NodeBuilder::createTernaryThrowExpr($checkCall, $line);
     }
@@ -6125,6 +6140,14 @@ final class ContractVisitor extends NodeVisitorAbstract
 
             if ($trustSpec !== null) {
                 $callArgs[] = new Node\Arg($this->buildLoopTrustHintAst($trustSpec, $hasThisAvailable));
+            }
+
+            $scopeClassExpr = $this->resolvePropertyScopeClassExpr($propName);
+            if ($scopeClassExpr !== null) {
+                if ($trustSpec === null) {
+                    $callArgs[] = new Node\Arg(new Node\Expr\ConstFetch(new Node\Name('null')));
+                }
+                $callArgs[] = new Node\Arg($scopeClassExpr);
             }
 
             $opCall = new Node\Expr\StaticCall(
@@ -7140,7 +7163,7 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         if (self::isTrivialPureValueExpr($valueExpr)) {
             $inlineCond = self::buildInlinePropDimMatchExpr($hoistVarName, $dimExpr, $valueExpr);
-            $slowCall = NodeBuilder::createPropertyDimAssignCheckCall($targetExpr, $propName, $dimArg, $valueExpr);
+            $slowCall = NodeBuilder::createPropertyDimAssignCheckCall($targetExpr, $propName, $dimArg, $valueExpr, $this->resolvePropertyScopeClassExpr($propName));
             $slowExpr = NodeBuilder::createTernaryThrowExpr($slowCall, $line);
 
             return new Node\Expr\Ternary($inlineCond, clone $valueExpr, $slowExpr);
@@ -7148,7 +7171,7 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         $vTemp = new Node\Expr\Variable('__typephpVal' . $this->hoistTempCounter++);
         $inlineCond = self::buildInlinePropDimMatchExpr($hoistVarName, $dimExpr, clone $vTemp);
-        $slowCall = NodeBuilder::createPropertyDimAssignCheckCall($targetExpr, $propName, $dimArg, clone $vTemp);
+        $slowCall = NodeBuilder::createPropertyDimAssignCheckCall($targetExpr, $propName, $dimArg, clone $vTemp, $this->resolvePropertyScopeClassExpr($propName));
         $slowExpr = NodeBuilder::createTernaryThrowExpr($slowCall, $line);
 
         $assignAndFalse = new Node\Expr\BinaryOp\BooleanAnd(
@@ -7359,9 +7382,31 @@ final class ContractVisitor extends NodeVisitorAbstract
         return false;
     }
 
+    private function resolvePropertyScopeClassExpr(string $propName): ?Node\Expr
+    {
+        if ($this->classStack === []) {
+            return null;
+        }
+
+        $classInfo = end($this->classStack);
+        if (($classInfo['isFinal'] ?? false) && ! ($classInfo['isTrait'] ?? false)) {
+            return null;
+        }
+
+        if (
+            ($classInfo['isTrait'] ?? false)
+            || ($classInfo['hasTraits'] ?? false)
+            || isset($classInfo['privateProps'][$propName])
+        ) {
+            return new Node\Scalar\MagicConst\Class_();
+        }
+
+        return null;
+    }
+
     private function wrapPropertyCheck(Node\Expr $valueExpr, Node\Expr $targetExpr, string $propName, int $line): Node\Expr\Ternary
     {
-        $checkCall = NodeBuilder::createPropertyCheckCall($valueExpr, $targetExpr, $propName);
+        $checkCall = NodeBuilder::createPropertyCheckCall($valueExpr, $targetExpr, $propName, $this->resolvePropertyScopeClassExpr($propName));
 
         return NodeBuilder::createTernaryThrowExpr($checkCall, $line);
     }
@@ -7742,7 +7787,8 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $group['targetExpr'],
                 $group['propName'],
                 $this->buildChainsAst($group['chains']),
-                $line
+                $line,
+                $this->resolvePropertyScopeClassExpr($group['propName'])
             );
             $checkStmts[] = NodeBuilder::createIfErrorThrowStmt($checkCall, $line);
         }
