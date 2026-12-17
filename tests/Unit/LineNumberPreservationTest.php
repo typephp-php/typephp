@@ -2237,8 +2237,10 @@ PHP;
                     $caughtLine = $e->getLine();
                 }
 
+                $expectedCallLine = \PHP_VERSION_ID >= 80200 ? 14 : 16;
+
                 expect($afterLine ?? null)->toBe(11)
-                    ->and($caughtLine)->toBe(14)
+                    ->and($caughtLine)->toBe($expectedCallLine)
                 ;
             } finally {
                 $cleanupFixture($tempDir);
