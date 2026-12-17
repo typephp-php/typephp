@@ -1797,8 +1797,8 @@ PHP;
                 ->and(substr_count($transformed, "\n"))->toBe(substr_count($source, "\n"))
             ;
 
-            $origLines = explode("\n", $source);
-            $transLines = explode("\n", $transformed);
+            $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+            $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
 
             foreach (['        $marker = __LINE__;', '$finalMarker = __LINE__;'] as $anchor) {
                 $idx = array_search($anchor, $origLines, true);
@@ -1838,8 +1838,8 @@ PHP;
                 ->and(substr_count($transformed, "\n"))->toBe(substr_count($source, "\n"))
             ;
 
-            $origLines = explode("\n", $source);
-            $transLines = explode("\n", $transformed);
+            $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+            $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
             $idx = array_search('        return __LINE__;', $origLines, true);
 
             expect($idx)->not()->toBeFalse()
@@ -1894,8 +1894,8 @@ PHP;
                 ->and(substr_count($transformed, "\n"))->toBe(substr_count($source, "\n"))
             ;
 
-            $origLines = explode("\n", $source);
-            $transLines = explode("\n", $transformed);
+            $origLines = explode("\n", str_replace("\r\n", "\n", $source));
+            $transLines = explode("\n", str_replace("\r\n", "\n", $transformed));
 
             foreach (
                 [
