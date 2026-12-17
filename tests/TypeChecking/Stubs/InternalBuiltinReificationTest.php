@@ -27,8 +27,12 @@ class FixtureBuiltinCar
  * @param callable(array<string, mixed>): void $assert
  */
 $runWithBuiltinStub = static function (string $stubContent, string $runnerContent, callable $assert): void {
-    $tempDir = str_replace('\\', '/', sys_get_temp_dir()) . '/typephp_builtin_stub_' . uniqid('', true);
-    mkdir($tempDir, 0777, true);
+    $sysTemp = realpath(sys_get_temp_dir());
+    $baseTemp = rtrim(str_replace('\\', '/', $sysTemp !== false ? $sysTemp : sys_get_temp_dir()), '/');
+    $rawTempDir = $baseTemp . '/typephp_builtin_stub_' . uniqid('', true);
+    mkdir($rawTempDir, 0777, true);
+    $realTempDir = realpath($rawTempDir);
+    $tempDir = str_replace('\\', '/', $realTempDir !== false ? $realTempDir : $rawTempDir);
 
     $stubPath = $tempDir . '/builtins.stub';
     $runnerPath = $tempDir . '/runner.php';
@@ -97,10 +101,10 @@ return [
 PHP;
 
         $runWithBuiltinStub($stub, $runner, static function (array $res): void {
-            /** @var SplStack<int> $intStack */
             $intStack = $res['intStack'];
-            /** @var SplStack<FixtureBuiltinDog> $dogStack */
             $dogStack = $res['dogStack'];
+            \assert($intStack instanceof SplStack);
+            \assert($dogStack instanceof SplStack);
             /** @var Closure(): mixed $pushInvalidInt */
             $pushInvalidInt = $res['pushInvalidInt'];
             /** @var Closure(): mixed $pushInvalidDog */
@@ -158,10 +162,10 @@ return [
 PHP;
 
         $runWithBuiltinStub($stub, $runner, static function (array $res): void {
-            /** @var ArrayObject<string, FixtureBuiltinDog> $dogAo */
             $dogAo = $res['dogAo'];
-            /** @var ArrayObject<string, FixtureBuiltinDog> $varAo */
             $varAo = $res['varAo'];
+            \assert($dogAo instanceof ArrayObject);
+            \assert($varAo instanceof ArrayObject);
             /** @var Closure(): mixed $appendInvalidDogAo */
             $appendInvalidDogAo = $res['appendInvalidDogAo'];
             /** @var Closure(): mixed $appendInvalidVarAo */
@@ -230,8 +234,8 @@ return [
 PHP;
 
         $runWithBuiltinStub($stub, $runner, static function (array $res): void {
-            /** @var SplFixedArray<FixtureBuiltinDog> $dogs */
             $dogs = $res['dogs'];
+            \assert($dogs instanceof SplFixedArray);
             /** @var Closure(): mixed $mixedFromArray */
             $mixedFromArray = $res['mixedFromArray'];
             /** @var Closure(): mixed $invalidWeakMapBound */
@@ -444,8 +448,8 @@ return [
 PHP;
 
         $runWithBuiltinStub($stub, $runner, static function (array $res): void {
-            /** @var ArrayObject<string, FixtureBuiltinDog> $dogs */
             $dogs = $res['dogs'];
+            \assert($dogs instanceof ArrayObject);
             /** @var Closure(): mixed $offsetSetInvalidValue */
             $offsetSetInvalidValue = $res['offsetSetInvalidValue'];
             /** @var Closure(): mixed $offsetSetInvalidKey */
@@ -468,5 +472,81 @@ PHP;
             expect($appendInvalidValue)->toThrow(TypeError::class, FixtureBuiltinDog::class);
             expect($ctorInvalidValue)->toThrow(TypeError::class, FixtureBuiltinDog::class);
         });
+    });
+
+    test('instruments runner scripts when include and stub paths traverse non-canonical or symlinked temp directories', function () {
+        $rawBase = rtrim(str_replace('\\', '/', sys_get_temp_dir()), '/');
+        $realTargetDir = $rawBase . '/typephp_builtin_real_' . uniqid('', true);
+        $aliasLinkDir = $rawBase . '/typephp_builtin_alias_' . uniqid('', true);
+        mkdir($realTargetDir, 0777, true);
+
+        $createdLink = @symlink($realTargetDir, $aliasLinkDir);
+        $uncanonicalDir = $createdLink ? ($aliasLinkDir . '/sub') : ($realTargetDir . '/sub');
+        mkdir($uncanonicalDir, 0777, true);
+
+        $stubPath = $uncanonicalDir . '/builtins.stub';
+        $runnerPath = $uncanonicalDir . '/runner.php';
+
+        file_put_contents($stubPath, <<<'PHP'
+<?php
+
+/**
+ * @template T
+ */
+class SplStack
+{
+    /** @param T $value */
+    public function push(mixed $value): void {}
+}
+PHP);
+
+        file_put_contents($runnerPath, <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+/** @var SplStack<int> */
+$stack = new SplStack();
+$stack->push(42);
+
+return [
+    'stack' => $stack,
+    'pushInvalid' => static fn () => $stack->push('invalid'),
+];
+PHP);
+
+        try {
+            Config::set([
+                'cache' => false,
+                'include' => [$uncanonicalDir . '/**'],
+                'exclude' => ['vendor/**'],
+                'stubs' => [$stubPath],
+            ]);
+            TypePHP::boot();
+
+            /** @var array<string, mixed> $res */
+            $res = require $runnerPath;
+            $stack = $res['stack'];
+            \assert($stack instanceof SplStack);
+            /** @var Closure(): mixed $pushInvalid */
+            $pushInvalid = $res['pushInvalid'];
+
+            expect(TypePHP::getGenericType($stack))->toBe('int');
+            expect($pushInvalid)->toThrow(TypeError::class, 'SplStack::push(): Argument $value (template T = int) must be of type int');
+        } finally {
+            @unlink($stubPath);
+            @unlink($runnerPath);
+            @rmdir($uncanonicalDir);
+            if ($createdLink) {
+                if (DIRECTORY_SEPARATOR === '\\') {
+                    @rmdir($aliasLinkDir);
+                } else {
+                    @unlink($aliasLinkDir);
+                }
+            }
+            @rmdir($realTargetDir);
+            Config::reset();
+            TypePHP::boot();
+        }
     });
 });
