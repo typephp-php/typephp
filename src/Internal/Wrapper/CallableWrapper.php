@@ -519,18 +519,40 @@ final class CallableWrapper
 
         if ($typeNode instanceof UnionTypeNode) {
             $nonNullCallable = null;
-            $nonNullCount = 0;
+            $callableCount = 0;
+            $nonNullNonCallables = [];
             foreach ($typeNode->types as $member) {
-                if ($member instanceof IdentifierTypeNode && strtolower($member->name) === 'null') {
+                $unwrappedMember = $member;
+                while ($unwrappedMember instanceof NullableTypeNode) {
+                    $unwrappedMember = $unwrappedMember->type;
+                }
+                if ($unwrappedMember instanceof IdentifierTypeNode && strtolower($unwrappedMember->name) === 'null') {
                     continue;
                 }
-                $nonNullCount++;
-                if ($member instanceof CallableTypeNode) {
-                    $nonNullCallable = $member;
+                if ($unwrappedMember instanceof CallableTypeNode) {
+                    $callableCount++;
+                    $nonNullCallable = $unwrappedMember;
+                } else {
+                    $nonNullNonCallables[] = $unwrappedMember;
                 }
             }
-            if ($nonNullCount === 1 && $nonNullCallable !== null) {
-                $typeNode = $nonNullCallable;
+
+            if ($callableCount === 1 && $nonNullCallable !== null) {
+                if ($nonNullNonCallables === []) {
+                    $typeNode = $nonNullCallable;
+                } elseif (self::isCallable($callable)) {
+                    $otherAccepted = false;
+                    foreach ($nonNullNonCallables as $otherMember) {
+                        if ($registry->validate($callable, $otherMember, '') === null) {
+                            $otherAccepted = true;
+
+                            break;
+                        }
+                    }
+                    if (! $otherAccepted) {
+                        $typeNode = $nonNullCallable;
+                    }
+                }
             }
         }
 

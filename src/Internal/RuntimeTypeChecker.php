@@ -35,6 +35,7 @@ use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Generics\PendingGenericScope;
+use TypePHP\Internal\Generics\PendingTemplateBindScope;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Reporting\ViolationCollector;
 use TypePHP\Internal\Resolver\CallerBoundaryResolver;
@@ -43,9 +44,11 @@ use TypePHP\Internal\Resolver\SpecialTypeResolver;
 use TypePHP\Internal\Util\ClassNameValidator;
 use TypePHP\Internal\Util\Config;
 use TypePHP\Internal\Util\IgnoreManager;
+use TypePHP\Internal\Util\StubManager;
 use TypePHP\Internal\Validator\TypeValidatorRegistry;
 use TypePHP\Internal\Wrapper\CallableWrapper;
 use TypePHP\Internal\Wrapper\IterableWrapper;
+use TypePHP\Internal\Wrapper\IteratorProxy;
 
 /**
  * Core runtime type checking engine facade for parameter validation, return type enforcement,
@@ -255,6 +258,14 @@ final class RuntimeTypeChecker
      * @var array<string, bool>
      */
     public static array $hasMethodTemplatesCache = [];
+
+    /**
+     * Cached reflection parameter specs for internal stubbed functions and methods:
+     * [$callableKey] => list<array{name: string, variadic: bool, hasDefault: bool, default: mixed}>
+     *
+     * @var array<string, list<array{name: string, variadic: bool, hasDefault: bool, default: mixed}>>
+     */
+    private static array $internalStubParamSpecsCache = [];
 
     /**
      * 2D Cache storing the last validated non-object value snapshot per static property:
@@ -479,6 +490,7 @@ final class RuntimeTypeChecker
         self::$hasMethodTemplatesCache = [];
         self::$checkedStaticProperties = [];
         self::$staticRefPropertyCache = [];
+        self::$internalStubParamSpecsCache = [];
         IgnoreManager::reset();
         CallerBoundaryResolver::reset();
         ParamOutChecker::reset();
@@ -697,7 +709,8 @@ final class RuntimeTypeChecker
         string $propName,
         array $chain,
         mixed $value,
-        string $file
+        string $file,
+        ?string $scopeClass = null
     ): mixed {
         if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
             return $value;
@@ -706,6 +719,7 @@ final class RuntimeTypeChecker
         if (
             self::$fastPropertyDimHybrid
             && \is_object($objectOrClass)
+            && ($scopeClass === null || $scopeClass === $objectOrClass::class)
             && MemberAssignChecker::$fastObjectContractCache !== null
             && isset($chain[0]) && ! isset($chain[1]) && $chain[0][0] === 'dim'
         ) {
@@ -768,9 +782,13 @@ final class RuntimeTypeChecker
             }
         }
 
-        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
-        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$objectOrClass][$propName])) {
-            unset(self::$checkedStaticProperties[$objectOrClass][$propName]);
+        $runtimeClass = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $ownerClass = ($runtimeClass !== '' && $scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
+        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$ownerClass][$propName])) {
+            unset(self::$checkedStaticProperties[$ownerClass][$propName]);
         }
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return $value;
@@ -782,11 +800,11 @@ final class RuntimeTypeChecker
             $chain,
             $value,
             $file,
-            self::$registry
+            self::$registry,
+            scopeClass: $scopeClass
         );
 
         if ($res instanceof ErrorMessage) {
-            $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
             if (
                 IgnoreManager::isCallerIgnored()
                 || (self::$vendorBoundaryOnly && CallerBoundaryResolver::isVendorFile($file))
@@ -908,15 +926,20 @@ final class RuntimeTypeChecker
         string $propName,
         array $chains,
         string $file,
-        int $line = -1
+        int $line = -1,
+        ?string $scopeClass = null
     ): ?ErrorMessage {
         if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
             return null;
         }
 
-        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
-        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$objectOrClass][$propName])) {
-            unset(self::$checkedStaticProperties[$objectOrClass][$propName]);
+        $runtimeClass = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $ownerClass = ($runtimeClass !== '' && $scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
+        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$ownerClass][$propName])) {
+            unset(self::$checkedStaticProperties[$ownerClass][$propName]);
         }
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return null;
@@ -927,7 +950,8 @@ final class RuntimeTypeChecker
             $propName,
             $chains,
             $file,
-            self::$registry
+            self::$registry,
+            scopeClass: $scopeClass
         );
 
         if ($res instanceof ErrorMessage) {
@@ -957,11 +981,13 @@ final class RuntimeTypeChecker
         string $propName,
         mixed $key,
         mixed $value,
-        string $file
+        string $file,
+        ?string $scopeClass = null
     ): mixed {
         if (
             self::$fastPropertyDimHybrid
             && \is_object($objectOrClass)
+            && ($scopeClass === null || $scopeClass === $objectOrClass::class)
             && MemberAssignChecker::$fastObjectContractCache !== null
         ) {
             $entry = MemberAssignChecker::$fastObjectContractCache[$objectOrClass] ?? null;
@@ -1026,12 +1052,16 @@ final class RuntimeTypeChecker
             return $value;
         }
 
-        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $runtimeClass = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $ownerClass = ($runtimeClass !== '' && $scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return $value;
         }
 
-        return self::checkPropertyMemberAssign($objectOrClass, $propName, [['dim', $key]], $value, $file);
+        return self::checkPropertyMemberAssign($objectOrClass, $propName, [['dim', $key]], $value, $file, scopeClass: $scopeClass);
     }
 
     /**
@@ -1043,7 +1073,8 @@ final class RuntimeTypeChecker
         mixed $objectOrClass,
         string $propName,
         bool $isAppend = false,
-        ?array $trustHint = null
+        ?array $trustHint = null,
+        ?string $scopeClass = null
     ): int|string|null {
         if (! self::$isEnabled || ! self::$inlinePropertiesEnabled) {
             return 0;
@@ -1053,12 +1084,16 @@ final class RuntimeTypeChecker
             return null;
         }
 
-        $className = $objectOrClass::class;
+        $runtimeClass = $objectOrClass::class;
+        $ownerClass = ($scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
         if (isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
-            return property_exists($className, $propName) ? 0 : null;
+            return MemberAssignChecker::getReflectionProperty($className, $propName) !== null ? 0 : null;
         }
 
-        return MemberAssignChecker::resolveFastPropDimOp($objectOrClass, $className, $propName, $isAppend, $trustHint);
+        return MemberAssignChecker::resolveFastPropDimOp($objectOrClass, $className, $propName, $isAppend, $trustHint, scopeClass: $scopeClass);
     }
 
     /**
@@ -1082,6 +1117,17 @@ final class RuntimeTypeChecker
             $result = $__typephpFactory(...$__typephpArgs);
             if (\is_object($result)) {
                 TemplateManager::applyPendingInstantiationIfUnconsumed($result);
+                if (
+                    self::$paramsEnabled
+                    && StubManager::hasInternalClassOrMethodStub($result::class, '__construct')
+                ) {
+                    $ctorTarget = $result::class . '::__construct';
+                    $vars = self::mapInternalStubArgs($ctorTarget, $__typephpArgs);
+                    $scope = self::setupScope($ctorTarget, $vars, $result);
+                    if ($scope instanceof ErrorMessage) {
+                        throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+                    }
+                }
             }
 
             return $result;
@@ -1122,6 +1168,1093 @@ final class RuntimeTypeChecker
         } finally {
             $scope->release();
         }
+    }
+
+    /**
+     * Pushes a pending call-site `@template-bind` specification and returns an RAII guard.
+     */
+    public static function beginPendingTemplateBind(
+        string $typeArgsString,
+        string $file = '',
+        string $namespace = '',
+        ?string $caller = null,
+        mixed $callerThis = null,
+        ?string $target = null
+    ): ?PendingTemplateBindScope {
+        if (! self::$isEnabled) {
+            return null;
+        }
+
+        TemplateManager::pushPendingTemplateBind(
+            $typeArgsString,
+            $file,
+            $namespace,
+            ($caller !== null && $caller !== '') ? $caller : null,
+            \is_object($callerThis) ? $callerThis : null,
+            $target
+        );
+
+        return new PendingTemplateBindScope();
+    }
+
+    /**
+     * Releases a pending call-site `@template-bind` RAII guard.
+     * If the callee never consumed the bind (e.g. a function preloaded before TypePHP booted),
+     * enforces upper bounds and binds/validates the callee's `@return` type directly at the call site.
+     */
+    public static function finishPendingTemplateBind(?PendingTemplateBindScope $scope, mixed $result): mixed
+    {
+        if ($scope === null) {
+            return $result;
+        }
+
+        $unconsumed = $scope->releaseAndTakeUnconsumed();
+        if ($unconsumed !== null && $unconsumed['target'] !== null && self::$isEnabled) {
+            return self::applyUninstrumentedTemplateBindReturn($unconsumed, $result);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Enforces `@template-bind` upper bounds and `@return` generic reification when the called
+     * function or method was not AST-instrumented (such as preloaded Composer `autoload.files`).
+     *
+     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target: ?string} $pending
+     */
+    private static function applyUninstrumentedTemplateBindReturn(array $pending, mixed $result): mixed
+    {
+        $target = $pending['target'];
+        if ($target === null || $target === '') {
+            return $result;
+        }
+
+        if (! str_contains($target, '::') && ! \function_exists($target)) {
+            $slashPos = strrpos($target, '\\');
+            if ($slashPos !== false) {
+                $globalFallback = substr($target, $slashPos + 1);
+                if (\function_exists($globalFallback)) {
+                    $target = $globalFallback;
+                }
+            }
+        }
+
+        $contract = DocblockParser::parse($target);
+        $methodTemplates = $contract['templates'];
+        $classTemplates = $contract['classTemplates'];
+        $isStaticOrFunction = ! str_contains($target, '::') || self::isStaticCallableTarget($target);
+        $targetTemplates = $methodTemplates !== []
+            ? $methodTemplates
+            : ($isStaticOrFunction ? $classTemplates : []);
+
+        if ($targetTemplates === []) {
+            return $result;
+        }
+
+        $explicitArgs = TemplateManager::resolvePendingTemplateBindArgs($pending);
+        if ($explicitArgs === []) {
+            return $result;
+        }
+
+        $allTemplates = $contract['allTemplates'] ?? [...$classTemplates, ...$methodTemplates];
+        $templateList = array_values($targetTemplates);
+        /** @var array<string, TypeNode> $boundTemplates */
+        $boundTemplates = [];
+        /** @var list<array{0: TemplateTagValueNode, 1: TypeNode}> $toCheckBounds */
+        $toCheckBounds = [];
+
+        foreach ($templateList as $idx => $templateTag) {
+            if (\array_key_exists($idx, $explicitArgs)) {
+                $argNode = $explicitArgs[$idx];
+                if ($argNode === null) {
+                    continue;
+                }
+            } elseif ($templateTag->default !== null && ! TemplateManager::isUnspecializedDefault($templateTag)) {
+                $argNode = $templateTag->default;
+                if ($boundTemplates !== []) {
+                    $argNode = Generics\TemplateSubstitutor::substitute($argNode, $boundTemplates);
+                }
+                $argNode = SpecialTypeResolver::resolve($argNode, $target, null);
+            } else {
+                continue;
+            }
+
+            $boundViolation = DocblockParser::findBoundViolation($argNode);
+            if ($boundViolation !== null) {
+                return self::handleUninstrumentedTemplateBindError($boundViolation->createError($target . '():'), $target, $result, 'parameter');
+            }
+
+            $boundTemplates[$templateTag->name] = $argNode;
+            if ($templateTag->bound !== null) {
+                $toCheckBounds[] = [$templateTag, $argNode];
+            }
+        }
+
+        if ($boundTemplates === []) {
+            return $result;
+        }
+
+        foreach ($toCheckBounds as [$templateTag, $argNode]) {
+            $boundNode = $templateTag->bound;
+            if ($boundNode === null) {
+                continue;
+            }
+
+            if (
+                TemplateManager::isFBounded($templateTag, $target)
+                || DocblockParser::typeReferencesTemplate($boundNode, $allTemplates)
+            ) {
+                $unbound = array_diff_key($allTemplates, $boundTemplates);
+                if ($unbound !== [] && DocblockParser::typeReferencesTemplate($boundNode, $unbound)) {
+                    continue;
+                }
+                $boundNode = Generics\TemplateSubstitutor::substitute($boundNode, $boundTemplates);
+            }
+
+            $resolvedBound = SpecialTypeResolver::resolve($boundNode, $target, null);
+            if (! TemplateManager::checkVariance($argNode, $resolvedBound, GenericTypeNode::VARIANCE_COVARIANT)) {
+                $err = ErrorFactory::createError(
+                    $target . "(): Generic type argument {$argNode} does not satisfy upper bound {$resolvedBound} of template {$templateTag->name}"
+                );
+
+                return self::handleUninstrumentedTemplateBindError($err, $target, $result, 'parameter');
+            }
+        }
+
+        $returnTypeNode = $contract['return'];
+        if ($returnTypeNode === null || ! self::$returnsEnabled) {
+            return $result;
+        }
+
+        $registry = self::$registry ??= new TypeValidatorRegistry();
+        $resolvedReturn = Generics\TemplateSubstitutor::substitute($returnTypeNode, $boundTemplates, $allTemplates);
+        $resolvedReturn = SpecialTypeResolver::resolve($resolvedReturn, $target, null);
+
+        if (! ($resolvedReturn instanceof IdentifierTypeNode) && Checker\ConditionalChecker::containsConditional($resolvedReturn)) {
+            $resolvedReturn = Checker\ConditionalChecker::resolve($resolvedReturn, [], $boundTemplates, $registry, $target);
+        }
+
+        $err = $registry->validate($result, $resolvedReturn, 'Return value');
+        if ($err !== null) {
+            $formattedErr = ErrorFactory::createError($target . '(): ' . $err->getMessage());
+
+            return self::handleUninstrumentedTemplateBindError($formattedErr, $target, $result, 'return');
+        }
+
+        if ($resolvedReturn instanceof CallableTypeNode && CallableWrapper::isCallable($result)) {
+            return CallableWrapper::wrapTypeNode($resolvedReturn, $result, $target . '(): Return value', $registry);
+        }
+
+        if ($result instanceof Traversable && IterableWrapper::containsTraversableIterable($resolvedReturn)) {
+            return IterableWrapper::wrapTypeNode($resolvedReturn, $result, $target . '(): Return iterator', $registry, $target);
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param 'parameter'|'return' $kind
+     */
+    private static function handleUninstrumentedTemplateBindError(
+        ErrorMessage $error,
+        string $target,
+        mixed $passThroughValue,
+        string $kind
+    ): mixed {
+        if (IgnoreManager::isCallerIgnored() || CallerBoundaryResolver::shouldBypass($target)) {
+            return $passThroughValue;
+        }
+
+        $handled = ViolationCollector::handle($error, $kind, $passThroughValue, function: $target, target: $kind === 'return' ? 'return' : null);
+        if ($handled instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($handled->getMessage()));
+        }
+
+        return $handled;
+    }
+
+    private static function isStaticCallableTarget(string $target): bool
+    {
+        if (! str_contains($target, '::')) {
+            return true;
+        }
+
+        [$class, $method] = explode('::', $target, 2);
+
+        try {
+            if (class_exists($class, false) || interface_exists($class, false)) {
+                /** @var class-string<object> $class */
+                $ref = new \ReflectionClass($class);
+                if ($ref->hasMethod($method)) {
+                    return $ref->getMethod($method)->isStatic();
+                }
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return false;
+    }
+
+    /**
+     * Executes a constructor on a built-in internal PHP class that has a registered stub,
+     * validating `@param` contracts and inferring generic templates into `\WeakMap`.
+     *
+     * @param \Closure(mixed ...$args): object $__typephpFactory
+     */
+    public static function constructInternalStub(
+        string $__typephpClass,
+        \Closure $__typephpFactory,
+        mixed ...$__typephpArgs
+    ): object {
+        $instance = $__typephpFactory(...$__typephpArgs);
+        if (! self::$isEnabled || ! self::$paramsEnabled) {
+            return $instance;
+        }
+
+        $target = $instance::class . '::__construct';
+        if (! StubManager::hasInternalClassOrMethodStub($instance::class, '__construct')) {
+            return $instance;
+        }
+
+        $vars = self::mapInternalStubArgs($target, $__typephpArgs);
+        $scope = self::setupScope($target, $vars, $instance);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        return $instance;
+    }
+
+    /**
+     * Executes a built-in internal PHP function (e.g. `array_map`) against its registered stub contract.
+     *
+     * @param \Closure(mixed ...$args): mixed $__typephpInvoker
+     */
+    public static function callInternalStubFunction(
+        string $__typephpFunction,
+        \Closure $__typephpInvoker,
+        mixed ...$__typephpArgs
+    ): mixed {
+        if (! self::$isEnabled) {
+            return $__typephpInvoker(...$__typephpArgs);
+        }
+
+        $vars = self::mapInternalStubArgs($__typephpFunction, $__typephpArgs);
+        $scope = self::setupScope($__typephpFunction, $vars, null);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        $wrappedArgs = self::wrapInternalStubCallArgs($__typephpFunction, null, $__typephpArgs);
+        $result = $__typephpInvoker(...$wrappedArgs);
+
+        $checked = self::checkReturn($__typephpFunction, $result, null, $vars);
+        if ($checked instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($checked->getMessage()));
+        }
+
+        return $checked;
+    }
+
+    /**
+     * Executes an instance method on a built-in internal PHP class (e.g. `SplStack::push`, `SplStack::pop`)
+     * against its registered stub contract and `\WeakMap` bindings.
+     *
+     * @param \Closure(object $obj, mixed ...$args): mixed $__typephpInvoker
+     */
+    public static function callInternalStubMethod(
+        mixed $__typephpObject,
+        string $__typephpMethod,
+        \Closure $__typephpInvoker,
+        mixed ...$__typephpArgs
+    ): mixed {
+        if (! \is_object($__typephpObject)) {
+            /** @phpstan-ignore argument.type */
+            return $__typephpInvoker($__typephpObject, ...$__typephpArgs);
+        }
+
+        if (! self::$isEnabled || ! StubManager::hasInternalClassOrMethodStub($__typephpObject::class, $__typephpMethod)) {
+            return $__typephpInvoker($__typephpObject, ...$__typephpArgs);
+        }
+
+        $target = $__typephpObject::class . '::' . $__typephpMethod;
+        $vars = self::mapInternalStubArgs($target, $__typephpArgs);
+
+        $scope = self::setupScope($target, $vars, $__typephpObject);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        $wrappedArgs = self::wrapInternalStubCallArgs($target, $__typephpObject, $__typephpArgs);
+        $result = $__typephpInvoker($__typephpObject, ...$wrappedArgs);
+
+        self::checkSelfOut($target, $__typephpObject, $vars);
+
+        $checked = self::checkReturn($target, $result, $__typephpObject, $vars);
+        if ($checked instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($checked->getMessage()));
+        }
+
+        return $checked;
+    }
+
+    /**
+     * Executes a static method on a built-in internal PHP class (e.g. `SplFixedArray::fromArray`)
+     * against its registered stub contract.
+     *
+     * @param \Closure(mixed ...$args): mixed $__typephpInvoker
+     */
+    public static function callInternalStubStaticMethod(
+        string $__typephpClass,
+        string $__typephpMethod,
+        \Closure $__typephpInvoker,
+        mixed ...$__typephpArgs
+    ): mixed {
+        if (! self::$isEnabled || ! StubManager::hasInternalClassOrMethodStub($__typephpClass, $__typephpMethod)) {
+            return $__typephpInvoker(...$__typephpArgs);
+        }
+
+        $target = $__typephpClass . '::' . $__typephpMethod;
+        $vars = self::mapInternalStubArgs($target, $__typephpArgs);
+
+        $scope = self::setupScope($target, $vars, $__typephpClass);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        $wrappedArgs = self::wrapInternalStubCallArgs($target, $__typephpClass, $__typephpArgs);
+        $result = $__typephpInvoker(...$wrappedArgs);
+
+        $checked = self::checkReturn($target, $result, $__typephpClass, $vars);
+        if ($checked instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($checked->getMessage()));
+        }
+
+        return $checked;
+    }
+
+    /**
+     * Maps positional and named arguments to parameter names for an internal stubbed callable.
+     *
+     * @param array<int|string, mixed> $args
+     *
+     * @return array<string, mixed>
+     */
+    private static function mapInternalStubArgs(string $target, array $args): array
+    {
+        $specs = self::$internalStubParamSpecsCache[$target] ??= self::resolveInternalStubParamSpecs($target);
+        if ($specs === []) {
+            return [];
+        }
+
+        $vars = [];
+        $variadicName = null;
+        $variadicIdx = null;
+
+        foreach ($specs as $idx => $spec) {
+            if ($spec['variadic']) {
+                $variadicName = $spec['name'];
+                $variadicIdx = $idx;
+                $vars[$variadicName] = [];
+
+                break;
+            }
+
+            $pName = $spec['name'];
+            if (\array_key_exists($pName, $args)) {
+                $vars[$pName] = $args[$pName];
+            } elseif (\array_key_exists($idx, $args)) {
+                $vars[$pName] = $args[$idx];
+            } elseif ($spec['hasDefault']) {
+                $vars[$pName] = $spec['default'];
+            }
+        }
+
+        if ($variadicName !== null && $variadicIdx !== null) {
+            $varList = [];
+            foreach ($args as $k => $v) {
+                if (\is_int($k) && $k >= $variadicIdx) {
+                    $varList[] = $v;
+                } elseif ($k === $variadicName) {
+                    $varList[] = $v;
+                }
+            }
+            $vars[$variadicName] = $varList;
+        }
+
+        return $vars;
+    }
+
+    /**
+     * @return list<array{name: string, variadic: bool, hasDefault: bool, default: mixed}>
+     */
+    private static function resolveInternalStubParamSpecs(string $target): array
+    {
+        $specs = [];
+
+        try {
+            $ref = str_contains($target, '::')
+                ? new \ReflectionMethod(...explode('::', $target, 2))
+                : new \ReflectionFunction($target);
+
+            foreach ($ref->getParameters() as $p) {
+                $hasDefault = $p->isDefaultValueAvailable();
+                $specs[] = [
+                    'name' => $p->getName(),
+                    'variadic' => $p->isVariadic(),
+                    'hasDefault' => $hasDefault,
+                    'default' => $hasDefault ? $p->getDefaultValue() : null,
+                ];
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return $specs;
+    }
+
+    /**
+     * Wraps callable and Traversable arguments passed to an internal stubbed function or method.
+     *
+     * @param array<int|string, mixed> $args
+     *
+     * @return array<int|string, mixed>
+     */
+    private static function wrapInternalStubCallArgs(
+        string $target,
+        object|string|null $thisOrClass,
+        array $args
+    ): array {
+        if ($args === []) {
+            return $args;
+        }
+
+        $contract = DocblockParser::parse($target);
+        if ($contract['types'] === []) {
+            return $args;
+        }
+
+        $specs = self::$internalStubParamSpecsCache[$target] ??= self::resolveInternalStubParamSpecs($target);
+        $claimedKeys = [];
+
+        foreach ($specs as $idx => $spec) {
+            $pName = $spec['name'];
+            $pType = $contract['types'][$pName] ?? null;
+
+            if ($spec['variadic']) {
+                if ($pType === null) {
+                    break;
+                }
+
+                $elemType = self::resolveInternalStubVariadicElementType(
+                    $target,
+                    $thisOrClass,
+                    $contract['classTemplates'],
+                    $contract['templates'],
+                    $contract['allTemplates'] ?? null,
+                    $pType
+                );
+                foreach ($args as $k => $val) {
+                    if (isset($claimedKeys[$k]) || (\is_int($k) && $k < $idx) || $val === null) {
+                        continue;
+                    }
+
+                    $args[$k] = self::wrapInternalStubVariadicValue(
+                        $target,
+                        $pName,
+                        $k,
+                        $idx,
+                        $val,
+                        $elemType,
+                        $contract['aliases']
+                    );
+                }
+
+                break;
+            }
+
+            if (\array_key_exists($pName, $args)) {
+                $argKey = $pName;
+            } elseif (\array_key_exists($idx, $args)) {
+                $argKey = $idx;
+            } else {
+                continue;
+            }
+
+            $claimedKeys[$argKey] = true;
+            if ($pType === null || $args[$argKey] === null) {
+                continue;
+            }
+
+            if (CallableWrapper::isCallable($args[$argKey]) || \is_array($args[$argKey])) {
+                $args[$argKey] = self::wrapCallable($target, $pName, $args[$argKey], $thisOrClass);
+            } elseif ($args[$argKey] instanceof Traversable && IterableWrapper::containsTraversableIterable($pType)) {
+                $args[$argKey] = self::wrapIterable($target, $pName, $args[$argKey], $thisOrClass);
+            }
+        }
+
+        return $args;
+    }
+
+    /**
+     * @param array<string, TemplateTagValueNode> $classTemplates
+     * @param array<string, TemplateTagValueNode> $methodTemplates
+     * @param ?array<string, TemplateTagValueNode> $allTemplates
+     */
+    private static function resolveInternalStubVariadicElementType(
+        string $target,
+        object|string|null $thisOrClass,
+        array $classTemplates,
+        array $methodTemplates,
+        ?array $allTemplates,
+        TypeNode $pType
+    ): TypeNode {
+        $elemType = $pType instanceof ArrayTypeNode ? $pType->type : $pType;
+        $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
+        $effectiveFunction = $thisOrClass === null
+            ? $target
+            : ParamChecker::resolveEffectiveFunction($target, $thisOrClass, $thisObj);
+
+        $resolvedTemplates = $allTemplates ?? [...$classTemplates, ...$methodTemplates];
+        if ($resolvedTemplates !== []) {
+            $bound = TemplateManager::getBoundTemplates($effectiveFunction, $thisObj, $resolvedTemplates);
+            $elemType = Generics\TemplateSubstitutor::substitute($elemType, $bound, $resolvedTemplates);
+        }
+
+        return SpecialTypeResolver::resolve($elemType, $effectiveFunction, $thisObj);
+    }
+
+    /**
+     * @param array<string, TypeNode|Docblock\GenericTypeAlias> $aliases
+     */
+    private static function wrapInternalStubVariadicValue(
+        string $target,
+        string $paramName,
+        int|string $argKey,
+        int $variadicIdx,
+        mixed $val,
+        TypeNode $elemType,
+        array $aliases
+    ): mixed {
+        $registry = self::$registry ??= new TypeValidatorRegistry();
+        $suffix = \is_int($argKey) ? '[' . ($argKey - $variadicIdx) . ']' : "['" . $argKey . "']";
+
+        if (CallableWrapper::isCallable($val)) {
+            return CallableWrapper::wrapTypeNode(
+                $elemType,
+                $val,
+                "{$target}(): Callback \${$paramName}{$suffix}",
+                $registry,
+                $target,
+                $paramName
+            );
+        }
+
+        if ($val instanceof Traversable && IterableWrapper::containsTraversableIterable($elemType)) {
+            return IterableWrapper::wrapTypeNode(
+                $elemType,
+                $val,
+                "{$target}(): Iterator \${$paramName}{$suffix}",
+                $registry,
+                $target,
+                $aliases
+            );
+        }
+
+        return $val;
+    }
+
+    /**
+     * Normalizes an unpacked iterable (`...$args`) into an array once so it can be inspected
+     * before execution and unpacked into the native internal call without exhausting Generators.
+     *
+     * @return array<int|string, mixed>
+     */
+    public static function normalizeUnpackedArgs(mixed $iterable): array
+    {
+        if (\is_array($iterable)) {
+            return $iterable;
+        }
+
+        if ($iterable instanceof Traversable) {
+            return iterator_to_array($iterable);
+        }
+
+        throw new \TypeError('Only arrays and Traversables can be unpacked');
+    }
+
+    /**
+     * Wraps callable and Traversable elements inside an unpacked trailing argument list for a by-reference internal stub call.
+     *
+     * @param array<int|string, mixed> $unpacked
+     *
+     * @return array<int|string, mixed>
+     */
+    public static function wrapInternalStubByRefUnpackedArgs(
+        string $function,
+        int $startIndex,
+        array $unpacked,
+        object|string|null $thisOrClass = null
+    ): array {
+        if (! self::$isEnabled || $unpacked === []) {
+            return $unpacked;
+        }
+
+        $numericOffset = 0;
+        foreach ($unpacked as $k => $val) {
+            if (\is_int($k)) {
+                $unpacked[$k] = self::wrapInternalStubSingleArg($function, $thisOrClass, $startIndex + $numericOffset, $val);
+                $numericOffset++;
+            } else {
+                $unpacked[$k] = self::wrapInternalStubSingleArg($function, $thisOrClass, $k, $val);
+            }
+        }
+
+        return $unpacked;
+    }
+
+    private static function wrapInternalStubSingleArg(
+        string $target,
+        object|string|null $thisOrClass,
+        int|string $argKey,
+        mixed $argValue
+    ): mixed {
+        if (! self::$isEnabled || $argValue === null) {
+            return $argValue;
+        }
+
+        $specs = self::$internalStubParamSpecsCache[$target] ??= self::resolveInternalStubParamSpecs($target);
+        if ($specs === []) {
+            return $argValue;
+        }
+
+        $matchedSpec = null;
+        $variadicSpec = null;
+        $variadicIdx = 0;
+
+        foreach ($specs as $idx => $spec) {
+            if ($spec['variadic']) {
+                $variadicSpec = $spec;
+                $variadicIdx = $idx;
+
+                break;
+            }
+            if (\is_string($argKey) ? ($spec['name'] === $argKey) : ($idx === $argKey)) {
+                $matchedSpec = $spec;
+
+                break;
+            }
+        }
+
+        $contract = DocblockParser::parse($target);
+
+        if ($matchedSpec !== null) {
+            $pName = $matchedSpec['name'];
+            $pType = $contract['types'][$pName] ?? null;
+            if ($pType === null) {
+                return $argValue;
+            }
+
+            if (CallableWrapper::isCallable($argValue) || \is_array($argValue)) {
+                return self::wrapCallable($target, $pName, $argValue, $thisOrClass);
+            }
+
+            if ($argValue instanceof Traversable && IterableWrapper::containsTraversableIterable($pType)) {
+                return self::wrapIterable($target, $pName, $argValue, $thisOrClass);
+            }
+
+            return $argValue;
+        }
+
+        if ($variadicSpec !== null && (\is_string($argKey) || $argKey >= $variadicIdx)) {
+            $pName = $variadicSpec['name'];
+            $pType = $contract['types'][$pName] ?? null;
+            if ($pType === null) {
+                return $argValue;
+            }
+
+            $elemType = self::resolveInternalStubVariadicElementType(
+                $target,
+                $thisOrClass,
+                $contract['classTemplates'],
+                $contract['templates'],
+                $contract['allTemplates'] ?? null,
+                $pType
+            );
+
+            return self::wrapInternalStubVariadicValue(
+                $target,
+                $pName,
+                $argKey,
+                $variadicIdx,
+                $argValue,
+                $elemType,
+                $contract['aliases']
+            );
+        }
+
+        return $argValue;
+    }
+
+    /**
+     * Validates pre-conditions and sets up generic call-frame state for a by-reference
+     * internal stubbed function (such as `usort` or `array_push`) before native execution.
+     *
+     * @param array<int|string, mixed> $args
+     *
+     * @return array{0: string, 1: array<string, mixed>, 2: ?ScopeCleaner}|null
+     */
+    public static function beginInternalStubByRefFunction(string $function, array $args): ?array
+    {
+        if (! self::$isEnabled) {
+            return null;
+        }
+
+        $vars = self::mapInternalStubArgs($function, $args);
+        $scope = self::setupScope($function, $vars, null);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        return [$function, $vars, $scope];
+    }
+
+    /**
+     * Wraps a non-by-reference callback or Traversable argument for an active by-reference
+     * internal stubbed function call while its generic call frame is active.
+     */
+    public static function wrapInternalStubByRefArg(string $function, int|string $argIndex, mixed $argValue): mixed
+    {
+        return self::wrapInternalStubSingleArg($function, null, $argIndex, $argValue);
+    }
+
+    /**
+     * Validates by-reference `@param-out` post-conditions and `@return` contract after
+     * a by-reference internal stubbed function finishes executing.
+     *
+     * @param array{0: string, 1: array<string, mixed>, 2: ?ScopeCleaner}|null $state
+     * @param array<int, mixed> $mutatedByRefArgs
+     */
+    public static function finishInternalStubByRefFunction(?array $state, mixed $result, array $mutatedByRefArgs = []): mixed
+    {
+        if ($state === null || ! self::$isEnabled) {
+            return $result;
+        }
+
+        [$function, $vars] = $state;
+        $specs = self::$internalStubParamSpecsCache[$function] ??= self::resolveInternalStubParamSpecs($function);
+
+        foreach ($mutatedByRefArgs as $idx => $mutatedValue) {
+            if (! isset($specs[$idx])) {
+                continue;
+            }
+            $pName = $specs[$idx]['name'];
+            $vars[$pName] = $mutatedValue;
+            $outErr = self::checkParamOut($function, $pName, $mutatedValue, null, $vars);
+            if ($outErr instanceof ErrorMessage) {
+                throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($outErr->getMessage()));
+            }
+        }
+
+        $checked = self::checkReturn($function, $result, null, $vars);
+        if ($checked instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($checked->getMessage()));
+        }
+
+        return $checked;
+    }
+
+    /**
+     * Validates pre-conditions and sets up generic call-frame state for a by-reference
+     * internal stubbed instance method (such as `SplFileObject::flock`) before native execution.
+     *
+     * @param array<int|string, mixed> $args
+     *
+     * @return array{0: string, 1: object|string, 2: array<string, mixed>, 3: ?ScopeCleaner}|null
+     */
+    public static function beginInternalStubByRefMethod(mixed $object, string $method, array $args): ?array
+    {
+        if (! \is_object($object) || ! self::$isEnabled || ! StubManager::hasInternalClassOrMethodStub($object::class, $method)) {
+            return null;
+        }
+
+        $target = $object::class . '::' . $method;
+        $vars = self::mapInternalStubArgs($target, $args);
+        $scope = self::setupScope($target, $vars, $object);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        return [$target, $object, $vars, $scope];
+    }
+
+    /**
+     * Validates pre-conditions and sets up generic call-frame state for a by-reference
+     * internal stubbed static method before native execution.
+     *
+     * @param array<int|string, mixed> $args
+     *
+     * @return array{0: string, 1: object|string, 2: array<string, mixed>, 3: ?ScopeCleaner}|null
+     */
+    public static function beginInternalStubByRefStaticMethod(string $class, string $method, array $args): ?array
+    {
+        if (! self::$isEnabled || ! StubManager::hasInternalClassOrMethodStub($class, $method)) {
+            return null;
+        }
+
+        $target = $class . '::' . $method;
+        $vars = self::mapInternalStubArgs($target, $args);
+        $scope = self::setupScope($target, $vars, $class);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        return [$target, $class, $vars, $scope];
+    }
+
+    /**
+     * Wraps a non-by-reference callback or Traversable argument for an active by-reference
+     * internal stubbed instance or static method call.
+     */
+    public static function wrapInternalStubByRefMethodArg(
+        mixed $objectOrClass,
+        string $method,
+        int|string $argKey,
+        mixed $argValue
+    ): mixed {
+        if (! self::$isEnabled || $argValue === null || (! \is_object($objectOrClass) && ! \is_string($objectOrClass))) {
+            return $argValue;
+        }
+
+        $className = \is_object($objectOrClass) ? $objectOrClass::class : $objectOrClass;
+        if (! StubManager::hasInternalClassOrMethodStub($className, $method)) {
+            return $argValue;
+        }
+
+        return self::wrapInternalStubSingleArg($className . '::' . $method, $objectOrClass, $argKey, $argValue);
+    }
+
+    /**
+     * Validates by-reference `@param-out`, `@phpstan-self-out`, and `@return` post-conditions
+     * after a by-reference internal stubbed instance or static method finishes executing.
+     *
+     * @param array{0: string, 1: object|string, 2: array<string, mixed>, 3: ?ScopeCleaner}|null $state
+     * @param array<int, mixed> $mutatedByRefArgs
+     */
+    public static function finishInternalStubByRefMethod(?array $state, mixed $result, array $mutatedByRefArgs = []): mixed
+    {
+        if ($state === null || ! self::$isEnabled) {
+            return $result;
+        }
+
+        [$target, $thisOrClass, $vars] = $state;
+        $byRefMap = StubManager::getCallableByRefMap($target);
+        $specs = self::$internalStubParamSpecsCache[$target] ??= self::resolveInternalStubParamSpecs($target);
+
+        foreach ($mutatedByRefArgs as $idx => $mutatedValue) {
+            if (! isset($byRefMap[$idx]) || ! isset($specs[$idx])) {
+                continue;
+            }
+            $pName = $specs[$idx]['name'];
+            $vars[$pName] = $mutatedValue;
+            $outErr = self::checkParamOut($target, $pName, $mutatedValue, $thisOrClass, $vars);
+            if ($outErr instanceof ErrorMessage) {
+                throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($outErr->getMessage()));
+            }
+        }
+
+        if (\is_object($thisOrClass)) {
+            self::checkSelfOut($target, $thisOrClass, $vars);
+        }
+
+        $checked = self::checkReturn($target, $result, $thisOrClass, $vars);
+        if ($checked instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($checked->getMessage()));
+        }
+
+        return $checked;
+    }
+
+    /**
+     * Wraps a first-class callable for an internal stubbed function (e.g. `abs(...)`).
+     */
+    public static function createInternalStubFunctionCallable(string $function, \Closure $nativeCallable): \Closure
+    {
+        if (! self::$isEnabled) {
+            return $nativeCallable;
+        }
+
+        return static fn (mixed ...$__typephpArgs): mixed => self::callInternalStubFunction(
+            $function,
+            $nativeCallable,
+            ...$__typephpArgs
+        );
+    }
+
+    /**
+     * Wraps a first-class callable for an internal stubbed instance method (e.g. `$stack->push(...)`),
+     * eagerly evaluating the native Closure creation on the receiver.
+     *
+     * @param \Closure(mixed): \Closure $callableFactory
+     */
+    public static function createInternalStubMethodCallable(
+        mixed $object,
+        string $method,
+        \Closure $callableFactory
+    ): \Closure {
+        $nativeCallable = $callableFactory($object);
+        if (! self::$isEnabled || ! \is_object($object) || ! StubManager::hasInternalClassOrMethodStub($object::class, $method)) {
+            return $nativeCallable;
+        }
+
+        return static fn (mixed ...$__typephpArgs): mixed => self::callInternalStubMethod(
+            $object,
+            $method,
+            static fn (object $_, mixed ...$_args): mixed => $nativeCallable(...$_args),
+            ...$__typephpArgs
+        );
+    }
+
+    /**
+     * Wraps a first-class callable for an internal stubbed static method (e.g. `SplFixedArray::fromArray(...)`).
+     */
+    public static function createInternalStubStaticCallable(
+        string $class,
+        string $method,
+        \Closure $nativeCallable
+    ): \Closure {
+        if (! self::$isEnabled || ! StubManager::hasInternalClassOrMethodStub($class, $method)) {
+            return $nativeCallable;
+        }
+
+        return static fn (mixed ...$__typephpArgs): mixed => self::callInternalStubStaticMethod(
+            $class,
+            $method,
+            $nativeCallable,
+            ...$__typephpArgs
+        );
+    }
+
+    /**
+     * Validates `ArrayAccess::offsetSet` `@param` contracts on a reified internal object for `$obj[$key] = $value` and `$obj[] = $value`.
+     */
+    public static function checkInternalStubOffsetSet(mixed $target, mixed $key, mixed $value): mixed
+    {
+        if (
+            ! \is_object($target)
+            || ! self::$isEnabled
+            || ! StubManager::hasInternalClassOrMethodStub($target::class, 'offsetSet')
+        ) {
+            return $value;
+        }
+
+        $methodTarget = $target::class . '::offsetSet';
+        $vars = self::mapInternalStubArgs($methodTarget, [$key, $value]);
+        $scope = self::setupScope($methodTarget, $vars, $target);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        return $value;
+    }
+
+    /**
+     * Validates `ArrayAccess::offsetGet` `@param` and `@return` contracts on a reified internal object for `$obj[$key]`.
+     *
+     * @param \Closure(mixed, mixed): mixed $__typephpReader
+     */
+    public static function readInternalStubOffsetGet(
+        mixed $__typephpTarget,
+        mixed $__typephpKey,
+        \Closure $__typephpReader
+    ): mixed {
+        if (
+            ! \is_object($__typephpTarget)
+            || ! self::$isEnabled
+            || ! StubManager::hasInternalClassOrMethodStub($__typephpTarget::class, 'offsetGet')
+        ) {
+            return $__typephpReader($__typephpTarget, $__typephpKey);
+        }
+
+        $methodTarget = $__typephpTarget::class . '::offsetGet';
+        $vars = self::mapInternalStubArgs($methodTarget, [$__typephpKey]);
+        $scope = self::setupScope($methodTarget, $vars, $__typephpTarget);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+
+        $result = $__typephpReader($__typephpTarget, $__typephpKey);
+
+        $checked = self::checkReturn($methodTarget, $result, $__typephpTarget, $vars);
+        if ($checked instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($checked->getMessage()));
+        }
+
+        return $checked;
+    }
+
+    /**
+     * Validates `ArrayAccess::offsetUnset` `@param` contracts on a reified internal object for `unset($obj[$key])`.
+     */
+    public static function checkInternalStubOffsetUnset(mixed $target, mixed $key): void
+    {
+        if (
+            ! \is_object($target)
+            || ! self::$isEnabled
+            || ! StubManager::hasInternalClassOrMethodStub($target::class, 'offsetUnset')
+        ) {
+            return;
+        }
+
+        $methodTarget = $target::class . '::offsetUnset';
+        $vars = self::mapInternalStubArgs($methodTarget, [$key]);
+        $scope = self::setupScope($methodTarget, $vars, $target);
+        if ($scope instanceof ErrorMessage) {
+            throw ErrorFactory::prepareException(new \TypePHP\Exception\TypeError($scope->getMessage()));
+        }
+    }
+
+    /**
+     * Wraps a reified internal `Traversable` (e.g. `ArrayIterator`, `ArrayObject`, `SplStack`)
+     * in an `IterableWrapper` proxy during `foreach` iteration so yielded keys and values are validated.
+     */
+    public static function wrapInternalStubForeach(mixed $iterable): mixed
+    {
+        if (
+            \is_array($iterable)
+            || ! ($iterable instanceof Traversable)
+            || ! self::$isEnabled
+            || $iterable instanceof IteratorProxy
+        ) {
+            return $iterable;
+        }
+
+        if (! StubManager::hasInternalTraversableClassStub($iterable::class)) {
+            return $iterable;
+        }
+
+        [$keyType, $valType] = ParamChecker::resolveTraversableItemTypes($iterable);
+        if ($keyType === null && $valType === null) {
+            return $iterable;
+        }
+
+        $traversableNode = new GenericTypeNode(
+            new IdentifierTypeNode('Traversable'),
+            [
+                $keyType ?? new IdentifierTypeNode('mixed'),
+                $valType ?? new IdentifierTypeNode('mixed'),
+            ]
+        );
+        $registry = self::$registry ??= new TypeValidatorRegistry();
+
+        return IterableWrapper::wrapTypeNode(
+            $traversableNode,
+            $iterable,
+            $iterable::class . ' foreach iterator',
+            $registry,
+            $iterable::class
+        );
     }
 
     /**
@@ -1354,7 +2487,15 @@ final class RuntimeTypeChecker
                 return $value;
             }
 
-            return ViolationCollector::handle($res, 'variable', $value, $file, null, $caller, '$' . $varName);
+            return ViolationCollector::handle(
+                $res,
+                'variable',
+                $value,
+                $file,
+                null,
+                $caller,
+                $varName === '@new' ? 'new' : '$' . $varName
+            );
         }
 
         return $res;
@@ -1363,11 +2504,15 @@ final class RuntimeTypeChecker
     /**
      * Evaluates class property validation dynamically based on configuration.
      */
-    public static function checkProperty(mixed $value, mixed $objectOrClass, string $propName, string $file): mixed
+    public static function checkProperty(mixed $value, mixed $objectOrClass, string $propName, string $file, ?string $scopeClass = null): mixed
     {
-        $className = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
-        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$objectOrClass][$propName])) {
-            unset(self::$checkedStaticProperties[$objectOrClass][$propName]);
+        $runtimeClass = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
+        $ownerClass = ($runtimeClass !== '' && $scopeClass !== null)
+            ? MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass)
+            : $runtimeClass;
+        $className = $ownerClass;
+        if (\is_string($objectOrClass) && isset(self::$checkedStaticProperties[$ownerClass][$propName])) {
+            unset(self::$checkedStaticProperties[$ownerClass][$propName]);
         }
         if ($className !== '' && isset(InlineChecker::$nullPropertyCache[$className][$propName])) {
             return $value;
@@ -1377,7 +2522,7 @@ final class RuntimeTypeChecker
             return $value;
         }
 
-        $res = InlineChecker::checkProperty($value, $objectOrClass, $propName, $file, self::getRegistry());
+        $res = InlineChecker::checkProperty($value, $objectOrClass, $propName, $file, self::getRegistry(), scopeClass: $scopeClass);
 
         if ($res instanceof ErrorMessage) {
             if (
@@ -1405,535 +2550,549 @@ final class RuntimeTypeChecker
             return null;
         }
 
-        $ctorPlan = self::$simpleCtorTemplatePlanCache[$function] ?? null;
-        if (
-            $ctorPlan !== null
-            && $ctorPlan !== false
-            && \is_object($thisOrClass)
-            && $thisOrClass::class === $ctorPlan['class']
-            && ! TemplateManager::$hasPendingInstantiations
-            && (TemplateManager::$instanceTemplateBindings === null || ! isset(TemplateManager::$instanceTemplateBindings[$thisOrClass]))
-        ) {
-            $items = $ctorPlan['items'];
-            $itemCount = \count($items);
+        $pendingBind = null;
+        if (TemplateManager::$hasPendingTemplateBinds) {
+            $thisObjForBind = \is_object($thisOrClass) ? $thisOrClass : null;
+            $effForBind = $thisOrClass === null
+                ? $function
+                : ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObjForBind);
+            $pendingBind = TemplateManager::consumePendingTemplateBindForTarget($effForBind, $function);
+        }
 
-            if ($itemCount === 2) {
-                $i0 = $items[0];
-                $i1 = $items[1];
-                $p0 = $i0[0];
-                $p1 = $i1[0];
-                if ((isset($vars[$p0]) || \array_key_exists($p0, $vars)) && (isset($vars[$p1]) || \array_key_exists($p1, $vars))) {
-                    $v0 = $vars[$p0];
-                    $v1 = $vars[$p1];
-                    $m0 = $i0[2];
-                    $m1 = $i1[2];
-                    $ok0 = $m0 === 0
-                        || (\is_string($v0) && ($m0 & 2) !== 0)
-                        || (\is_int($v0) && ($m0 & 9) !== 0)
-                        || (\is_object($v0) && ($m0 & 16) !== 0)
-                        || (\is_bool($v0) && ($m0 & 4) !== 0)
-                        || (\is_float($v0) && ($m0 & 8) !== 0)
-                        || ($v0 === null && ($m0 & 32) !== 0)
-                        || (\is_array($v0) && ($m0 & 64) !== 0);
-                    $ok1 = $ok0 && (
-                        $m1 === 0
-                        || (\is_string($v1) && ($m1 & 2) !== 0)
-                        || (\is_int($v1) && ($m1 & 9) !== 0)
-                        || (\is_object($v1) && ($m1 & 16) !== 0)
-                        || (\is_bool($v1) && ($m1 & 4) !== 0)
-                        || (\is_float($v1) && ($m1 & 8) !== 0)
-                        || ($v1 === null && ($m1 & 32) !== 0)
-                        || (\is_array($v1) && ($m1 & 64) !== 0)
-                    );
+        if ($pendingBind === null) {
+            $ctorPlan = self::$simpleCtorTemplatePlanCache[$function] ?? null;
+            if (
+                $ctorPlan !== null
+                && $ctorPlan !== false
+                && \is_object($thisOrClass)
+                && $thisOrClass::class === $ctorPlan['class']
+                && ! TemplateManager::$hasPendingInstantiations
+                && (TemplateManager::$instanceTemplateBindings === null || ! isset(TemplateManager::$instanceTemplateBindings[$thisOrClass]))
+            ) {
+                $items = $ctorPlan['items'];
+                $itemCount = \count($items);
 
-                    if ($ok1) {
-                        $k0Bit = \is_int($v0) ? 0 : (\is_string($v0) ? 1 : -1);
-                        $k1Bit = \is_string($v1) ? 0 : (\is_int($v1) ? 2 : -1);
+                if ($itemCount === 2) {
+                    $i0 = $items[0];
+                    $i1 = $items[1];
+                    $p0 = $i0[0];
+                    $p1 = $i1[0];
+                    if ((isset($vars[$p0]) || \array_key_exists($p0, $vars)) && (isset($vars[$p1]) || \array_key_exists($p1, $vars))) {
+                        $v0 = $vars[$p0];
+                        $v1 = $vars[$p1];
+                        $m0 = $i0[2];
+                        $m1 = $i1[2];
+                        $ok0 = $m0 === 0
+                            || (\is_string($v0) && ($m0 & 2) !== 0)
+                            || (\is_int($v0) && ($m0 & 9) !== 0)
+                            || (\is_object($v0) && ($m0 & 16) !== 0)
+                            || (\is_bool($v0) && ($m0 & 4) !== 0)
+                            || (\is_float($v0) && ($m0 & 8) !== 0)
+                            || ($v0 === null && ($m0 & 32) !== 0)
+                            || (\is_array($v0) && ($m0 & 64) !== 0);
+                        $ok1 = $ok0 && (
+                            $m1 === 0
+                            || (\is_string($v1) && ($m1 & 2) !== 0)
+                            || (\is_int($v1) && ($m1 & 9) !== 0)
+                            || (\is_object($v1) && ($m1 & 16) !== 0)
+                            || (\is_bool($v1) && ($m1 & 4) !== 0)
+                            || (\is_float($v1) && ($m1 & 8) !== 0)
+                            || ($v1 === null && ($m1 & 32) !== 0)
+                            || (\is_array($v1) && ($m1 & 64) !== 0)
+                        );
 
-                        if ($k0Bit >= 0 && $k1Bit >= 0) {
-                            $pairKey = $k0Bit | $k1Bit;
-                            $bindings = self::$ctorBindingsPool[$function][$pairKey] ??= [
-                                $i0[1] => $k0Bit === 0
-                                    ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int'))
-                                    : (TemplateManager::$stringNode ??= new IdentifierTypeNode('string')),
-                                $i1[1] => $k1Bit === 0
-                                    ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
-                                    : (TemplateManager::$intNode ??= new IdentifierTypeNode('int')),
-                            ];
+                        if ($ok1) {
+                            $k0Bit = \is_int($v0) ? 0 : (\is_string($v0) ? 1 : -1);
+                            $k1Bit = \is_string($v1) ? 0 : (\is_int($v1) ? 2 : -1);
+
+                            if ($k0Bit >= 0 && $k1Bit >= 0) {
+                                $pairKey = $k0Bit | $k1Bit;
+                                $bindings = self::$ctorBindingsPool[$function][$pairKey] ??= [
+                                    $i0[1] => $k0Bit === 0
+                                        ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int'))
+                                        : (TemplateManager::$stringNode ??= new IdentifierTypeNode('string')),
+                                    $i1[1] => $k1Bit === 0
+                                        ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
+                                        : (TemplateManager::$intNode ??= new IdentifierTypeNode('int')),
+                                ];
+                            } else {
+                                $bindings = [
+                                    $i0[1] => \is_string($v0) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
+                                        : (\is_int($v0) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v0)),
+                                    $i1[1] => \is_string($v1) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
+                                        : (\is_int($v1) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v1)),
+                                ];
+                            }
+
+                            TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
+                            TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
+
+                            return null;
+                        }
+                    }
+                } else {
+                    $bindings = [];
+                    $fastValid = true;
+
+                    foreach ($items as $item) {
+                        $paramName = $item[0];
+                        if (isset($vars[$paramName])) {
+                            $val = $vars[$paramName];
+                        } elseif (\array_key_exists($paramName, $vars)) {
+                            $val = null;
                         } else {
-                            $bindings = [
-                                $i0[1] => \is_string($v0) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
-                                    : (\is_int($v0) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v0)),
-                                $i1[1] => \is_string($v1) ? (TemplateManager::$stringNode ??= new IdentifierTypeNode('string'))
-                                    : (\is_int($v1) ? (TemplateManager::$intNode ??= new IdentifierTypeNode('int')) : TemplateManager::inferTypeFromValue($v1)),
-                            ];
+                            $fastValid = false;
+
+                            break;
                         }
 
+                        $mask = $item[2];
+                        if ($mask !== 0) {
+                            $ok = (
+                                (\is_string($val) && ($mask & 2) !== 0)
+                                || (\is_int($val) && ($mask & 9) !== 0)
+                                || (\is_object($val) && ($mask & 16) !== 0)
+                                || (\is_bool($val) && ($mask & 4) !== 0)
+                                || (\is_float($val) && ($mask & 8) !== 0)
+                                || ($val === null && ($mask & 32) !== 0)
+                                || (\is_array($val) && ($mask & 64) !== 0)
+                            );
+                            if (! $ok) {
+                                $fastValid = false;
+
+                                break;
+                            }
+                        }
+
+                        $tName = $item[1];
+                        if (\is_string($val)) {
+                            $bindings[$tName] = TemplateManager::$stringNode ??= new IdentifierTypeNode('string');
+                        } elseif (\is_int($val)) {
+                            $bindings[$tName] = TemplateManager::$intNode ??= new IdentifierTypeNode('int');
+                        } else {
+                            $bindings[$tName] = TemplateManager::inferTypeFromValue($val);
+                        }
+                    }
+
+                    if ($fastValid) {
                         TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
                         TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
 
                         return null;
                     }
                 }
-            } else {
-                $bindings = [];
-                $fastValid = true;
-
-                foreach ($items as $item) {
-                    $paramName = $item[0];
-                    if (isset($vars[$paramName])) {
-                        $val = $vars[$paramName];
-                    } elseif (\array_key_exists($paramName, $vars)) {
-                        $val = null;
-                    } else {
-                        $fastValid = false;
-
-                        break;
-                    }
-
-                    $mask = $item[2];
-                    if ($mask !== 0) {
-                        $ok = (
-                            (\is_string($val) && ($mask & 2) !== 0)
-                            || (\is_int($val) && ($mask & 9) !== 0)
-                            || (\is_object($val) && ($mask & 16) !== 0)
-                            || (\is_bool($val) && ($mask & 4) !== 0)
-                            || (\is_float($val) && ($mask & 8) !== 0)
-                            || ($val === null && ($mask & 32) !== 0)
-                            || (\is_array($val) && ($mask & 64) !== 0)
-                        );
-                        if (! $ok) {
-                            $fastValid = false;
-
-                            break;
-                        }
-                    }
-
-                    $tName = $item[1];
-                    if (\is_string($val)) {
-                        $bindings[$tName] = TemplateManager::$stringNode ??= new IdentifierTypeNode('string');
-                    } elseif (\is_int($val)) {
-                        $bindings[$tName] = TemplateManager::$intNode ??= new IdentifierTypeNode('int');
-                    } else {
-                        $bindings[$tName] = TemplateManager::inferTypeFromValue($val);
-                    }
-                }
-
-                if ($fastValid) {
-                    TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
-                    TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
-
-                    return null;
-                }
             }
-        }
 
-        $ctorIterPlan = self::$simpleCtorIterablePlanCache[$function] ?? null;
-        if (
-            $ctorIterPlan !== null
-            && $ctorIterPlan !== false
-            && \is_object($thisOrClass)
-            && $thisOrClass::class === $ctorIterPlan['class']
-            && ! TemplateManager::$hasPendingInstantiations
-            && (TemplateManager::$instanceTemplateBindings === null || ! isset(TemplateManager::$instanceTemplateBindings[$thisOrClass]))
-        ) {
-            $pName = $ctorIterPlan['paramName'];
-            if (isset($vars[$pName]) && \is_array($vars[$pName]) && $vars[$pName] !== []) {
-                $arr = $vars[$pName];
-                $count = \count($arr);
-                $needK = $ctorIterPlan['keyTName'] !== null;
-                $needV = $ctorIterPlan['valTName'] !== null;
-                $keyMask = 0;
-                $valMask = 0;
-                /** @var array<string, TypeNode> $valTypes */
-                $valTypes = [];
+            $ctorIterPlan = self::$simpleCtorIterablePlanCache[$function] ?? null;
+            if (
+                $ctorIterPlan !== null
+                && $ctorIterPlan !== false
+                && \is_object($thisOrClass)
+                && $thisOrClass::class === $ctorIterPlan['class']
+                && ! TemplateManager::$hasPendingInstantiations
+                && (TemplateManager::$instanceTemplateBindings === null || ! isset(TemplateManager::$instanceTemplateBindings[$thisOrClass]))
+            ) {
+                $pName = $ctorIterPlan['paramName'];
+                if (isset($vars[$pName]) && \is_array($vars[$pName]) && $vars[$pName] !== []) {
+                    $arr = $vars[$pName];
+                    $count = \count($arr);
+                    $needK = $ctorIterPlan['keyTName'] !== null;
+                    $needV = $ctorIterPlan['valTName'] !== null;
+                    $keyMask = 0;
+                    $valMask = 0;
+                    /** @var array<string, TypeNode> $valTypes */
+                    $valTypes = [];
 
-                if ($count > Config::HYBRID_SAMPLE_THRESHOLD && self::$arrayValidationHybrid) {
-                    if (array_is_list($arr)) {
-                        $sampleKeys = [0, $count - 1, mt_rand(1, $count - 2), mt_rand(1, $count - 2), mt_rand(1, $count - 2)];
+                    if ($count > Config::HYBRID_SAMPLE_THRESHOLD && self::$arrayValidationHybrid) {
+                        if (array_is_list($arr)) {
+                            $sampleKeys = [0, $count - 1, mt_rand(1, $count - 2), mt_rand(1, $count - 2), mt_rand(1, $count - 2)];
+                        } else {
+                            $sampleKeys = [];
+                            $seen = 0;
+                            foreach ($arr as $sk => $_) {
+                                $sampleKeys[] = $sk;
+                                if (++$seen >= 4) {
+                                    break;
+                                }
+                            }
+                            $lastK = array_key_last($arr);
+                            if ($lastK !== null) {
+                                $sampleKeys[] = $lastK;
+                            }
+                        }
+
+                        foreach ($sampleKeys as $k) {
+                            if ($needK) {
+                                $keyMask |= \is_int($k) ? 1 : 2;
+                            }
+                            if ($needV) {
+                                self::accumulateInferredSample($arr[$k], $valMask, $valTypes);
+                            }
+                        }
                     } else {
-                        $sampleKeys = [];
-                        $seen = 0;
-                        foreach ($arr as $sk => $_) {
-                            $sampleKeys[] = $sk;
-                            if (++$seen >= 4) {
-                                break;
+                        foreach ($arr as $k => $v) {
+                            if ($needK) {
+                                $keyMask |= \is_int($k) ? 1 : 2;
+                                if (! $needV && $keyMask === 3) {
+                                    break;
+                                }
+                            }
+                            if ($needV) {
+                                self::accumulateInferredSample($v, $valMask, $valTypes);
                             }
                         }
-                        $lastK = array_key_last($arr);
-                        if ($lastK !== null) {
-                            $sampleKeys[] = $lastK;
-                        }
                     }
 
-                    foreach ($sampleKeys as $k) {
-                        if ($needK) {
-                            $keyMask |= \is_int($k) ? 1 : 2;
-                        }
-                        if ($needV) {
-                            self::accumulateInferredSample($arr[$k], $valMask, $valTypes);
-                        }
-                    }
-                } else {
-                    foreach ($arr as $k => $v) {
-                        if ($needK) {
-                            $keyMask |= \is_int($k) ? 1 : 2;
-                            if (! $needV && $keyMask === 3) {
-                                break;
-                            }
-                        }
-                        if ($needV) {
-                            self::accumulateInferredSample($v, $valMask, $valTypes);
-                        }
-                    }
-                }
-
-                $bindings = [];
-                if ($needK && $keyMask !== 0 && $ctorIterPlan['keyTName'] !== null) {
-                    $bindings[$ctorIterPlan['keyTName']] = match ($keyMask) {
-                        1 => TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
-                        2 => TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
-                        default => $ctorIterPlan['keyBoundIsArrayKey']
-                            ? (self::$arrayKeyNode ??= new IdentifierTypeNode('array-key'))
-                            : (self::$intOrStringUnionNode ??= new UnionTypeNode([
-                                TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
-                                TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
-                            ])),
-                    };
-                }
-
-                if ($needV && ($valMask !== 0 || $valTypes !== []) && $ctorIterPlan['valTName'] !== null) {
-                    $vt = $ctorIterPlan['valTName'];
-                    if (! $needK && $valTypes === [] && ($valMask === 1 || $valMask === 2 || $valMask === 4 || $valMask === 8)) {
-                        $tKey = match ($valMask) {
-                            1 => 'int',
-                            2 => 'string',
-                            4 => 'bool',
-                            default => 'float',
+                    $bindings = [];
+                    if ($needK && $keyMask !== 0 && $ctorIterPlan['keyTName'] !== null) {
+                        $bindings[$ctorIterPlan['keyTName']] = match ($keyMask) {
+                            1 => TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
+                            2 => TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
+                            default => $ctorIterPlan['keyBoundIsArrayKey']
+                                ? (self::$arrayKeyNode ??= new IdentifierTypeNode('array-key'))
+                                : (self::$intOrStringUnionNode ??= new UnionTypeNode([
+                                    TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
+                                    TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
+                                ])),
                         };
-                        $bindings = self::$singleTemplatePool[$vt][$tKey] ??= [
-                            $vt => TemplateManager::getSingletonIdentifierNode($tKey),
-                        ];
-                    } else {
-                        $bindings[$vt] = self::buildFastValueTypeNode($valMask, $valTypes);
+                    }
+
+                    if ($needV && ($valMask !== 0 || $valTypes !== []) && $ctorIterPlan['valTName'] !== null) {
+                        $vt = $ctorIterPlan['valTName'];
+                        if (! $needK && $valTypes === [] && ($valMask === 1 || $valMask === 2 || $valMask === 4 || $valMask === 8)) {
+                            $tKey = match ($valMask) {
+                                1 => 'int',
+                                2 => 'string',
+                                4 => 'bool',
+                                default => 'float',
+                            };
+                            $bindings = self::$singleTemplatePool[$vt][$tKey] ??= [
+                                $vt => TemplateManager::getSingletonIdentifierNode($tKey),
+                            ];
+                        } else {
+                            $bindings[$vt] = self::buildFastValueTypeNode($valMask, $valTypes);
+                        }
+                    }
+
+                    if ($bindings !== []) {
+                        TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
+                        TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
+
+                        return null;
                     }
                 }
-
-                if ($bindings !== []) {
-                    TemplateManager::$instanceTemplateBindings ??= new \WeakMap();
-                    TemplateManager::$instanceTemplateBindings[$thisOrClass] = $bindings;
-
-                    return null;
-                }
             }
-        }
 
-        $classKey = \is_object($thisOrClass) ? $thisOrClass::class : (\is_string($thisOrClass) ? $thisOrClass : '');
-        $csPlan = self::$simpleClassStringTemplatePlanCache[$function][$classKey] ?? null;
-        if ($csPlan !== null && $csPlan !== false) {
-            $pName = $csPlan['paramName'];
-            if (isset($vars[$pName])) {
-                $valStr = $vars[$pName];
-                if (
-                    \is_string($valStr)
-                    && (ClassNameValidator::$validClassStringCache[$valStr]
-                        ?? ClassNameValidator::isValidClassString($valStr))
-                ) {
-                    $othersOk = true;
-                    foreach ($csPlan['otherParams'] as $op) {
-                        $opName = $op[0];
-                        if (isset($vars[$opName])) {
-                            $ov = $vars[$opName];
-                            $ok = match ($op[1]) {
-                                self::PARAM_CHECK_BOOL => \is_bool($ov),
-                                self::PARAM_CHECK_INT => \is_int($ov),
-                                self::PARAM_CHECK_STRING => \is_string($ov),
-                                self::PARAM_CHECK_FLOAT => \is_float($ov) || \is_int($ov),
-                                self::PARAM_CHECK_ARRAY => \is_array($ov),
-                                self::PARAM_CHECK_POSITIVE_INT => \is_int($ov) && $ov > 0,
-                                self::PARAM_CHECK_NON_EMPTY_STRING => \is_string($ov) && $ov !== '',
-                                default => false,
-                            };
-                            if (! $ok) {
+            $classKey = \is_object($thisOrClass) ? $thisOrClass::class : (\is_string($thisOrClass) ? $thisOrClass : '');
+            $csPlan = self::$simpleClassStringTemplatePlanCache[$function][$classKey] ?? null;
+            if ($csPlan !== null && $csPlan !== false) {
+                $pName = $csPlan['paramName'];
+                if (isset($vars[$pName])) {
+                    $valStr = $vars[$pName];
+                    if (
+                        \is_string($valStr)
+                        && (ClassNameValidator::$validClassStringCache[$valStr]
+                            ?? ClassNameValidator::isValidClassString($valStr))
+                    ) {
+                        $othersOk = true;
+                        foreach ($csPlan['otherParams'] as $op) {
+                            $opName = $op[0];
+                            if (isset($vars[$opName])) {
+                                $ov = $vars[$opName];
+                                $ok = match ($op[1]) {
+                                    self::PARAM_CHECK_BOOL => \is_bool($ov),
+                                    self::PARAM_CHECK_INT => \is_int($ov),
+                                    self::PARAM_CHECK_STRING => \is_string($ov),
+                                    self::PARAM_CHECK_FLOAT => \is_float($ov) || \is_int($ov),
+                                    self::PARAM_CHECK_ARRAY => \is_array($ov),
+                                    self::PARAM_CHECK_POSITIVE_INT => \is_int($ov) && $ov > 0,
+                                    self::PARAM_CHECK_NON_EMPTY_STRING => \is_string($ov) && $ov !== '',
+                                    default => false,
+                                };
+                                if (! $ok) {
+                                    $othersOk = false;
+
+                                    break;
+                                }
+                            } elseif (\array_key_exists($opName, $vars)) {
                                 $othersOk = false;
 
                                 break;
                             }
+                        }
+
+                        if ($othersOk) {
+                            $classNode = TemplateManager::$classNodeCache[$valStr] ??= new IdentifierTypeNode($valStr);
+                            $eff = $csPlan['effective'];
+                            $tName = $csPlan['templateName'];
+                            $thisObjVal = \is_object($thisOrClass) ? $thisOrClass : null;
+
+                            if (isset(TemplateManager::$topCallFrame[$eff])) {
+                                TemplateManager::pushSingleTemplateFrame($eff, $tName, $classNode, $thisObjVal);
+                            } else {
+                                TemplateManager::$topCallFrame[$eff] = [$tName => $classNode];
+                                TemplateManager::$topCallThis[$eff] = $thisObjVal;
+                                TemplateManager::$activeCallOrder[] = $eff;
+                            }
+
+                            $cleaner = new ScopeCleaner($eff);
+                            $cleaner->boundTemplates = [$tName => $classNode];
+
+                            return $cleaner;
+                        }
+                    }
+                }
+            }
+
+            $gaPlan = self::$simpleGenericIterablePlanCache[$function][$classKey] ?? null;
+            if ($gaPlan !== null && $gaPlan !== false) {
+                $pName = $gaPlan['primaryParam'];
+
+                if (isset($vars[$pName]) && \is_array($vars[$pName])) {
+                    $boundTemplates = [];
+                    $otherOk = true;
+
+                    foreach ($gaPlan['otherParams'] as $op) {
+                        $opName = $op[0];
+                        if (isset($vars[$opName])) {
+                            $ov = $vars[$opName];
                         } elseif (\array_key_exists($opName, $vars)) {
-                            $othersOk = false;
+                            $ov = null;
+                        } else {
+                            continue;
+                        }
+
+                        $opKind = $op[1];
+                        if ($opKind === self::PARAM_CHECK_BIND_TEMPLATE) {
+                            /** @var string $btName */
+                            $btName = $op[2];
+                            $boundTemplates[$btName] = self::fastInferType($ov);
+
+                            continue;
+                        }
+
+                        $ok = match ($opKind) {
+                            self::PARAM_CHECK_BOOL => \is_bool($ov),
+                            self::PARAM_CHECK_INT => \is_int($ov),
+                            self::PARAM_CHECK_STRING => \is_string($ov),
+                            self::PARAM_CHECK_FLOAT => \is_float($ov) || \is_int($ov),
+                            self::PARAM_CHECK_INT_OR_FLOAT => \is_int($ov) || \is_float($ov),
+                            self::PARAM_CHECK_NULL_OR_INT => $ov === null || \is_int($ov),
+                            self::PARAM_CHECK_NULL_OR_STRING => $ov === null || \is_string($ov),
+                            self::PARAM_CHECK_NULL_OR_BOOL => $ov === null || \is_bool($ov),
+                            self::PARAM_CHECK_REQUIRE_NULL => $ov === null,
+                            self::PARAM_CHECK_ARRAY_KEY => \is_int($ov) || \is_string($ov),
+                            self::PARAM_CHECK_ARRAY => \is_array($ov),
+                            self::PARAM_CHECK_MIXED => true,
+                            default => false,
+                        };
+
+                        if (! $ok) {
+                            $otherOk = false;
 
                             break;
                         }
                     }
 
-                    if ($othersOk) {
-                        $classNode = TemplateManager::$classNodeCache[$valStr] ??= new IdentifierTypeNode($valStr);
-                        $eff = $csPlan['effective'];
-                        $tName = $csPlan['templateName'];
-                        $thisObjVal = \is_object($thisOrClass) ? $thisOrClass : null;
+                    if ($otherOk) {
+                        $arr = $vars[$pName];
+                        $count = \count($arr);
 
+                        if ($count > 0 && ($gaPlan['needsKey'] || $gaPlan['needsVal'])) {
+                            $needK = $gaPlan['needsKey'];
+                            $needV = $gaPlan['needsVal'];
+                            $keyMask = 0;
+                            $valMask = 0;
+                            /** @var array<string, TypeNode> $valTypes */
+                            $valTypes = [];
+
+                            if ($count > Config::HYBRID_SAMPLE_THRESHOLD && self::$arrayValidationHybrid) {
+                                if (array_is_list($arr)) {
+                                    $sampleKeys = [0, $count - 1, mt_rand(1, $count - 2), mt_rand(1, $count - 2), mt_rand(1, $count - 2)];
+                                } else {
+                                    $sampleKeys = [];
+                                    $seen = 0;
+                                    foreach ($arr as $sk => $_) {
+                                        $sampleKeys[] = $sk;
+                                        if (++$seen >= 4) {
+                                            break;
+                                        }
+                                    }
+                                    $lastK = array_key_last($arr);
+                                    if ($lastK !== null) {
+                                        $sampleKeys[] = $lastK;
+                                    }
+                                }
+
+                                foreach ($sampleKeys as $k) {
+                                    if ($needK) {
+                                        $keyMask |= \is_int($k) ? 1 : 2;
+                                    }
+                                    if ($needV) {
+                                        self::accumulateInferredSample($arr[$k], $valMask, $valTypes);
+                                    }
+                                }
+                            } else {
+                                foreach ($arr as $k => $v) {
+                                    if ($needK) {
+                                        $keyMask |= \is_int($k) ? 1 : 2;
+                                        if (! $needV && $keyMask === 3) {
+                                            break;
+                                        }
+                                    }
+                                    if ($needV) {
+                                        self::accumulateInferredSample($v, $valMask, $valTypes);
+                                    }
+                                }
+                            }
+
+                            if ($needK && $keyMask !== 0 && $gaPlan['keyTName'] !== null) {
+                                $boundTemplates[$gaPlan['keyTName']] = match ($keyMask) {
+                                    1 => TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
+                                    2 => TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
+                                    default => $gaPlan['keyBoundIsArrayKey']
+                                        ? (self::$arrayKeyNode ??= new IdentifierTypeNode('array-key'))
+                                        : (self::$intOrStringUnionNode ??= new UnionTypeNode([
+                                            TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
+                                            TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
+                                        ])),
+                                };
+                            }
+
+                            if ($needV && ($valMask !== 0 || $valTypes !== []) && $gaPlan['valTName'] !== null) {
+                                $boundTemplates[$gaPlan['valTName']] = self::buildFastValueTypeNode($valMask, $valTypes);
+                            }
+                        }
+
+                        $eff = $gaPlan['effective'];
+                        $thisObjVal = \is_object($thisOrClass) ? $thisOrClass : null;
                         if (isset(TemplateManager::$topCallFrame[$eff])) {
-                            TemplateManager::pushSingleTemplateFrame($eff, $tName, $classNode, $thisObjVal);
+                            TemplateManager::pushCallFrame($eff, $thisObjVal);
+                            TemplateManager::$topCallFrame[$eff] = $boundTemplates;
                         } else {
-                            TemplateManager::$topCallFrame[$eff] = [$tName => $classNode];
+                            TemplateManager::$topCallFrame[$eff] = $boundTemplates;
                             TemplateManager::$topCallThis[$eff] = $thisObjVal;
                             TemplateManager::$activeCallOrder[] = $eff;
                         }
 
                         $cleaner = new ScopeCleaner($eff);
-                        $cleaner->boundTemplates = [$tName => $classNode];
+                        $cleaner->boundTemplates = $boundTemplates;
 
                         return $cleaner;
                     }
                 }
             }
-        }
 
-        $gaPlan = self::$simpleGenericIterablePlanCache[$function][$classKey] ?? null;
-        if ($gaPlan !== null && $gaPlan !== false) {
-            $pName = $gaPlan['primaryParam'];
+            $plan = self::$simpleScopePlanCache[$function] ?? null;
 
-            if (isset($vars[$pName]) && \is_array($vars[$pName])) {
-                $boundTemplates = [];
-                $otherOk = true;
+            if (
+                $plan !== null
+                && ($plan['class'] === null
+                    ? $thisOrClass === null
+                    : (\is_object($thisOrClass)
+                        ? $thisOrClass::class === $plan['class']
+                        : (! $plan['requireObject'] && $thisOrClass === $plan['class'])))
+            ) {
+                return self::executeSimpleScopePlan($plan, $vars);
+            }
 
-                foreach ($gaPlan['otherParams'] as $op) {
-                    $opName = $op[0];
-                    if (isset($vars[$opName])) {
-                        $ov = $vars[$opName];
-                    } elseif (\array_key_exists($opName, $vars)) {
-                        $ov = null;
-                    } else {
-                        continue;
-                    }
+            if (\is_object($thisOrClass) && isset(self::$traitScopePlanCache[$function][$thisOrClass::class])) {
+                return self::executeSimpleScopePlan(self::$traitScopePlanCache[$function][$thisOrClass::class], $vars);
+            }
 
-                    $opKind = $op[1];
-                    if ($opKind === self::PARAM_CHECK_BIND_TEMPLATE) {
-                        /** @var string $btName */
-                        $btName = $op[2];
-                        $boundTemplates[$btName] = self::fastInferType($ov);
-
-                        continue;
-                    }
-
-                    $ok = match ($opKind) {
-                        self::PARAM_CHECK_BOOL => \is_bool($ov),
-                        self::PARAM_CHECK_INT => \is_int($ov),
-                        self::PARAM_CHECK_STRING => \is_string($ov),
-                        self::PARAM_CHECK_FLOAT => \is_float($ov) || \is_int($ov),
-                        self::PARAM_CHECK_INT_OR_FLOAT => \is_int($ov) || \is_float($ov),
-                        self::PARAM_CHECK_NULL_OR_INT => $ov === null || \is_int($ov),
-                        self::PARAM_CHECK_NULL_OR_STRING => $ov === null || \is_string($ov),
-                        self::PARAM_CHECK_NULL_OR_BOOL => $ov === null || \is_bool($ov),
-                        self::PARAM_CHECK_REQUIRE_NULL => $ov === null,
-                        self::PARAM_CHECK_ARRAY_KEY => \is_int($ov) || \is_string($ov),
-                        self::PARAM_CHECK_ARRAY => \is_array($ov),
-                        self::PARAM_CHECK_MIXED => true,
-                        default => false,
-                    };
-
-                    if (! $ok) {
-                        $otherOk = false;
-
-                        break;
+            if (\is_object($thisOrClass) && $vars !== []) {
+                $ctPlan = self::$classTemplateScopePlanCache[$function] ?? null;
+                $ctItems = ($ctPlan !== null && $ctPlan !== false && $thisOrClass::class === $ctPlan['class'])
+                    ? $ctPlan['items']
+                    : null;
+                if ($ctItems === null) {
+                    $tCtPlan = self::$traitClassTemplateScopePlanCache[$function][$thisOrClass::class] ?? null;
+                    if ($tCtPlan !== null && $tCtPlan !== false) {
+                        $ctItems = $tCtPlan['items'];
                     }
                 }
-
-                if ($otherOk) {
-                    $arr = $vars[$pName];
-                    $count = \count($arr);
-
-                    if ($count > 0 && ($gaPlan['needsKey'] || $gaPlan['needsVal'])) {
-                        $needK = $gaPlan['needsKey'];
-                        $needV = $gaPlan['needsVal'];
-                        $keyMask = 0;
-                        $valMask = 0;
-                        /** @var array<string, TypeNode> $valTypes */
-                        $valTypes = [];
-
-                        if ($count > Config::HYBRID_SAMPLE_THRESHOLD && self::$arrayValidationHybrid) {
-                            if (array_is_list($arr)) {
-                                $sampleKeys = [0, $count - 1, mt_rand(1, $count - 2), mt_rand(1, $count - 2), mt_rand(1, $count - 2)];
+                if ($ctItems !== null && TemplateManager::$instanceTemplateBindings !== null) {
+                    $instBindings = TemplateManager::$instanceTemplateBindings[$thisOrClass] ?? null;
+                    if ($instBindings !== null) {
+                        $allOk = true;
+                        foreach ($ctItems as $item) {
+                            $pName = $item[0];
+                            if (isset($vars[$pName])) {
+                                $val = $vars[$pName];
+                            } elseif (\array_key_exists($pName, $vars)) {
+                                if ($item[3]) {
+                                    continue;
+                                }
+                                $val = null;
                             } else {
-                                $sampleKeys = [];
-                                $seen = 0;
-                                foreach ($arr as $sk => $_) {
-                                    $sampleKeys[] = $sk;
-                                    if (++$seen >= 4) {
-                                        break;
-                                    }
-                                }
-                                $lastK = array_key_last($arr);
-                                if ($lastK !== null) {
-                                    $sampleKeys[] = $lastK;
-                                }
-                            }
-
-                            foreach ($sampleKeys as $k) {
-                                if ($needK) {
-                                    $keyMask |= \is_int($k) ? 1 : 2;
-                                }
-                                if ($needV) {
-                                    self::accumulateInferredSample($arr[$k], $valMask, $valTypes);
-                                }
-                            }
-                        } else {
-                            foreach ($arr as $k => $v) {
-                                if ($needK) {
-                                    $keyMask |= \is_int($k) ? 1 : 2;
-                                    if (! $needV && $keyMask === 3) {
-                                        break;
-                                    }
-                                }
-                                if ($needV) {
-                                    self::accumulateInferredSample($v, $valMask, $valTypes);
-                                }
-                            }
-                        }
-
-                        if ($needK && $keyMask !== 0 && $gaPlan['keyTName'] !== null) {
-                            $boundTemplates[$gaPlan['keyTName']] = match ($keyMask) {
-                                1 => TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
-                                2 => TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
-                                default => $gaPlan['keyBoundIsArrayKey']
-                                    ? (self::$arrayKeyNode ??= new IdentifierTypeNode('array-key'))
-                                    : (self::$intOrStringUnionNode ??= new UnionTypeNode([
-                                        TemplateManager::$intNode ??= new IdentifierTypeNode('int'),
-                                        TemplateManager::$stringNode ??= new IdentifierTypeNode('string'),
-                                    ])),
-                            };
-                        }
-
-                        if ($needV && ($valMask !== 0 || $valTypes !== []) && $gaPlan['valTName'] !== null) {
-                            $boundTemplates[$gaPlan['valTName']] = self::buildFastValueTypeNode($valMask, $valTypes);
-                        }
-                    }
-
-                    $eff = $gaPlan['effective'];
-                    $thisObjVal = \is_object($thisOrClass) ? $thisOrClass : null;
-                    if (isset(TemplateManager::$topCallFrame[$eff])) {
-                        TemplateManager::pushCallFrame($eff, $thisObjVal);
-                        TemplateManager::$topCallFrame[$eff] = $boundTemplates;
-                    } else {
-                        TemplateManager::$topCallFrame[$eff] = $boundTemplates;
-                        TemplateManager::$topCallThis[$eff] = $thisObjVal;
-                        TemplateManager::$activeCallOrder[] = $eff;
-                    }
-
-                    $cleaner = new ScopeCleaner($eff);
-                    $cleaner->boundTemplates = $boundTemplates;
-
-                    return $cleaner;
-                }
-            }
-        }
-
-        $plan = self::$simpleScopePlanCache[$function] ?? null;
-
-        if (
-            $plan !== null
-            && ($plan['class'] === null
-                ? $thisOrClass === null
-                : (\is_object($thisOrClass)
-                    ? $thisOrClass::class === $plan['class']
-                    : (! $plan['requireObject'] && $thisOrClass === $plan['class'])))
-        ) {
-            return self::executeSimpleScopePlan($plan, $vars);
-        }
-
-        if (\is_object($thisOrClass) && isset(self::$traitScopePlanCache[$function][$thisOrClass::class])) {
-            return self::executeSimpleScopePlan(self::$traitScopePlanCache[$function][$thisOrClass::class], $vars);
-        }
-
-        if (\is_object($thisOrClass) && $vars !== []) {
-            $ctPlan = self::$classTemplateScopePlanCache[$function] ?? null;
-            $ctItems = ($ctPlan !== null && $ctPlan !== false && $thisOrClass::class === $ctPlan['class'])
-                ? $ctPlan['items']
-                : null;
-            if ($ctItems === null) {
-                $tCtPlan = self::$traitClassTemplateScopePlanCache[$function][$thisOrClass::class] ?? null;
-                if ($tCtPlan !== null && $tCtPlan !== false) {
-                    $ctItems = $tCtPlan['items'];
-                }
-            }
-            if ($ctItems !== null && TemplateManager::$instanceTemplateBindings !== null) {
-                $instBindings = TemplateManager::$instanceTemplateBindings[$thisOrClass] ?? null;
-                if ($instBindings !== null) {
-                    $allOk = true;
-                    foreach ($ctItems as $item) {
-                        $pName = $item[0];
-                        if (isset($vars[$pName])) {
-                            $val = $vars[$pName];
-                        } elseif (\array_key_exists($pName, $vars)) {
-                            if ($item[3]) {
                                 continue;
                             }
-                            $val = null;
-                        } else {
-                            continue;
-                        }
-                        $tName = $item[2];
-                        if ($tName !== null) {
-                            $bound = $instBindings[$tName] ?? null;
-                            if (! ($bound instanceof IdentifierTypeNode) || $bound->name === $tName) {
-                                $allOk = false;
+                            $tName = $item[2];
+                            if ($tName !== null) {
+                                $bound = $instBindings[$tName] ?? null;
+                                if (! ($bound instanceof IdentifierTypeNode) || $bound->name === $tName) {
+                                    $allOk = false;
 
-                                break;
-                            }
-                            $bName = $bound->name;
-                            $ok = match ($bName) {
-                                'int', 'integer' => \is_int($val),
-                                'string' => \is_string($val),
-                                'bool', 'boolean' => \is_bool($val),
-                                'float', 'double' => \is_float($val) || \is_int($val),
-                                'array' => \is_array($val),
-                                'object' => \is_object($val),
-                                'mixed' => true,
-                                'null' => $val === null,
-                                'array-key' => \is_int($val) || \is_string($val),
-                                default => \is_object($val) && ($val instanceof $bName) && $bound->getAttribute('typephp_recursive_alias') === null,
-                            };
-                            if (! $ok) {
-                                $allOk = false;
+                                    break;
+                                }
+                                $bName = $bound->name;
+                                $ok = match ($bName) {
+                                    'int', 'integer' => \is_int($val),
+                                    'string' => \is_string($val),
+                                    'bool', 'boolean' => \is_bool($val),
+                                    'float', 'double' => \is_float($val) || \is_int($val),
+                                    'array' => \is_array($val),
+                                    'object' => \is_object($val),
+                                    'mixed' => true,
+                                    'null' => $val === null,
+                                    'array-key' => \is_int($val) || \is_string($val),
+                                    default => \is_object($val) && ($val instanceof $bName) && $bound->getAttribute('typephp_recursive_alias') === null,
+                                };
+                                if (! $ok) {
+                                    $allOk = false;
 
-                                break;
-                            }
-                        } else {
-                            $ok = match ($item[1]) {
-                                self::PARAM_CHECK_INT => \is_int($val),
-                                self::PARAM_CHECK_STRING => \is_string($val),
-                                self::PARAM_CHECK_BOOL => \is_bool($val),
-                                self::PARAM_CHECK_FLOAT => \is_float($val) || \is_int($val),
-                                self::PARAM_CHECK_POSITIVE_INT => \is_int($val) && $val > 0,
-                                self::PARAM_CHECK_NON_EMPTY_STRING => \is_string($val) && $val !== '',
-                                self::PARAM_CHECK_NON_NEGATIVE_INT => \is_int($val) && $val >= 0,
-                                self::PARAM_CHECK_ARRAY_KEY => \is_int($val) || \is_string($val),
-                                self::PARAM_CHECK_ARRAY => \is_array($val),
-                                self::PARAM_CHECK_OBJECT => \is_object($val),
-                                self::PARAM_CHECK_CLASS => \is_object($val) && $item[4] !== null && ($val instanceof $item[4]),
-                                self::PARAM_CHECK_MIXED => true,
-                                default => false,
-                            };
-                            if (! $ok) {
-                                $allOk = false;
+                                    break;
+                                }
+                            } else {
+                                $ok = match ($item[1]) {
+                                    self::PARAM_CHECK_INT => \is_int($val),
+                                    self::PARAM_CHECK_STRING => \is_string($val),
+                                    self::PARAM_CHECK_BOOL => \is_bool($val),
+                                    self::PARAM_CHECK_FLOAT => \is_float($val) || \is_int($val),
+                                    self::PARAM_CHECK_POSITIVE_INT => \is_int($val) && $val > 0,
+                                    self::PARAM_CHECK_NON_EMPTY_STRING => \is_string($val) && $val !== '',
+                                    self::PARAM_CHECK_NON_NEGATIVE_INT => \is_int($val) && $val >= 0,
+                                    self::PARAM_CHECK_ARRAY_KEY => \is_int($val) || \is_string($val),
+                                    self::PARAM_CHECK_ARRAY => \is_array($val),
+                                    self::PARAM_CHECK_OBJECT => \is_object($val),
+                                    self::PARAM_CHECK_CLASS => \is_object($val) && $item[4] !== null && ($val instanceof $item[4]),
+                                    self::PARAM_CHECK_MIXED => true,
+                                    default => false,
+                                };
+                                if (! $ok) {
+                                    $allOk = false;
 
-                                break;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if ($allOk) {
-                        return null;
+                        if ($allOk) {
+                            return null;
+                        }
                     }
                 }
             }
+
         }
+
+        $classKey = \is_object($thisOrClass) ? $thisOrClass::class : (\is_string($thisOrClass) ? $thisOrClass : '');
 
         $thisObj = \is_object($thisOrClass) ? $thisOrClass : null;
         $effectiveFunction = $thisOrClass === null
             ? $function
             : ParamChecker::resolveEffectiveFunction($function, $thisOrClass, $thisObj);
 
-        if ($effectiveFunction !== $function && isset(self::$simpleScopePlanCache[$effectiveFunction])) {
+        if ($pendingBind === null && $effectiveFunction !== $function && isset(self::$simpleScopePlanCache[$effectiveFunction])) {
             $effectivePlan = self::$simpleScopePlanCache[$effectiveFunction];
             if (! $effectivePlan['requireObject'] || $thisObj !== null) {
                 return self::executeSimpleScopePlan($effectivePlan, $vars);
@@ -1959,7 +3118,8 @@ final class RuntimeTypeChecker
             }
 
             if (
-                isset(ParamChecker::$noParamContractCache[$effectiveFunction])
+                $pendingBind === null
+                && isset(ParamChecker::$noParamContractCache[$effectiveFunction])
                 && ! (self::$hasMethodTemplatesCache[$effectiveFunction] ?? false)
             ) {
                 return null;
@@ -1969,7 +3129,8 @@ final class RuntimeTypeChecker
             $needsGenericReification = ($thisObj !== null && $functionKind === ParamChecker::KIND_CONSTRUCT && $contract['classTemplates'] !== [])
                 || ($contract['returnUsesGenerics'] && ($contract['templates'] !== [] || ($thisObj === null && $contract['classTemplates'] !== [])))
                 || ($thisObj !== null && $contract['hasSelfOutContract'] && $contract['templates'] !== [])
-                || ($thisObj !== null && $contract['classTemplates'] !== [] && $contract['paramsUseGenerics'] && ! TemplateManager::hasInstanceBindings($thisObj));
+                || ($thisObj !== null && $contract['classTemplates'] !== [] && $contract['paramsUseGenerics'] && ! TemplateManager::hasInstanceBindings($thisObj))
+                || ($pendingBind !== null && ($contract['templates'] !== [] || ($thisObj === null && $contract['classTemplates'] !== [])));
 
             if (! $needsGenericReification) {
                 return null;
@@ -1987,7 +3148,8 @@ final class RuntimeTypeChecker
                     $effectiveFunction,
                     $contract,
                     $pushedFrameKey,
-                    suppressErrors: true
+                    suppressErrors: true,
+                    pendingBind: $pendingBind
                 );
             } catch (\Throwable $e) {
                 if ($pushedFrameKey !== null) {
@@ -2025,6 +3187,7 @@ final class RuntimeTypeChecker
 
         if (
             ! $isMagicCall
+            && $pendingBind === null
             && isset(ParamChecker::$noParamContractCache[$effectiveFunction])
             && ! (self::$hasMethodTemplatesCache[$effectiveFunction] ?? false)
         ) {
@@ -2032,10 +3195,22 @@ final class RuntimeTypeChecker
         }
 
         $contract = DocblockParser::parse($effectiveFunction);
-        if (! $isMagicCall && ($contract['allParamsUnconstrained'] ?? false)) {
-            ParamChecker::$noParamContractCache[$effectiveFunction] = true;
+        $hasCalleeTemplates = $contract['templates'] !== [] || ($thisObj === null && $contract['classTemplates'] !== []);
 
-            return null;
+        if ($hasCalleeTemplates && ! $isMagicCall) {
+            self::$hasMethodTemplatesCache[$effectiveFunction] = true;
+        }
+
+        if (! $isMagicCall && ($contract['allParamsUnconstrained'] ?? false)) {
+            if (! $hasCalleeTemplates) {
+                ParamChecker::$noParamContractCache[$effectiveFunction] = true;
+
+                return null;
+            }
+
+            if ($pendingBind === null) {
+                return null;
+            }
         }
 
         $registry = self::$registry ??= new TypeValidatorRegistry();
@@ -2112,6 +3287,7 @@ final class RuntimeTypeChecker
         $paramsAreSimple = $contract['paramsAreSimple'] ?? $contract['isSimple'];
         if (
             ! $isMagicCall
+            && $pendingBind === null
             && $paramsAreSimple
             && ($thisObj !== null || $contract['classTemplates'] === [])
         ) {
@@ -2253,7 +3429,9 @@ final class RuntimeTypeChecker
                 $registry,
                 $effectiveFunction,
                 $contract,
-                $pushedFrameKey
+                $pushedFrameKey,
+                false,
+                $pendingBind
             );
 
             if ($err !== null) {

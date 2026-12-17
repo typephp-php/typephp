@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace TypePHP;
 
+use TypePHP\Internal\Ast\ContractVisitor;
 use TypePHP\Internal\Generics\TemplateManager;
 use TypePHP\Internal\Io\StreamWrapper;
 use TypePHP\Internal\Reporting\ViolationCollector;
 use TypePHP\Internal\Reporting\ViolationRecord;
 use TypePHP\Internal\Util\Config;
+use TypePHP\Internal\Util\PathMatcher;
 
 final class TypePHP
 {
@@ -19,7 +21,7 @@ final class TypePHP
     {
         StreamWrapper::register(Config::get());
 
-        if (Config::getOnViolation() === 'report') {
+        if (Config::isEnabled() && Config::getOnViolation() === 'report') {
             ViolationCollector::registerShutdownHandler();
         }
     }
@@ -148,5 +150,58 @@ final class TypePHP
     public static function resetConfig(): void
     {
         Config::reset();
+    }
+
+    /**
+     * Registers a Phase 1 source preprocessor for a custom file extension (e.g. 'tphp').
+     *
+     * @param callable(string $source, string $filePath): string $preprocessor
+     */
+    public static function registerPreprocessor(string $extension, callable $preprocessor): void
+    {
+        StreamWrapper::registerPreprocessor($extension, $preprocessor);
+    }
+
+    /**
+     * Unregisters a previously registered source preprocessor for a file extension.
+     */
+    public static function unregisterPreprocessor(string $extension): void
+    {
+        StreamWrapper::unregisterPreprocessor($extension);
+    }
+
+    /**
+     * Registers a custom class file locator used for cross-file metadata resolution without autoloading.
+     *
+     * @param callable(string $fqcn): ?string $locator
+     */
+    public static function registerClassLocator(callable $locator): void
+    {
+        ContractVisitor::registerClassLocator($locator);
+    }
+
+    /**
+     * Clears all registered custom class file locators.
+     */
+    public static function clearClassLocators(): void
+    {
+        ContractVisitor::clearClassLocators();
+    }
+
+    /**
+     * Registers a directory or file path as library-internal so its frames are omitted from
+     * TypeError traces and excluded from instrumentation.
+     */
+    public static function registerInternalPath(string $path): void
+    {
+        PathMatcher::registerInternalPath($path);
+    }
+
+    /**
+     * Clears all externally registered internal library paths.
+     */
+    public static function clearInternalPaths(): void
+    {
+        PathMatcher::clearInternalPaths();
     }
 }

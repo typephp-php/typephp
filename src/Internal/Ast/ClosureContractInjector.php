@@ -131,13 +131,13 @@ final class ClosureContractInjector
 
         $hasParamOut = $checkedByRefParams !== [];
 
-        $hasParam = $paramCount > 0 && (
-            $hasParamOutDoc
-            || ($returnTypeNode !== null && ConditionalChecker::containsConditional($returnTypeNode))
-            || $hasMethodTemplates
-            || $node->attrGroups !== []
-            || FunctionContractInjector::hasParamDocContracts($resolvedParamTypes)
-        );
+        $hasParam = $hasMethodTemplates
+            || ($paramCount > 0 && (
+                $hasParamOutDoc
+                || ($returnTypeNode !== null && ConditionalChecker::containsConditional($returnTypeNode))
+                || $node->attrGroups !== []
+                || FunctionContractInjector::hasParamDocContracts($resolvedParamTypes)
+            ));
 
         if (
             $hasParam

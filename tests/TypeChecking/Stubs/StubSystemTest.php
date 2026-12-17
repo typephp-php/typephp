@@ -8,7 +8,6 @@ use TypePHP\Internal\Util\Config;
 use TypePHP\Tests\Fixtures\Liskov\AppChildService;
 use TypePHP\Tests\Fixtures\Liskov\SimulatedVendorParent;
 use TypePHP\Tests\Fixtures\Services\ChildMagicMethodService;
-use TypePHP\Tests\Fixtures\Services\HelperService;
 use TypePHP\Tests\Fixtures\Types\ConfiguredProperty;
 
 describe('TypePHP Stub System Runtime Overrides & Edge Cases', function () {
@@ -113,16 +112,36 @@ PHP;
     });
 
     test('enforces return type contracts declared in a stub file', function () {
-        $tempDir = sys_get_temp_dir() . '/typephp_stub_return_' . uniqid();
-        mkdir($tempDir, 0777, true);
+        $baseTemp = sys_get_temp_dir() . '/typephp_stub_return_' . uniqid();
+        mkdir($baseTemp, 0777, true);
+        $tempDir = realpath($baseTemp) !== false ? realpath($baseTemp) : $baseTemp;
+        $normTempDir = str_replace('\\', '/', $tempDir);
 
-        $stubPath = $tempDir . '/HelperService.stub.php';
-        $stubContent = <<<'PHP'
+        $classPath = $tempDir . '/StubReturnHelperService.php';
+        $stubPath = $tempDir . '/StubReturnHelperService.stub.php';
+
+        file_put_contents($classPath, <<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+namespace TypePHP\Tests\Fixtures\Services;
+
+class StubReturnHelperService
+{
+    public function formatUser(int $id): string
+    {
+        return $id > 0 ? "user_{$id}" : '';
+    }
+}
+PHP);
+
+        file_put_contents($stubPath, <<<'PHP'
 <?php
 
 namespace TypePHP\Tests\Fixtures\Services;
 
-class HelperService
+class StubReturnHelperService
 {
     /**
      * @param int $id
@@ -132,23 +151,31 @@ class HelperService
     {
     }
 }
-PHP;
-        file_put_contents($stubPath, $stubContent);
+PHP);
 
         try {
             Config::set([
+                'include' => [
+                    'tests/**',
+                    $normTempDir . '/StubReturnHelperService.php',
+                ],
                 'stubs' => [
-                    str_replace('\\', '/', $tempDir) . '/**',
+                    $stubPath,
                 ],
             ]);
 
-            $helper = new HelperService();
+            require_once $classPath;
+
+            $helper = new TypePHP\Tests\Fixtures\Services\StubReturnHelperService();
 
             expect($helper->formatUser(10))->toBe('user_10');
             expect(fn () => $helper->formatUser(0))
                 ->toThrow(TypeError::class, 'Return value must be of type non-empty-string')
             ;
         } finally {
+            if (file_exists($classPath)) {
+                @unlink($classPath);
+            }
             if (file_exists($stubPath)) {
                 @unlink($stubPath);
             }

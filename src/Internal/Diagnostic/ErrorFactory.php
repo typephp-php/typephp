@@ -99,14 +99,6 @@ final class ErrorFactory
                 continue;
             }
 
-            // Sanitize internal closure class prefixes from remaining frames
-            if (isset($frame['class']) && \is_string($frame['class']) && str_starts_with($frame['class'], 'TypePHP\\')) {
-                unset($frame['class'], $frame['type']);
-                $frame['function'] = '{closure}';
-            }
-
-            $filtered[] = $frame;
-
             if (
                 $isCallSite
                 && $targetFile === null
@@ -118,6 +110,16 @@ final class ErrorFactory
                 $targetFile = $frame['file'];
                 $targetLine = $frame['line'];
             }
+
+            $class = isset($frame['class']) && \is_string($frame['class']) ? $frame['class'] : '';
+            if (
+                str_starts_with($class, 'TypePHP\\Internal\\')
+                || str_starts_with($class, 'TypePHP\\Lang\\Internal\\')
+            ) {
+                continue;
+            }
+
+            $filtered[] = $frame;
         }
 
         return $filtered;
@@ -178,9 +180,7 @@ final class ErrorFactory
             $propLine->setValue($e, $targetLine);
         }
 
-        if (\count($filteredTrace) > 0) {
-            $propTrace = $ref->getProperty('trace');
-            $propTrace->setValue($e, $filteredTrace);
-        }
+        $propTrace = $ref->getProperty('trace');
+        $propTrace->setValue($e, $filteredTrace);
     }
 }

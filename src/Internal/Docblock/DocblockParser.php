@@ -1469,10 +1469,19 @@ final class DocblockParser
             $templates[$name] = $tag;
         }
 
+        $stubParamNames = $stubDoc !== null ? StubManager::getFunctionParamNames($funcName) : [];
+        $stubNameToIndex = $stubParamNames !== [] ? array_flip($stubParamNames) : [];
+
         $paramIndex = 0;
         foreach (DocblockExtractor::getParamTags($phpDocNode) as $paramName => $paramTag) {
             if ($paramName === '' && isset($baseParamNames[$paramIndex])) {
                 $paramName = $baseParamNames[$paramIndex];
+            } elseif ($stubDoc !== null && ! isset($baseParamObjects[$paramName])) {
+                if (isset($stubNameToIndex[$paramName], $baseParamNames[$stubNameToIndex[$paramName]])) {
+                    $paramName = $baseParamNames[$stubNameToIndex[$paramName]];
+                } elseif (isset($baseParamNames[$paramIndex])) {
+                    $paramName = $baseParamNames[$paramIndex];
+                }
             }
             $paramIndex++;
 
@@ -1758,7 +1767,12 @@ final class DocblockParser
             $isOriginal = ($hierRef === $ref);
             $declaringClass = $hierDeclaringClass->getName();
             $methodName = $hierRef->getName();
-            $stubDoc = StubManager::getMethodDoc($declaringClass, $methodName);
+            $stubDoc = ($isOriginal && $targetClassName !== null && $targetClassName !== $declaringClass)
+                ? (StubManager::getMethodDoc($targetClassName, $methodName) ?? StubManager::getMethodDoc($declaringClass, $methodName))
+                : StubManager::getMethodDoc($declaringClass, $methodName);
+            $stubOwnerClass = ($isOriginal && $targetClassName !== null && StubManager::hasMethodStub($targetClassName, $methodName))
+                ? $targetClassName
+                : $declaringClass;
 
             $fileName = $hierRef->getFileName();
             if ($stubDoc === null && ! $isOriginal && FileFilter::isFileExcluded($fileName !== false ? $fileName : null)) {
@@ -1778,6 +1792,12 @@ final class DocblockParser
                         $isConstructor
                     );
                     $sensitiveParams[$targetName ?? $p->getName()] = true;
+                }
+            }
+
+            if ($stubDoc !== null) {
+                foreach (StubManager::getMethodParamNames($stubOwnerClass, $methodName) as $idx => $sParamName) {
+                    $hierNameToIndex[$sParamName] ??= $idx;
                 }
             }
 
@@ -1837,6 +1857,10 @@ final class DocblockParser
                 );
 
                 if ($targetParamName === null && $paramName === '' && isset($baseParamNames[$paramIndex])) {
+                    $targetParamName = $baseParamNames[$paramIndex];
+                }
+
+                if ($targetParamName === null && $stubDoc !== null && isset($baseParamNames[$paramIndex])) {
                     $targetParamName = $baseParamNames[$paramIndex];
                 }
                 $paramIndex++;

@@ -21,14 +21,15 @@ final class PropertyHookInjector
         }
 
         $propertyName = $node->props[0]->name->toString();
+        $isPrivate = $node->isPrivate();
 
         foreach ($node->hooks as $hook) {
             $hookName = strtolower($hook->name->toString());
 
             if ($hookName === 'get') {
-                self::processGetHook($hook, $propertyName);
+                self::processGetHook($hook, $propertyName, $isPrivate);
             } elseif ($hookName === 'set') {
-                self::processSetHook($hook, $propertyName);
+                self::processSetHook($hook, $propertyName, $isPrivate);
             }
         }
     }
@@ -47,7 +48,7 @@ final class PropertyHookInjector
         return Config::isRespectIgnoreTagsEnabled() && (str_contains($doc->getText(), '@typephp-ignore') || str_contains($doc->getText(), '@typephp-disable'));
     }
 
-    private static function processGetHook(Node\PropertyHook $hook, string $propertyName): void
+    private static function processGetHook(Node\PropertyHook $hook, string $propertyName, bool $isPrivate = false): void
     {
         if ($hook->body instanceof Node\Expr) {
             if ($hook->byRef) {
@@ -56,10 +57,10 @@ final class PropertyHookInjector
                 return;
             }
 
-            $checkCall = NodeBuilder::createPropertyCheckCall($hook->body, new Node\Expr\Variable('this'), $propertyName);
+            $checkCall = NodeBuilder::createPropertyCheckCall($hook->body, new Node\Expr\Variable('this'), $propertyName, $isPrivate ? new Node\Scalar\MagicConst\Class_() : null);
             $hook->body = NodeBuilder::createTernaryThrowExpr($checkCall);
         } elseif (\is_array($hook->body)) {
-            $hook->body = self::wrapHookReturnStatements($hook->body, $propertyName, $hook->byRef);
+            $hook->body = self::wrapHookReturnStatements($hook->body, $propertyName, $hook->byRef, $isPrivate);
         }
     }
 
@@ -78,10 +79,10 @@ final class PropertyHookInjector
         );
     }
 
-    private static function processSetHook(Node\PropertyHook $hook, string $propertyName): void
+    private static function processSetHook(Node\PropertyHook $hook, string $propertyName, bool $isPrivate = false): void
     {
         $paramName = self::extractSetParamName($hook);
-        $checkCall = NodeBuilder::createPropertyCheckCall(new Node\Expr\Variable($paramName), new Node\Expr\Variable('this'), $propertyName);
+        $checkCall = NodeBuilder::createPropertyCheckCall(new Node\Expr\Variable($paramName), new Node\Expr\Variable('this'), $propertyName, $isPrivate ? new Node\Scalar\MagicConst\Class_() : null);
 
         if (\is_array($hook->body)) {
             $paramCheckStmt = new Node\Stmt\Expression(
@@ -138,13 +139,14 @@ final class PropertyHookInjector
      *
      * @return array<Node\Stmt>
      */
-    private static function wrapHookReturnStatements(array $stmts, string $propertyName, bool $byRef = false): array
+    private static function wrapHookReturnStatements(array $stmts, string $propertyName, bool $byRef = false, bool $isPrivate = false): array
     {
         $traverser = new NodeTraverser();
-        $traverser->addVisitor(new class ($propertyName, $byRef) extends NodeVisitorAbstract {
+        $traverser->addVisitor(new class ($propertyName, $byRef, $isPrivate) extends NodeVisitorAbstract {
             public function __construct(
                 private string $propertyName,
-                private bool $byRef
+                private bool $byRef,
+                private bool $isPrivate
             ) {
             }
 
@@ -168,7 +170,7 @@ final class PropertyHookInjector
                             ]
                         );
                     } else {
-                        $checkCall = NodeBuilder::createPropertyCheckCall($node->expr, new Node\Expr\Variable('this'), $this->propertyName);
+                        $checkCall = NodeBuilder::createPropertyCheckCall($node->expr, new Node\Expr\Variable('this'), $this->propertyName, $this->isPrivate ? new Node\Scalar\MagicConst\Class_() : null);
                         $node->expr = NodeBuilder::createTernaryThrowExpr($checkCall);
                     }
                 }

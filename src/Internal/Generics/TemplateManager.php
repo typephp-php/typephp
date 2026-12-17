@@ -516,6 +516,55 @@ final class TemplateManager
     private static array $pendingInstantiations = [];
 
     /**
+     * Fast boolean flag indicating whether any pending call-site @template-bind entries are active.
+     */
+    public static bool $hasPendingTemplateBinds = false;
+
+    /**
+     * Stack storing pending explicit call-site @template-bind specifications.
+     *
+     * @var list<array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target: ?string, consumed: bool}>
+     */
+    private static array $pendingTemplateBinds = [];
+
+    /**
+     * Memoized generic argument projections from a subtype onto an ancestor class/interface:
+     * [$subClass][$targetAncestor] => list<TypeNode>|false (expressed in $subClass's template names).
+     *
+     * @var array<string, array<string, list<TypeNode>|false>>
+     */
+    private static array $genericProjectionCache = [];
+
+    /**
+     * Tracks template names explicitly locked via @template-bind in the active top call frame,
+     * preventing implicit widening in ParamChecker::tryWidenTemplate().
+     *
+     * @var array<string, array<string, true>>
+     */
+    public static array $topCallLockedTemplates = [];
+
+    /**
+     * Stack of locked template maps parallel to $callStackBindings for recursive calls.
+     *
+     * @var array<string, list<array<string, true>>>
+     */
+    private static array $callStackLockedTemplates = [];
+
+    /**
+     * Memoized parsed and caller-resolved `@template-bind` argument lists.
+     *
+     * @var array<string, array<string, array<string, array<string, list<?TypeNode>>>>>
+     */
+    private static array $parsedTemplateBindArgsCache = [];
+
+    /**
+     * Tracks template names per instance bound via explicit type annotations (not coarse value inference).
+     *
+     * @var WeakMap<object, array<string, true>>|null
+     */
+    private static ?WeakMap $explicitBoundTemplates = null;
+
+    /**
      * Stack tracking in-progress variance checks to prevent infinite recursion on self-referential/F-bound cycles.
      *
      * @var array<string, bool>
@@ -884,6 +933,13 @@ final class TemplateManager
         self::$fallbackBoundTemplates = null;
         self::$fallbackBoundClasses = [];
         self::$expandedKeyOrValueOfCache = null;
+        self::$hasPendingTemplateBinds = false;
+        self::$pendingTemplateBinds = [];
+        self::$topCallLockedTemplates = [];
+        self::$callStackLockedTemplates = [];
+        self::$parsedTemplateBindArgsCache = [];
+        self::$explicitBoundTemplates = null;
+        self::$genericProjectionCache = [];
     }
 
     public static function pushPendingCloneSource(object $original): void
@@ -931,6 +987,10 @@ final class TemplateManager
 
         if ($bindings === []) {
             unset(self::$instanceTemplateBindings[$instance]);
+
+            if (self::$explicitBoundTemplates !== null) {
+                unset(self::$explicitBoundTemplates[$instance]);
+            }
         } else {
             self::$instanceTemplateBindings[$instance] = $bindings;
         }
@@ -951,6 +1011,7 @@ final class TemplateManager
         $map[$templateName] = true;
         self::$fallbackBoundTemplates[$instance] = $map;
         self::$fallbackBoundClasses[$instance::class] = true;
+        self::clearExplicitBound($instance, $templateName);
     }
 
     public static function clearFallbackBound(object $instance, string $templateName): void
@@ -967,6 +1028,261 @@ final class TemplateManager
             } else {
                 self::$fallbackBoundTemplates[$instance] = $map;
             }
+        }
+    }
+
+    public static function markExplicitBound(object $instance, string $templateName): void
+    {
+        self::$explicitBoundTemplates ??= new WeakMap();
+        $map = self::$explicitBoundTemplates[$instance] ?? [];
+        $map[$templateName] = true;
+        self::$explicitBoundTemplates[$instance] = $map;
+    }
+
+    public static function clearExplicitBound(object $instance, string $templateName): void
+    {
+        if (self::$explicitBoundTemplates !== null && isset(self::$explicitBoundTemplates[$instance][$templateName])) {
+            $map = self::$explicitBoundTemplates[$instance];
+            unset($map[$templateName]);
+            if ($map === []) {
+                unset(self::$explicitBoundTemplates[$instance]);
+            } else {
+                self::$explicitBoundTemplates[$instance] = $map;
+            }
+        }
+    }
+
+    public static function isExplicitlyBound(object $instance, string $templateName): bool
+    {
+        return self::$explicitBoundTemplates !== null
+            && isset(self::$explicitBoundTemplates[$instance][$templateName]);
+    }
+
+    public static function pushPendingTemplateBind(
+        string $typeArgsString,
+        string $file = '',
+        string $namespace = '',
+        ?string $caller = null,
+        ?object $callerThis = null,
+        ?string $target = null
+    ): void {
+        self::$pendingTemplateBinds[] = [
+            'typeArgsString' => $typeArgsString,
+            'file' => $file,
+            'namespace' => $namespace,
+            'caller' => $caller,
+            'callerThis' => $callerThis,
+            'target' => $target !== null && $target !== '' ? ltrim($target, '\\') : null,
+            'consumed' => false,
+        ];
+        self::$hasPendingTemplateBinds = true;
+    }
+
+    public static function popPendingTemplateBind(): void
+    {
+        array_pop(self::$pendingTemplateBinds);
+        self::$hasPendingTemplateBinds = (self::$pendingTemplateBinds !== []);
+    }
+
+    /**
+     * Pops the top pending bind and returns it if it was never consumed by an instrumented callee.
+     *
+     * @return array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target: ?string}|null
+     */
+    public static function popPendingTemplateBindAndReturnIfUnconsumed(): ?array
+    {
+        $popped = array_pop(self::$pendingTemplateBinds);
+        self::$hasPendingTemplateBinds = (self::$pendingTemplateBinds !== []);
+
+        if ($popped === null || $popped['consumed']) {
+            return null;
+        }
+
+        return [
+            'typeArgsString' => $popped['typeArgsString'],
+            'file' => $popped['file'],
+            'namespace' => $popped['namespace'],
+            'caller' => $popped['caller'],
+            'callerThis' => $popped['callerThis'],
+            'target' => $popped['target'],
+        ];
+    }
+
+    /**
+     * Consumes the top pending call-site `@template-bind` entry only if it matches the entering callee.
+     * Prevents inner calls (e.g. constructors inside a preloaded factory) from stealing an outer bind.
+     *
+     * @return array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target: ?string}|null
+     */
+    public static function consumePendingTemplateBindForTarget(string $effectiveFunction, string $rawFunction = ''): ?array
+    {
+        if (! self::$hasPendingTemplateBinds) {
+            return null;
+        }
+
+        $lastIdx = \count(self::$pendingTemplateBinds) - 1;
+        if ($lastIdx < 0 || self::$pendingTemplateBinds[$lastIdx]['consumed']) {
+            return null;
+        }
+
+        $top = self::$pendingTemplateBinds[$lastIdx];
+        $target = $top['target'];
+
+        if ($target !== null) {
+            $eff = ltrim($effectiveFunction, '\\');
+            $raw = ltrim($rawFunction, '\\');
+            $matched = strcasecmp($eff, $target) === 0
+                || ($raw !== '' && strcasecmp($raw, $target) === 0);
+
+            if (! $matched && ! str_contains($target, '::') && ! \function_exists($target)) {
+                $slashPos = strrpos($target, '\\');
+                if ($slashPos !== false) {
+                    $globalFallback = substr($target, $slashPos + 1);
+                    $matched = strcasecmp($eff, $globalFallback) === 0
+                        || ($raw !== '' && strcasecmp($raw, $globalFallback) === 0);
+                }
+            }
+
+            if (
+                ! $matched
+                && str_contains($target, '::')
+                && (str_ends_with($eff, '::__call') || str_ends_with($eff, '::__callStatic'))
+            ) {
+                $targetClass = explode('::', $target, 2)[0];
+                $effClass = explode('::', $eff, 2)[0];
+                $matched = strcasecmp($targetClass, $effClass) === 0;
+            }
+
+            if (! $matched) {
+                return null;
+            }
+        }
+
+        self::$pendingTemplateBinds[$lastIdx]['consumed'] = true;
+
+        return [
+            'typeArgsString' => $top['typeArgsString'],
+            'file' => $top['file'],
+            'namespace' => $top['namespace'],
+            'caller' => $top['caller'],
+            'callerThis' => $top['callerThis'],
+            'target' => $top['target'],
+        ];
+    }
+
+    public static function lockCallTemplate(string $function, string $templateName): void
+    {
+        self::$topCallLockedTemplates[$function][$templateName] = true;
+    }
+
+    public static function isCallTemplateLocked(string $function, string $templateName): bool
+    {
+        return isset(self::$topCallLockedTemplates[$function][$templateName]);
+    }
+
+    /**
+     * Parses and resolves a call-site `@template-bind <...>` argument list in the caller's context.
+     * Wildcard `*` entries are returned as `null`.
+     *
+     * @param array{typeArgsString: string, file: string, namespace: string, caller: ?string, callerThis: ?object, target?: ?string} $pending
+     *
+     * @return list<?TypeNode>
+     */
+    public static function resolvePendingTemplateBindArgs(array $pending): array
+    {
+        $raw = $pending['typeArgsString'];
+        $file = $pending['file'];
+        $ns = $pending['namespace'];
+        $caller = $pending['caller'] ?? '';
+        $callerThis = $pending['callerThis'];
+
+        $isDynamic = str_contains($raw, 'static') || str_contains($raw, '$this');
+        $callerHasTemplates = false;
+
+        if ($caller !== '' && ! DocblockParser::isClosureKey($caller)) {
+            $callerContract = DocblockParser::parse($caller);
+            $callerHasTemplates = ($callerContract['allTemplates'] ?? []) !== [];
+        }
+
+        if (! $isDynamic && ! $callerHasTemplates && isset(self::$parsedTemplateBindArgsCache[$file][$ns][$caller][$raw])) {
+            return self::$parsedTemplateBindArgsCache[$file][$ns][$caller][$raw];
+        }
+
+        try {
+            $rawArgs = DocblockExtractor::parseTemplateBindArgs($raw);
+            if ($rawArgs === []) {
+                return [];
+            }
+
+            $callerAliases = [];
+            $callerTemplates = [];
+            $callerBound = [];
+            $resolveContext = null;
+
+            if ($caller !== '' && ! DocblockParser::isClosureKey($caller)) {
+                $callerContract = DocblockParser::parse($caller);
+                $callerAliases = $callerContract['aliases'] ?? [];
+                $callerTemplates = $callerContract['allTemplates'] ?? [];
+                if ($callerTemplates !== []) {
+                    $callerBound = self::getBoundTemplates($caller, $callerThis, $callerTemplates);
+                }
+                $resolveContext = $caller;
+            } elseif ($callerThis !== null) {
+                $callerAliases = DocblockParser::parseClassAliases($callerThis::class);
+                $callerTemplates = DocblockParser::parseClassTemplates($callerThis::class);
+                if ($callerTemplates !== []) {
+                    $callerBound = self::getInstanceBindingsFast($callerThis);
+                }
+                $resolveContext = $callerThis::class;
+            }
+
+            $resolvedArgs = [];
+            foreach ($rawArgs as $argNode) {
+                if ($argNode === null) {
+                    $resolvedArgs[] = null;
+
+                    continue;
+                }
+
+                if ($callerAliases !== []) {
+                    $argNode = DocblockParser::substituteAliases($argNode, $callerAliases);
+                }
+
+                if ($callerBound !== [] || $callerTemplates !== []) {
+                    $argNode = TemplateSubstitutor::substitute($argNode, $callerBound, $callerTemplates);
+                }
+
+                if ($resolveContext !== null) {
+                    $argNode = SpecialTypeResolver::resolve($argNode, $resolveContext, $callerThis);
+                }
+
+                if ($file !== '') {
+                    $argNode = SpecialTypeResolver::resolveForFile($argNode, $file, $ns !== '' ? $ns : null);
+                }
+
+                if (
+                    $argNode instanceof GenericTypeNode
+                    && \in_array(strtolower((string) $argNode->type), ['key-of', 'value-of'], true)
+                ) {
+                    $argNode = self::expandKeyOrValueOf($argNode) ?? $argNode;
+                }
+
+                if ($argNode instanceof BoundedAliasTypeNode) {
+                    $argNode = $argNode->evaluateConstraints();
+                }
+
+                $resolvedArgs[] = $argNode;
+            }
+
+            if (! $isDynamic && ! $callerHasTemplates) {
+                self::$parsedTemplateBindArgsCache[$file][$ns][$caller][$raw] = $resolvedArgs;
+            }
+
+            return $resolvedArgs;
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return [];
         }
     }
 
@@ -1169,10 +1485,12 @@ final class TemplateManager
         if (isset(self::$topCallFrame[$function])) {
             self::$callStackBindings[$function][] = self::$topCallFrame[$function];
             self::$callStackThis[$function][] = self::$topCallThis[$function] ?? null;
+            self::$callStackLockedTemplates[$function][] = self::$topCallLockedTemplates[$function] ?? [];
         }
 
         self::$topCallFrame[$function] = [$templateName => $type];
         self::$topCallThis[$function] = $thisObj;
+        unset(self::$topCallLockedTemplates[$function]);
         self::$activeCallOrder[] = $function;
     }
 
@@ -1434,6 +1752,18 @@ final class TemplateManager
                     self::$fallbackBoundTemplates[$target] = $copiedFallbacks;
                 }
             }
+
+            if (self::$explicitBoundTemplates !== null && isset(self::$explicitBoundTemplates[$source])) {
+                $copiedExplicit = [];
+                foreach (self::$explicitBoundTemplates[$source] as $tName => $_) {
+                    if (isset($bindings[$tName]) && $bindings[$tName] === ($sourceBindings[$tName] ?? null)) {
+                        $copiedExplicit[$tName] = true;
+                    }
+                }
+                if ($copiedExplicit !== []) {
+                    self::$explicitBoundTemplates[$target] = $copiedExplicit;
+                }
+            }
         }
 
         if (self::isGeneratorInferred($source)) {
@@ -1449,10 +1779,12 @@ final class TemplateManager
         if (isset(self::$topCallFrame[$function])) {
             self::$callStackBindings[$function][] = self::$topCallFrame[$function];
             self::$callStackThis[$function][] = self::$topCallThis[$function] ?? null;
+            self::$callStackLockedTemplates[$function][] = self::$topCallLockedTemplates[$function] ?? [];
         }
 
         self::$topCallFrame[$function] = [];
         self::$topCallThis[$function] = $thisObj;
+        unset(self::$topCallLockedTemplates[$function]);
         self::$activeCallOrder[] = $function;
     }
 
@@ -1464,13 +1796,19 @@ final class TemplateManager
         if (isset(self::$callStackBindings[$function])) {
             $prev = array_pop(self::$callStackBindings[$function]);
             $prevThis = array_pop(self::$callStackThis[$function]);
+            $prevLocked = array_pop(self::$callStackLockedTemplates[$function]) ?? [];
             if (self::$callStackBindings[$function] === []) {
-                unset(self::$callStackBindings[$function], self::$callStackThis[$function]);
+                unset(self::$callStackBindings[$function], self::$callStackThis[$function], self::$callStackLockedTemplates[$function]);
             }
             self::$topCallFrame[$function] = $prev ?? [];
             self::$topCallThis[$function] = $prevThis;
+            if ($prevLocked !== []) {
+                self::$topCallLockedTemplates[$function] = $prevLocked;
+            } else {
+                unset(self::$topCallLockedTemplates[$function]);
+            }
         } else {
-            unset(self::$topCallFrame[$function], self::$topCallThis[$function], self::$generatorInferredCallFrames[$function]);
+            unset(self::$topCallFrame[$function], self::$topCallThis[$function], self::$topCallLockedTemplates[$function], self::$generatorInferredCallFrames[$function]);
         }
 
         $count = \count(self::$activeCallOrder);
@@ -2062,6 +2400,9 @@ final class TemplateManager
         ) {
             self::$instanceTemplateBindings ??= new WeakMap();
             self::$instanceTemplateBindings[$instance] = $plan['staticBindings'];
+            foreach ($plan['staticBindings'] as $sbName => $_) {
+                self::markExplicitBound($instance, $sbName);
+            }
             self::invalidateInstanceCaches($instance);
             self::ensurePropagatedFast($instance, $plan['staticBindings']);
 
@@ -3254,6 +3595,7 @@ final class TemplateManager
                     self::$instanceTemplateBindings[$instance] = $bindings;
                     self::invalidateInstanceCaches($instance);
                     self::clearFallbackBound($instance, $templateName);
+                    self::markExplicitBound($instance, $templateName);
                 }
             } else {
                 if (($forceBind && ! $refineOnly) || ($isReturnContext && self::isGeneratorInferred($instance))) {
@@ -3265,6 +3607,9 @@ final class TemplateManager
                     self::$instanceTemplateBindings[$instance] = $bindings;
                     self::invalidateInstanceCaches($instance);
                     self::clearFallbackBound($instance, $templateName);
+                    if (! $isWildcardOrMixed) {
+                        self::markExplicitBound($instance, $templateName);
+                    }
 
                     if ($isReturnContext && self::isGeneratorInferred($instance)) {
                         self::propagateGeneratorRefinementToProperties($instance, $templateName, $expectedTypeNode);
@@ -3300,6 +3645,9 @@ final class TemplateManager
                         self::$instanceTemplateBindings[$instance] = $bindings;
                         self::invalidateInstanceCaches($instance);
                         self::clearFallbackBound($instance, $templateName);
+                        if (! $isWildcardOrMixed) {
+                            self::markExplicitBound($instance, $templateName);
+                        }
 
                         return null;
                     }
@@ -3320,6 +3668,9 @@ final class TemplateManager
                         self::$instanceTemplateBindings[$instance] = $bindings;
                         self::invalidateInstanceCaches($instance);
                         self::clearFallbackBound($instance, $templateName);
+                        if (! $isWildcardOrMixed) {
+                            self::markExplicitBound($instance, $templateName);
+                        }
 
                         return null;
                     }
@@ -3338,6 +3689,27 @@ final class TemplateManager
                     self::$instanceTemplateBindings[$instance] = $bindings;
                     self::invalidateInstanceCaches($instance);
                     self::clearFallbackBound($instance, $templateName);
+                    self::markExplicitBound($instance, $templateName);
+
+                    return null;
+                }
+
+                if (
+                    $isReturnContext
+                    && $existingTypeNode instanceof IdentifierTypeNode
+                    && ! self::isExplicitlyBound($instance, $templateName)
+                    && \in_array($existingTypeNode->name, ['int', 'string', 'float', 'bool'], true)
+                    && self::checkVariance($expectedTypeNode, $existingTypeNode, GenericTypeNode::VARIANCE_COVARIANT)
+                    && self::verifyShallowCollectionRefinement($instance, $templateName, $existingTypeNode->name, $expectedTypeNode, $existingBindings, true)
+                ) {
+                    $bindings = self::$instanceTemplateBindings[$instance] ?? [];
+                    $bindings[$templateName] = $expectedTypeNode;
+                    self::syncMappedTemplateBindings($instance, $bindings, $templateName, $expectedTypeNode, false, true);
+                    self::$instanceTemplateBindings ??= new WeakMap();
+                    self::$instanceTemplateBindings[$instance] = $bindings;
+                    self::invalidateInstanceCaches($instance);
+                    self::clearFallbackBound($instance, $templateName);
+                    self::markExplicitBound($instance, $templateName);
 
                     return null;
                 }
@@ -3370,6 +3742,7 @@ final class TemplateManager
                 self::markFallbackBound($instance, $templateName);
             } else {
                 self::clearFallbackBound($instance, $templateName);
+                self::markExplicitBound($instance, $templateName);
             }
 
             self::syncMappedTemplateBindings(
@@ -3575,6 +3948,11 @@ final class TemplateManager
                 foreach ($inheritedFallbackKeys as $fbName => $_) {
                     self::markFallbackBound($instance, $fbName);
                 }
+                foreach ($cachedBindings as $k => $_) {
+                    if (! isset($inheritedFallbackKeys[$k])) {
+                        self::markExplicitBound($instance, $k);
+                    }
+                }
             }
 
             self::$inheritedResolvedForInstance ??= new WeakMap();
@@ -3620,6 +3998,11 @@ final class TemplateManager
             self::invalidateInstanceCaches($instance);
             foreach ($newFallbackKeys as $fbName => $_) {
                 self::markFallbackBound($instance, $fbName);
+            }
+            foreach ($specializedBindings as $k => $_) {
+                if (! isset($newFallbackKeys[$k]) && ! isset($existing[$k])) {
+                    self::markExplicitBound($instance, $k);
+                }
             }
         }
 
@@ -4998,6 +5381,14 @@ final class TemplateManager
             return false;
         }
 
+        $existingArgs = $existing->genericTypes;
+        if (strcasecmp($existingClassName, $normalizedExpectedClass) !== 0) {
+            $projected = self::projectGenericArgsToAncestor($existingClassName, $existingArgs, $normalizedExpectedClass);
+            if ($projected !== null) {
+                $existingArgs = $projected;
+            }
+        }
+
         $declaredVariances = self::declaredVarianceList($expectedClassName);
 
         foreach ($expected->genericTypes as $idx => $expectedInner) {
@@ -5009,7 +5400,7 @@ final class TemplateManager
                 }
             }
 
-            $existingInner = $existing->genericTypes[$idx] ?? new IdentifierTypeNode('mixed');
+            $existingInner = $existingArgs[$idx] ?? new IdentifierTypeNode('mixed');
             $useSiteVariance = $expected->variances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
             $declaredVariance = $declaredVariances[$idx] ?? GenericTypeNode::VARIANCE_INVARIANT;
 
@@ -5029,6 +5420,149 @@ final class TemplateManager
         }
 
         return true;
+    }
+
+    /**
+     * Projects generic type arguments of a subtype (e.g. HktBox<Dog>) onto an ancestor
+     * class or interface (e.g. Kind<BoxWitness, Dog>) via @extends/@implements/@use.
+     *
+     * @param array<TypeNode> $subArgs
+     *
+     * @return list<TypeNode>|null
+     */
+    private static function projectGenericArgsToAncestor(string $subClass, array $subArgs, string $targetAncestor): ?array
+    {
+        $subClass = ltrim($subClass, '\\');
+        $targetAncestor = ltrim($targetAncestor, '\\');
+
+        if (! isset(self::$genericProjectionCache[$subClass]) || ! \array_key_exists($targetAncestor, self::$genericProjectionCache[$subClass])) {
+            self::$genericProjectionCache[$subClass][$targetAncestor] = self::computeGenericProjection($subClass, $targetAncestor) ?? false;
+        }
+
+        $projectionPattern = self::$genericProjectionCache[$subClass][$targetAncestor];
+        if ($projectionPattern === false) {
+            return null;
+        }
+
+        $subDeclaredNames = self::getDeclaredClassTemplateNames($subClass);
+        [$subHierarchyTemplates] = self::hierarchyTemplatesForClass($subClass);
+        $subTemplateList = $subDeclaredNames !== []
+            ? array_values(array_intersect_key($subHierarchyTemplates, array_fill_keys($subDeclaredNames, true)))
+            : array_values($subHierarchyTemplates);
+
+        $normalizedSubArgs = self::normalizeGenericArguments($subArgs, $subTemplateList);
+        /** @var array<string, TypeNode> $subBindings */
+        $subBindings = [];
+        foreach ($subTemplateList as $idx => $tTag) {
+            if (isset($normalizedSubArgs[$idx])) {
+                $subBindings[$tTag->name] = $normalizedSubArgs[$idx];
+            }
+        }
+
+        $projected = [];
+        foreach ($projectionPattern as $patternArg) {
+            $projected[] = $subBindings !== []
+                ? TemplateSubstitutor::substitute($patternArg, $subBindings)
+                : $patternArg;
+        }
+
+        return $projected;
+    }
+
+    /**
+     * Walks @extends/@implements/@use upward from $subClass to $targetAncestor, returning
+     * the target's positional generic arguments expressed in $subClass's own template names.
+     *
+     * @return list<TypeNode>|null
+     */
+    private static function computeGenericProjection(string $subClass, string $targetAncestor): ?array
+    {
+        if (! ClassNameValidator::isValid($subClass) || ! ClassNameValidator::isValid($targetAncestor)) {
+            return null;
+        }
+
+        if (! self::isRealTypeSymbol($subClass) || ! self::isRealTypeSymbol($targetAncestor)) {
+            return null;
+        }
+
+        try {
+            /** @var class-string<object> $subClass */
+            /** @var list<array{0: class-string<object>, 1: array<string, TypeNode>}> $queue */
+            $queue = [[$subClass, []]];
+            /** @var array<string, true> $visited */
+            $visited = [strtolower($subClass) => true];
+            $qIdx = 0;
+
+            while (isset($queue[$qIdx])) {
+                [$currClass, $currBindings] = $queue[$qIdx++];
+                $refClass = self::$refClassCache[$currClass] ??= new \ReflectionClass($currClass);
+                $currAliases = DocblockParser::parseClassAliases($currClass);
+                $currDeclaredNames = self::getDeclaredClassTemplateNames($currClass);
+                /** @var array<string, true> $currIgnoredTemplates */
+                $currIgnoredTemplates = $currDeclaredNames !== [] ? array_fill_keys($currDeclaredNames, true) : [];
+                $docs = self::collectDocsForClassHierarchyMember($refClass);
+
+                foreach ($docs as $rawDoc) {
+                    $phpDocNode = DocblockExtractor::parseDocString($rawDoc);
+
+                    foreach (DocblockExtractor::getInheritedTags($phpDocNode) as $inheritedTag) {
+                        $genericNode = $inheritedTag->type;
+                        if (! ($genericNode instanceof GenericTypeNode)) {
+                            continue;
+                        }
+
+                        $parentFqcn = ltrim(SpecialTypeResolver::resolveFqcn((string) $genericNode->type, $refClass), '\\');
+                        if (! ClassNameValidator::isValid($parentFqcn) || ! self::isRealTypeSymbol($parentFqcn)) {
+                            continue;
+                        }
+
+                        if (strcasecmp($parentFqcn, $targetAncestor) !== 0 && ! is_a($parentFqcn, $targetAncestor, true) && ! trait_exists($parentFqcn)) {
+                            continue;
+                        }
+
+                        $parentDeclaredNames = self::getDeclaredClassTemplateNames($parentFqcn);
+                        [$parentHierarchyTemplates] = self::hierarchyTemplatesForClass($parentFqcn);
+                        $parentTemplateList = $parentDeclaredNames !== []
+                            ? array_values(array_intersect_key($parentHierarchyTemplates, array_fill_keys($parentDeclaredNames, true)))
+                            : array_values($parentHierarchyTemplates);
+
+                        $resolvedArgs = [];
+                        foreach ($genericNode->genericTypes as $gt) {
+                            $arg = $currAliases !== [] ? DocblockParser::substituteAliases($gt, $currAliases) : $gt;
+                            $arg = SpecialTypeResolver::resolve($arg, $refClass, null, $currIgnoredTemplates);
+                            if ($currBindings !== []) {
+                                $arg = TemplateSubstitutor::substitute($arg, $currBindings);
+                            }
+                            $resolvedArgs[] = $arg;
+                        }
+
+                        $normalizedArgs = array_values(self::normalizeGenericArguments($resolvedArgs, $parentTemplateList));
+
+                        if (strcasecmp($parentFqcn, $targetAncestor) === 0) {
+                            return $normalizedArgs;
+                        }
+
+                        $lowerParent = strtolower($parentFqcn);
+                        if (! isset($visited[$lowerParent])) {
+                            $visited[$lowerParent] = true;
+                            /** @var array<string, TypeNode> $nextBindings */
+                            $nextBindings = [];
+                            foreach ($parentTemplateList as $idx => $pTag) {
+                                if (isset($normalizedArgs[$idx])) {
+                                    $nextBindings[$pTag->name] = $normalizedArgs[$idx];
+                                }
+                            }
+                            /** @var class-string<object> $parentFqcn */
+                            $queue[] = [$parentFqcn, $nextBindings];
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+        }
+
+        return null;
     }
 
     private static function checkDependentCollectionVariance(
@@ -5199,7 +5733,7 @@ final class TemplateManager
 
     private static function isSpecializedCollectionType(TypeNode $node): bool
     {
-        if ($node instanceof ArrayTypeNode) {
+        if ($node instanceof ArrayTypeNode || $node instanceof ArrayShapeNode) {
             return true;
         }
 
@@ -5221,9 +5755,13 @@ final class TemplateManager
         string $templateName,
         string $existingShallowName,
         TypeNode $expectedTypeNode,
-        array $existingBindings
+        array $existingBindings,
+        bool $isReturnContext = false
     ): bool {
         if ($existingShallowName === 'array') {
+            if ($expectedTypeNode instanceof ArrayShapeNode && $expectedTypeNode->kind === ArrayShapeNode::KIND_LIST) {
+                return false;
+            }
             $expectedBase = $expectedTypeNode instanceof GenericTypeNode
                 ? strtolower((string) $expectedTypeNode->type)
                 : '';
@@ -5234,8 +5772,9 @@ final class TemplateManager
         }
 
         $expectedKey = (string) $expectedTypeNode;
+        $cacheExpectedKey = ($isReturnContext ? 'ret:' : '') . $expectedKey;
         self::$verifiedShallowRefinements ??= new WeakMap();
-        $cached = self::$verifiedShallowRefinements[$instance][$templateName][$expectedKey] ?? null;
+        $cached = self::$verifiedShallowRefinements[$instance][$templateName][$cacheExpectedKey] ?? null;
         if ($cached !== null) {
             return $cached;
         }
@@ -5296,7 +5835,7 @@ final class TemplateManager
             } catch (\Throwable) {
                 /** @var array<string, array<string, bool>> $instMap */
                 $instMap = self::$verifiedShallowRefinements[$instance] ?? [];
-                $instMap[$templateName][$expectedKey] = false;
+                $instMap[$templateName][$cacheExpectedKey] = false;
                 self::$verifiedShallowRefinements[$instance] = $instMap;
 
                 return false;
@@ -5304,12 +5843,12 @@ final class TemplateManager
 
             $checkedAny = true;
             $substitutedType = TemplateSubstitutor::substitute($entry['type'], $testBindings, $classTemplates);
-            $err = $registry->validate($val, $substitutedType, '');
+            $err = $registry->validate($val, $substitutedType, $isReturnContext ? 'Return value' : '');
 
             if ($err !== null) {
                 /** @var array<string, array<string, bool>> $instMap */
                 $instMap = self::$verifiedShallowRefinements[$instance] ?? [];
-                $instMap[$templateName][$expectedKey] = false;
+                $instMap[$templateName][$cacheExpectedKey] = false;
                 self::$verifiedShallowRefinements[$instance] = $instMap;
 
                 return false;
@@ -5322,7 +5861,7 @@ final class TemplateManager
 
         /** @var array<string, array<string, bool>> $instMap */
         $instMap = self::$verifiedShallowRefinements[$instance] ?? [];
-        $instMap[$templateName][$expectedKey] = true;
+        $instMap[$templateName][$cacheExpectedKey] = true;
         self::$verifiedShallowRefinements[$instance] = $instMap;
 
         return true;

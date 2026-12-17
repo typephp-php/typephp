@@ -66,6 +66,13 @@ final class PathMatcher
     private static array $mayIncludeCache = [];
 
     /**
+     * Externally registered library paths treated as internal (e.g. .tphp transpiler/autoloader).
+     *
+     * @var list<array{path: string, isDir: bool}>
+     */
+    private static array $registeredInternalPaths = [];
+
+    /**
      * Resets compiled pattern, prefix, directory, and canonical path caches.
      */
     public static function reset(): void
@@ -79,6 +86,41 @@ final class PathMatcher
         self::$cachedLibSrcDir = null;
         self::$cachedLibBinPath = null;
         CacheManager::reset();
+    }
+
+    /**
+     * Registers a directory or file path as library-internal.
+     */
+    public static function registerInternalPath(string $path): void
+    {
+        if ($path === '') {
+            return;
+        }
+
+        $real = realpath($path);
+        $target = $real !== false ? $real : $path;
+        $canon = strtolower(self::canonicalizePath(self::normalizePath($target)));
+        $isDir = is_dir($target);
+
+        if ($isDir) {
+            $canon = rtrim($canon, '/') . '/';
+        }
+
+        foreach (self::$registeredInternalPaths as $existing) {
+            if ($existing['path'] === $canon && $existing['isDir'] === $isDir) {
+                return;
+            }
+        }
+
+        self::$registeredInternalPaths[] = ['path' => $canon, 'isDir' => $isDir];
+    }
+
+    /**
+     * Clears all externally registered internal library paths.
+     */
+    public static function clearInternalPaths(): void
+    {
+        self::$registeredInternalPaths = [];
     }
 
     /**
@@ -231,6 +273,16 @@ final class PathMatcher
         $canon = self::canonicalizePath($normalizedPath);
         $lowerCanon = strtolower($canon);
         $lowerLibSrcDir = strtolower($libSrcDir);
+
+        foreach (self::$registeredInternalPaths as $entry) {
+            if ($entry['isDir']) {
+                if (str_starts_with($lowerCanon, $entry['path']) || ($lowerCanon . '/') === $entry['path']) {
+                    return true;
+                }
+            } elseif ($lowerCanon === $entry['path']) {
+                return true;
+            }
+        }
 
         if (
             (self::$cachedLibBinPath !== null && self::$cachedLibBinPath !== '' && $lowerCanon === self::$cachedLibBinPath)
@@ -404,22 +456,80 @@ final class PathMatcher
         $isAbsolute = str_starts_with($glob, '/') || (bool) preg_match('#^[a-zA-Z]:/#', $glob);
 
         if ($isAbsolute) {
-            $regex = preg_quote($glob, '#');
-            $regex = str_replace(['\*\*', '\*'], ['.*', '[^/]*'], $regex);
-            $pattern = '^' . $regex . '$';
+            $canonGlob = self::canonicalizePath($glob);
+            $regex = self::escapeGlobBody($canonGlob);
+            $realGlob = self::resolveRealAbsoluteGlob($canonGlob);
+
+            if ($realGlob !== null && strtolower($realGlob) !== strtolower($canonGlob)) {
+                $realRegex = self::escapeGlobBody($realGlob);
+                $pattern = '^(?:' . $regex . '|' . $realRegex . ')$';
+            } else {
+                $pattern = '^' . $regex . '$';
+            }
         } elseif ($glob === '*' || $glob === '**') {
             $pattern = '.*$';
         } elseif (str_starts_with($glob, '**/')) {
-            $subRegex = preg_quote(substr($glob, 3), '#');
-            $subRegex = str_replace(['\*\*', '\*'], ['.*', '[^/]*'], $subRegex);
+            $subRegex = self::escapeGlobBody(substr($glob, 3));
             $pattern = '(^|.*\/)' . $subRegex . '$';
         } else {
-            $regex = preg_quote($glob, '#');
-            $regex = str_replace(['\*\*', '\*'], ['.*', '[^/]*'], $regex);
+            $regex = self::escapeGlobBody($glob);
             $pattern = '(^' . preg_quote($baseDir . '/', '#') . '|^)' . $regex . '$';
         }
 
         return '#' . $pattern . '#i';
+    }
+
+    private static function escapeGlobBody(string $glob): string
+    {
+        $escaped = preg_quote($glob, '#');
+
+        return str_replace(['\*\*', '\*'], ['.*', '[^/]*'], $escaped);
+    }
+
+    /**
+     * Resolves symlinks (e.g. macOS `/var` -> `/private/var`) and Windows 8.3 short names
+     * (`RUNNER~1` -> `runneradmin`) on the concrete filesystem prefix of an absolute glob
+     * so Zend Engine `realpath`-resolved include paths still match configured patterns.
+     */
+    private static function resolveRealAbsoluteGlob(string $canonGlob): ?string
+    {
+        if (str_contains($canonGlob, '*')) {
+            $starPos = (int) strpos($canonGlob, '*');
+            $beforeStar = substr($canonGlob, 0, $starPos);
+            $lastSlash = strrpos($beforeStar, '/');
+            if ($lastSlash === false || $lastSlash === 0) {
+                return null;
+            }
+
+            $staticPrefix = substr($beforeStar, 0, $lastSlash);
+        } else {
+            $staticPrefix = $canonGlob !== '/' ? rtrim($canonGlob, '/') : '/';
+        }
+
+        $probe = $staticPrefix;
+        while ($probe !== '' && $probe !== '/' && preg_match('#^[a-zA-Z]:/?$#', $probe) !== 1) {
+            $real = @realpath($probe);
+            if ($real !== false) {
+                $suffix = substr($canonGlob, \strlen($probe));
+                $normReal = self::canonicalizePath(self::normalizePath($real));
+
+                if ($normReal !== '/' && preg_match('#^[a-zA-Z]:/$#', $normReal) !== 1) {
+                    $normReal = rtrim($normReal, '/');
+                } elseif ($suffix !== '') {
+                    $normReal = rtrim($normReal, '/');
+                }
+
+                return $normReal . $suffix;
+            }
+
+            $parent = self::normalizePath(\dirname($probe));
+            if ($parent === $probe) {
+                break;
+            }
+            $probe = $parent;
+        }
+
+        return null;
     }
 
     /**

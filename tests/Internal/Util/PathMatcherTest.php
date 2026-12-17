@@ -357,6 +357,36 @@ describe('PathMatcher Unit Tests', function () {
             ;
         });
 
+        test('matches both symlinked/non-canonical and realpath-resolved absolute glob prefixes', function () {
+            $rawTemp = rtrim(str_replace('\\', '/', sys_get_temp_dir()), '/');
+            $realDir = $rawTemp . '/typephp_pm_real_' . uniqid('', true);
+            $linkDir = $rawTemp . '/typephp_pm_link_' . uniqid('', true);
+            mkdir($realDir . '/sub', 0777, true);
+
+            $linked = @symlink($realDir, $linkDir);
+            $configuredBase = $linked ? $linkDir : $rawTemp;
+            $resolvedSub = str_replace('\\', '/', (string) realpath($linked ? ($linkDir . '/sub') : ($realDir . '/sub')));
+
+            try {
+                $includes = [$configuredBase . '/**'];
+                $excludes = ['vendor/**'];
+
+                expect(PathMatcher::isPathIncluded($resolvedSub . '/Runner.php', $includes, $excludes))->toBeTrue()
+                    ->and(PathMatcher::isPathIncluded($configuredBase . '/sub/Runner.php', $includes, $excludes))->toBeTrue()
+                ;
+            } finally {
+                @rmdir($realDir . '/sub');
+                if ($linked) {
+                    if (DIRECTORY_SEPARATOR === '\\') {
+                        @rmdir($linkDir);
+                    } else {
+                        @unlink($linkDir);
+                    }
+                }
+                @rmdir($realDir);
+            }
+        });
+
         test('compiles wildcard * and ** globs', function () {
             $baseDir = '/var/www/project';
 

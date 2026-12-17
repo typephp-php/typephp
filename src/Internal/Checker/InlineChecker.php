@@ -324,7 +324,11 @@ final class InlineChecker
                 return $value;
             }
 
-            $context = ($varName === 'return') ? 'Return value' : "Variable \$$varName";
+            $context = match ($varName) {
+                'return' => 'Return value',
+                '@new' => 'Object instantiation',
+                default => "Variable \$$varName",
+            };
 
             $isObjectGeneric = false;
             if ($typeNode instanceof GenericTypeNode) {
@@ -875,13 +879,15 @@ final class InlineChecker
         mixed $mutatedRoot,
         mixed $objectOrClass,
         string $propName,
-        TypeValidatorRegistry $registry
+        TypeValidatorRegistry $registry,
+        ?string $scopeClass = null
     ): mixed {
         if (! Config::isInlineCallablesEnabled() || $value === null || (! \is_object($objectOrClass) && ! \is_string($objectOrClass))) {
             return $value;
         }
 
-        $className = \is_string($objectOrClass) ? $objectOrClass : $objectOrClass::class;
+        $runtimeClass = \is_string($objectOrClass) ? $objectOrClass : $objectOrClass::class;
+        $className = MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass);
 
         try {
             $rawTypeNode = DocblockParser::parseProperty($className, $propName);
@@ -1151,13 +1157,15 @@ final class InlineChecker
         string $propName,
         string $file,
         TypeValidatorRegistry $registry,
-        bool $wrapCallables = true
+        bool $wrapCallables = true,
+        ?string $scopeClass = null
     ): mixed {
         if (! \is_object($objectOrClass) && ! \is_string($objectOrClass)) {
             return $value;
         }
 
-        $className = \is_string($objectOrClass) ? $objectOrClass : $objectOrClass::class;
+        $runtimeClass = \is_string($objectOrClass) ? $objectOrClass : $objectOrClass::class;
+        $className = MemberAssignChecker::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass);
 
         if (isset(self::$nullPropertyCache[$className][$propName])) {
             return $value;
@@ -1169,7 +1177,11 @@ final class InlineChecker
 
         // 1. Enforce magic property access permissions only for non-physical dynamic properties
         $rawTypeNode = null;
-        if (! property_exists($className, $propName) && Config::isMagicPropertiesEnabled()) {
+        if (
+            ! property_exists($className, $propName)
+            && MemberAssignChecker::getReflectionProperty($className, $propName) === null
+            && Config::isMagicPropertiesEnabled()
+        ) {
             $magicContract = DocblockParser::parseMagicPropertyContract($className, $propName);
             if ($magicContract !== null) {
                 if (! Config::isMagicPropertyWritesEnabled()) {
@@ -1683,12 +1695,13 @@ final class InlineChecker
     {
         $boundTemplates = TemplateManager::getInstanceBindingsFast($object);
         $fallbackKeys = TemplateManager::getFallbackBoundTemplates($object);
+        $cachePropKey = ($propName !== '' && $className !== $object::class) ? ($className . '::$' . $propName) : $propName;
 
         if ($propName !== '') {
             self::$instancePropertyTypeCache ??= new \WeakMap();
             $entry = self::$instancePropertyTypeCache[$object] ?? null;
-            if ($entry !== null && $entry['bindings'] === $boundTemplates && $entry['fallbackKeys'] === $fallbackKeys && isset($entry['props'][$propName])) {
-                return [$entry['props'][$propName], $entry['fallbacks'][$propName] ?? [0, []]];
+            if ($entry !== null && $entry['bindings'] === $boundTemplates && $entry['fallbackKeys'] === $fallbackKeys && isset($entry['props'][$cachePropKey])) {
+                return [$entry['props'][$cachePropKey], $entry['fallbacks'][$cachePropKey] ?? [0, []]];
             }
         }
 
@@ -1739,7 +1752,7 @@ final class InlineChecker
 
             if ($sig !== null && isset(self::$substitutedPropertyTypeCache[$className][$propName][$sig])) {
                 [$resolvedType, $fallbackMeta] = self::$substitutedPropertyTypeCache[$className][$propName][$sig];
-                self::storeInstancePropertyCache($object, $boundTemplates, $fallbackKeys, $propName, $resolvedType, $fallbackMeta);
+                self::storeInstancePropertyCache($object, $boundTemplates, $fallbackKeys, $cachePropKey, $resolvedType, $fallbackMeta);
 
                 return [$resolvedType, $fallbackMeta];
             }
@@ -1772,7 +1785,7 @@ final class InlineChecker
         }
 
         if ($propName !== '') {
-            self::storeInstancePropertyCache($object, $boundTemplates, $fallbackKeys, $propName, $typeNode, $fallbackMeta);
+            self::storeInstancePropertyCache($object, $boundTemplates, $fallbackKeys, $cachePropKey, $typeNode, $fallbackMeta);
         }
 
         return [$typeNode, $fallbackMeta];

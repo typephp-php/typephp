@@ -97,6 +97,13 @@ final class MemberAssignChecker
     private static array $refPropertyCache = [];
 
     /**
+     * 3D cache mapping [$runtimeClass][$scopeClass][$propName] => effective property owner class.
+     *
+     * @var array<string, array<string, array<string, string>>>
+     */
+    private static array $scopedOwnerClassCache = [];
+
+    /**
      * Per-property raw contract cache:
      * [$className][$propName] => ?array{
      *     rawType: TypeNode,
@@ -216,6 +223,7 @@ final class MemberAssignChecker
         self::$innerElementContractCache = null;
         self::$arrayAccessPlanCache = [];
         self::$refPropertyCache = [];
+        self::$scopedOwnerClassCache = [];
         self::$propertyMutationPlanCache = [];
         self::$substitutedElementContractCache = [];
         self::$instanceContractCache = null;
@@ -357,13 +365,15 @@ final class MemberAssignChecker
         string $propName,
         array $chains,
         string $file,
-        ?TypeValidatorRegistry $registry = null
+        ?TypeValidatorRegistry $registry = null,
+        ?string $scopeClass = null
     ): ?ErrorMessage {
         if ($chains === [] || (! \is_object($objectOrClass) && ! \is_string($objectOrClass))) {
             return null;
         }
 
-        $className = \is_string($objectOrClass) ? $objectOrClass : $objectOrClass::class;
+        $runtimeClass = \is_string($objectOrClass) ? $objectOrClass : $objectOrClass::class;
+        $className = self::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass);
 
         if (isset(InlineChecker::$nullPropertyCache[$className][$propName]) || ! RuntimeTypeChecker::$inlinePropertiesEnabled) {
             return null;
@@ -411,7 +421,8 @@ final class MemberAssignChecker
             $objectOrClass,
             $propName,
             $file,
-            $registry ?? RuntimeTypeChecker::getRegistry()
+            $registry ?? RuntimeTypeChecker::getRegistry(),
+            scopeClass: $scopeClass
         );
 
         return $res instanceof ErrorMessage ? $res : null;
@@ -428,13 +439,16 @@ final class MemberAssignChecker
         array $chain,
         mixed $value,
         string $file,
-        ?TypeValidatorRegistry $registry = null
+        ?TypeValidatorRegistry $registry = null,
+        ?string $scopeClass = null
     ): mixed {
         if (! \is_object($objectOrClass) && ! \is_string($objectOrClass)) {
             return $value;
         }
 
-        $className = \is_string($objectOrClass) ? $objectOrClass : $objectOrClass::class;
+        $runtimeClass = \is_string($objectOrClass) ? $objectOrClass : $objectOrClass::class;
+        $className = self::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass);
+        $cachePropKey = ($className !== $runtimeClass) ? ($className . '::$' . $propName) : $propName;
 
         if (isset(InlineChecker::$nullPropertyCache[$className][$propName]) || ! RuntimeTypeChecker::$inlinePropertiesEnabled) {
             return $value;
@@ -456,7 +470,7 @@ final class MemberAssignChecker
             }
 
             if (! $propPlan['isMagicOrMissing'] && $propPlan['isNativeNonNullArray']) {
-                $outerContract = self::resolveElementContractFromPlan($objectOrClass, $className, $propName, $propPlan);
+                $outerContract = self::resolveElementContractFromPlan($objectOrClass, $className, $propName, $propPlan, cachePropKey: $cachePropKey);
                 if ($outerContract !== null && $outerContract['valueType'] !== null && (! $outerContract['isList'] || $chain[0][1] === null)) {
                     $outerValType = $outerContract['valueType'];
                     self::$innerElementContractCache ??= new WeakMap();
@@ -556,11 +570,11 @@ final class MemberAssignChecker
                     if (
                         $entry !== null
                         && $entry['rawBindings'] === $rawBindings
-                        && \array_key_exists($propName, $entry['contracts'])
+                        && \array_key_exists($cachePropKey, $entry['contracts'])
                     ) {
-                        $contract = $entry['contracts'][$propName];
+                        $contract = $entry['contracts'][$cachePropKey];
                     } else {
-                        $contract = self::resolveElementContractFromPlan($objectOrClass, $className, $propName, $propPlan);
+                        $contract = self::resolveElementContractFromPlan($objectOrClass, $className, $propName, $propPlan, cachePropKey: $cachePropKey);
                         $rawBindings = TemplateManager::$instanceTemplateBindings !== null
                             ? (TemplateManager::$instanceTemplateBindings[$objectOrClass] ?? null)
                             : null;
@@ -568,7 +582,7 @@ final class MemberAssignChecker
                 } elseif (isset(self::$substitutedElementContractCache[$className][$propName]) && \array_key_exists('', self::$substitutedElementContractCache[$className][$propName])) {
                     $contract = self::$substitutedElementContractCache[$className][$propName][''];
                 } else {
-                    $contract = self::resolveElementContractFromPlan($objectOrClass, $className, $propName, $propPlan);
+                    $contract = self::resolveElementContractFromPlan($objectOrClass, $className, $propName, $propPlan, cachePropKey: $cachePropKey);
                 }
 
                 if ($contract === null && $chain[0][1] !== null) {
@@ -593,7 +607,7 @@ final class MemberAssignChecker
                     self::$fastObjectContractCache ??= new WeakMap();
                     $fastEntry = self::$fastObjectContractCache[$objectOrClass] ?? [];
                     $packedKeyOp = $contract['isList'] ? self::OP_LIST : $contract['keyOp'];
-                    $fastEntry[$propName] = [$packedKeyOp, $contract['keyExtra'], $contract['valOp'], $contract['valExtra'], $contract['valueType']];
+                    $fastEntry[$cachePropKey] = [$packedKeyOp, $contract['keyExtra'], $contract['valOp'], $contract['valExtra'], $contract['valueType']];
                     self::$fastObjectContractCache[$objectOrClass] = $fastEntry;
                 }
 
@@ -680,7 +694,7 @@ final class MemberAssignChecker
             && \count($chain) === 1
             && $chain[0][0] === 'dim'
         ) {
-            $contract = self::resolveElementContract($objectOrClass, $className, $propName);
+            $contract = self::resolveElementContract($objectOrClass, $className, $propName, $cachePropKey);
             if ($contract !== null) {
                 $directErr = self::validatePropertyElementMutationWithContract(
                     $className,
@@ -717,7 +731,8 @@ final class MemberAssignChecker
             $propName,
             $file,
             $reg,
-            wrapCallables: false
+            wrapCallables: false,
+            scopeClass: $scopeClass
         );
 
         if ($res instanceof ErrorMessage) {
@@ -731,7 +746,8 @@ final class MemberAssignChecker
                 $copy,
                 $objectOrClass,
                 $propName,
-                $reg
+                $reg,
+                scopeClass: $scopeClass
             );
         }
 
@@ -870,19 +886,17 @@ final class MemberAssignChecker
         $classTemplates = DocblockParser::parseClassTemplates($className);
         $usesTemplates = $classTemplates !== [] && DocblockParser::typeReferencesTemplate($rawTypeNode, $classTemplates);
 
-        $isMagicOrMissing = ! property_exists($className, $propName);
+        $refProp = self::getReflectionProperty($className, $propName);
+        $isMagicOrMissing = ($refProp === null);
         $isNativeNonNullArray = false;
         $hasHooks = false;
-        if (! $isMagicOrMissing) {
-            $refProp = self::getReflectionProperty($className, $propName);
-            if ($refProp !== null && ! $refProp->isStatic()) {
-                $hasHooks = \PHP_VERSION_ID >= 80400 && $refProp->hasHooks();
-                if (! $hasHooks) {
-                    $refType = $refProp->getType();
-                    $isNativeNonNullArray = $refType instanceof ReflectionNamedType
-                        && $refType->getName() === 'array'
-                        && ! $refType->allowsNull();
-                }
+        if ($refProp !== null && ! $refProp->isStatic()) {
+            $hasHooks = \PHP_VERSION_ID >= 80400 && $refProp->hasHooks();
+            if (! $hasHooks) {
+                $refType = $refProp->getType();
+                $isNativeNonNullArray = $refType instanceof ReflectionNamedType
+                    && $refType->getName() === 'array'
+                    && ! $refType->allowsNull();
             }
         }
 
@@ -911,7 +925,7 @@ final class MemberAssignChecker
      *     valExtra: string|int|null
      * }
      */
-    private static function resolveElementContract(mixed $objectOrClass, string $className, string $propName): ?array
+    private static function resolveElementContract(mixed $objectOrClass, string $className, string $propName, string $cachePropKey = ''): ?array
     {
         $propPlan = (isset(self::$propertyMutationPlanCache[$className]) && \array_key_exists($propName, self::$propertyMutationPlanCache[$className]))
             ? self::$propertyMutationPlanCache[$className][$propName]
@@ -921,7 +935,7 @@ final class MemberAssignChecker
             return null;
         }
 
-        return self::resolveElementContractFromPlan($objectOrClass, $className, $propName, $propPlan);
+        return self::resolveElementContractFromPlan($objectOrClass, $className, $propName, $propPlan, cachePropKey: $cachePropKey);
     }
 
     /**
@@ -952,8 +966,10 @@ final class MemberAssignChecker
         string $className,
         string $propName,
         array $propPlan,
-        ?array $preFetchedBindings = null
+        ?array $preFetchedBindings = null,
+        string $cachePropKey = ''
     ): ?array {
+        $cacheKey = $cachePropKey !== '' ? $cachePropKey : $propName;
         $boundTemplates = [];
         $useInstanceCache = $propPlan['usesTemplates'] && \is_object($objectOrClass);
         $rawBindings = null;
@@ -968,9 +984,9 @@ final class MemberAssignChecker
             if (
                 $entry !== null
                 && $entry['rawBindings'] === $rawBindings
-                && \array_key_exists($propName, $entry['contracts'])
+                && \array_key_exists($cacheKey, $entry['contracts'])
             ) {
-                return $entry['contracts'][$propName];
+                return $entry['contracts'][$cacheKey];
             }
 
             $boundTemplates = $preFetchedBindings ?? TemplateManager::getInstanceBindingsFast($objectOrClass);
@@ -1008,10 +1024,10 @@ final class MemberAssignChecker
             if ($entry === null || $entry['rawBindings'] !== $rawBindings) {
                 self::$instanceContractCache[$objectOrClass] = [
                     'rawBindings' => $rawBindings,
-                    'contracts' => [$propName => $contract],
+                    'contracts' => [$cacheKey => $contract],
                 ];
             } else {
-                $entry['contracts'][$propName] = $contract;
+                $entry['contracts'][$cacheKey] = $contract;
                 self::$instanceContractCache[$objectOrClass] = $entry;
             }
         }
@@ -1573,9 +1589,35 @@ final class MemberAssignChecker
     }
 
     /**
-     * Resolves and memoizes ReflectionProperty descriptors, caching both declared properties and dynamic misses.
+     * Resolves the effective class that owns $propName when accessed from lexical $scopeClass.
+     * Matches PHP visibility semantics: if $scopeClass declares a private property $propName
+     * and $runtimeClass is a subclass of $scopeClass, PHP binds the access to $scopeClass::$propName.
      */
-    private static function getReflectionProperty(string $className, string $propName): ?ReflectionProperty
+    public static function resolvePropertyOwnerClass(string $runtimeClass, string $propName, ?string $scopeClass = null): string
+    {
+        if ($scopeClass === null || $scopeClass === '' || $scopeClass === $runtimeClass) {
+            return $runtimeClass;
+        }
+
+        if (isset(self::$scopedOwnerClassCache[$runtimeClass][$scopeClass][$propName])) {
+            return self::$scopedOwnerClassCache[$runtimeClass][$scopeClass][$propName];
+        }
+
+        if (is_a($runtimeClass, $scopeClass, true) && property_exists($scopeClass, $propName)) {
+            $refProp = self::getReflectionProperty($scopeClass, $propName);
+            if ($refProp !== null && $refProp->isPrivate() && $refProp->getDeclaringClass()->getName() === $scopeClass) {
+                return self::$scopedOwnerClassCache[$runtimeClass][$scopeClass][$propName] = $scopeClass;
+            }
+        }
+
+        return self::$scopedOwnerClassCache[$runtimeClass][$scopeClass][$propName] = $runtimeClass;
+    }
+
+    /**
+     * Resolves and memoizes ReflectionProperty descriptors, walking parent classes for
+     * inherited private properties and caching both declared properties and dynamic misses.
+     */
+    public static function getReflectionProperty(string $className, string $propName): ?ReflectionProperty
     {
         if (isset(self::$refPropertyCache[$className]) && \array_key_exists($propName, self::$refPropertyCache[$className])) {
             return self::$refPropertyCache[$className][$propName];
@@ -1584,6 +1626,18 @@ final class MemberAssignChecker
         if (property_exists($className, $propName)) {
             /** @var class-string<object> $className */
             return self::$refPropertyCache[$className][$propName] = new ReflectionProperty($className, $propName);
+        }
+
+        if (class_exists($className, false) || class_exists($className)) {
+            /** @var class-string<object> $className */
+            $refClass = new ReflectionClass($className);
+            $parent = $refClass->getParentClass();
+            while ($parent !== false) {
+                if ($parent->hasProperty($propName)) {
+                    return self::$refPropertyCache[$className][$propName] = $parent->getProperty($propName);
+                }
+                $parent = $parent->getParentClass();
+            }
         }
 
         return self::$refPropertyCache[$className][$propName] = null;
@@ -1606,12 +1660,17 @@ final class MemberAssignChecker
         string $className,
         string $propName,
         bool $isAppend,
-        ?array $trustHint = null
+        ?array $trustHint = null,
+        ?string $scopeClass = null
     ): int|string|null {
+        $runtimeClass = $object::class;
+        $ownerClass = self::resolvePropertyOwnerClass($runtimeClass, $propName, $scopeClass);
+        $cachePropKey = ($ownerClass !== $runtimeClass) ? ($ownerClass . '::$' . $propName) : $propName;
+
         if (RuntimeTypeChecker::$arrayValidationHybrid && self::$fastObjectContractCache !== null) {
             $entry = self::$fastObjectContractCache[$object] ?? null;
-            if (isset($entry[$propName])) {
-                $c = $entry[$propName];
+            if (isset($entry[$cachePropKey])) {
+                $c = $entry[$cachePropKey];
                 $effKeyOp = $c[0];
                 $effValOp = $c[2];
                 $effValExtra = $c[3];
@@ -1624,19 +1683,19 @@ final class MemberAssignChecker
             }
         }
 
-        $propPlan = (isset(self::$propertyMutationPlanCache[$className]) && \array_key_exists($propName, self::$propertyMutationPlanCache[$className]))
-            ? self::$propertyMutationPlanCache[$className][$propName]
-            : self::buildPropertyMutationPlan($className, $propName);
+        $propPlan = (isset(self::$propertyMutationPlanCache[$ownerClass]) && \array_key_exists($propName, self::$propertyMutationPlanCache[$ownerClass]))
+            ? self::$propertyMutationPlanCache[$ownerClass][$propName]
+            : self::buildPropertyMutationPlan($ownerClass, $propName);
 
         if ($propPlan === null) {
-            return property_exists($className, $propName) ? 0 : null;
+            return self::getReflectionProperty($ownerClass, $propName) !== null ? 0 : null;
         }
 
         if ($propPlan['isMagicOrMissing'] || ! $propPlan['isNativeNonNullArray'] || $propPlan['hasHooks']) {
             return null;
         }
 
-        $contract = self::resolveElementContractFromPlan($object, $className, $propName, $propPlan);
+        $contract = self::resolveElementContractFromPlan($object, $ownerClass, $propName, $propPlan, cachePropKey: $cachePropKey);
         if ($contract === null) {
             return null;
         }
@@ -1656,7 +1715,7 @@ final class MemberAssignChecker
         }
 
         if (! RuntimeTypeChecker::$arrayValidationHybrid) {
-            $refProp = self::getReflectionProperty($className, $propName);
+            $refProp = self::getReflectionProperty($ownerClass, $propName);
             if ($refProp === null) {
                 return null;
             }
@@ -1685,7 +1744,8 @@ final class MemberAssignChecker
                     $propName,
                     '',
                     RuntimeTypeChecker::getRegistry(),
-                    wrapCallables: false
+                    wrapCallables: false,
+                    scopeClass: $scopeClass
                 );
                 if ($existingErr instanceof ErrorMessage) {
                     return null;
@@ -1694,7 +1754,7 @@ final class MemberAssignChecker
         } else {
             self::$fastObjectContractCache ??= new WeakMap();
             $fastEntry = self::$fastObjectContractCache[$object] ?? [];
-            $fastEntry[$propName] = [$packedKeyOp, $contract['keyExtra'], $contract['valOp'], $contract['valExtra'], $contract['valueType']];
+            $fastEntry[$cachePropKey] = [$packedKeyOp, $contract['keyExtra'], $contract['valOp'], $contract['valExtra'], $contract['valueType']];
             self::$fastObjectContractCache[$object] = $fastEntry;
         }
 

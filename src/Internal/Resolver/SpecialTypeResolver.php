@@ -33,6 +33,7 @@ use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Diagnostic\TypeFormatter;
 use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
 use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
+use TypePHP\Internal\Io\StreamWrapper;
 use TypePHP\Internal\Util\ClassNameValidator;
 
 /**
@@ -1461,6 +1462,16 @@ final class SpecialTypeResolver
         }
     }
 
+    private static function readFileSourceForMetadata(string $fileName): string|false
+    {
+        $source = @file_get_contents($fileName);
+        if ($source !== false && StreamWrapper::hasPreprocessorExtension($fileName)) {
+            return StreamWrapper::preprocessSource($source, $fileName);
+        }
+
+        return $source;
+    }
+
     /**
      * Returns all inline trait use statement docblock strings declared inside a class.
      *
@@ -1492,7 +1503,7 @@ final class SpecialTypeResolver
                     }
 
                     if (! isset(self::$anonymousTraitUseDocs[$normalizedFile]) && file_exists($fileName)) {
-                        $source = file_get_contents($fileName);
+                        $source = self::readFileSourceForMetadata($fileName);
                         if ($source !== false) {
                             self::parseFileMetadata($fileName, $source);
                         }
@@ -1528,7 +1539,7 @@ final class SpecialTypeResolver
                 }
 
                 if (file_exists($fileName)) {
-                    $source = file_get_contents($fileName);
+                    $source = self::readFileSourceForMetadata($fileName);
                     if ($source !== false) {
                         self::parseFileMetadata($fileName, $source);
                     }
@@ -1577,7 +1588,7 @@ final class SpecialTypeResolver
                 return [];
             }
 
-            $source = file_get_contents($fileName);
+            $source = self::readFileSourceForMetadata($fileName);
             if ($source === false) {
                 return self::$fileUseImports[$fileName] = [];
             }
@@ -1610,7 +1621,7 @@ final class SpecialTypeResolver
                 return [];
             }
 
-            $source = file_get_contents($fileName);
+            $source = self::readFileSourceForMetadata($fileName);
             if ($source === false) {
                 self::$fileUseImports[$fileName] = [];
                 self::$fileFunctionImports[$fileName] = [];
@@ -1737,10 +1748,10 @@ final class SpecialTypeResolver
         if (! isset(self::$fileCallableRanges[$normalizedFile])) {
             self::$fileCallableRanges[$normalizedFile] = [];
             if (file_exists($fileName)) {
-                $source = @file_get_contents($fileName);
+                $source = self::readFileSourceForMetadata($fileName);
                 if ($source !== false) {
                     try {
-                        $stmts = \TypePHP\Internal\Io\StreamWrapper::getParser()->parse($source);
+                        $stmts = StreamWrapper::getParser()->parse($source);
                         if ($stmts !== null) {
                             self::collectCallableRangesFromStmts($stmts, '', self::$fileCallableRanges[$normalizedFile]);
                         }
@@ -1825,7 +1836,7 @@ final class SpecialTypeResolver
             return '';
         }
 
-        $source = file_get_contents($fileName);
+        $source = self::readFileSourceForMetadata($fileName);
         if ($source === false) {
             return self::$fileNamespaces[$fileName] = '';
         }
@@ -1935,7 +1946,7 @@ final class SpecialTypeResolver
         $normalizedFile = str_replace('\\', '/', $fileName);
 
         if (! isset(self::$fileUseImports[$normalizedFile]) && file_exists($fileName)) {
-            $source = file_get_contents($fileName);
+            $source = self::readFileSourceForMetadata($fileName);
             if ($source !== false) {
                 self::parseFileMetadata($fileName, $source);
             }

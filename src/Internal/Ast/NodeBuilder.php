@@ -11,16 +11,22 @@ use PhpParser\Node;
  */
 final class NodeBuilder
 {
-    public static function createPropertyCheckCall(Node\Expr $valueExpr, Node\Expr $objectOrClassExpr, string $propertyName): Node\Expr\FuncCall
+    public static function createPropertyCheckCall(Node\Expr $valueExpr, Node\Expr $objectOrClassExpr, string $propertyName, ?Node\Expr $scopeClassExpr = null): Node\Expr\FuncCall
     {
+        $args = [
+            new Node\Arg($valueExpr),
+            new Node\Arg($objectOrClassExpr),
+            new Node\Arg(new Node\Scalar\String_($propertyName)),
+            new Node\Arg(new Node\Scalar\MagicConst\File()),
+        ];
+
+        if ($scopeClassExpr !== null) {
+            $args[] = new Node\Arg($scopeClassExpr);
+        }
+
         return new Node\Expr\FuncCall(
             new Node\Name('\TypePHP\Internal\RuntimeTypeChecker::checkProperty'),
-            [
-                new Node\Arg($valueExpr),
-                new Node\Arg($objectOrClassExpr),
-                new Node\Arg(new Node\Scalar\String_($propertyName)),
-                new Node\Arg(new Node\Scalar\MagicConst\File()),
-            ]
+            $args
         );
     }
 
@@ -127,17 +133,24 @@ final class NodeBuilder
         Node\Expr $objectOrClassExpr,
         string $propertyName,
         Node\Expr $chainExpr,
-        Node\Expr $valueExpr
+        Node\Expr $valueExpr,
+        ?Node\Expr $scopeClassExpr = null
     ): Node\Expr\FuncCall {
+        $args = [
+            new Node\Arg($objectOrClassExpr),
+            new Node\Arg(new Node\Scalar\String_($propertyName)),
+            new Node\Arg($chainExpr),
+            new Node\Arg($valueExpr),
+            new Node\Arg(new Node\Scalar\MagicConst\File()),
+        ];
+
+        if ($scopeClassExpr !== null) {
+            $args[] = new Node\Arg($scopeClassExpr);
+        }
+
         return new Node\Expr\FuncCall(
             new Node\Name('\TypePHP\Internal\RuntimeTypeChecker::checkPropertyMemberAssign'),
-            [
-                new Node\Arg($objectOrClassExpr),
-                new Node\Arg(new Node\Scalar\String_($propertyName)),
-                new Node\Arg($chainExpr),
-                new Node\Arg($valueExpr),
-                new Node\Arg(new Node\Scalar\MagicConst\File()),
-            ]
+            $args
         );
     }
 
@@ -145,17 +158,24 @@ final class NodeBuilder
         Node\Expr $objectOrClassExpr,
         string $propertyName,
         Node\Expr $dimExpr,
-        Node\Expr $valueExpr
+        Node\Expr $valueExpr,
+        ?Node\Expr $scopeClassExpr = null
     ): Node\Expr\FuncCall {
+        $args = [
+            new Node\Arg($objectOrClassExpr),
+            new Node\Arg(new Node\Scalar\String_($propertyName)),
+            new Node\Arg($dimExpr),
+            new Node\Arg($valueExpr),
+            new Node\Arg(new Node\Scalar\MagicConst\File()),
+        ];
+
+        if ($scopeClassExpr !== null) {
+            $args[] = new Node\Arg($scopeClassExpr);
+        }
+
         return new Node\Expr\FuncCall(
             new Node\Name('\TypePHP\Internal\RuntimeTypeChecker::checkPropertyDimAssign'),
-            [
-                new Node\Arg($objectOrClassExpr),
-                new Node\Arg(new Node\Scalar\String_($propertyName)),
-                new Node\Arg($dimExpr),
-                new Node\Arg($valueExpr),
-                new Node\Arg(new Node\Scalar\MagicConst\File()),
-            ]
+            $args
         );
     }
 
@@ -268,17 +288,24 @@ final class NodeBuilder
         Node\Expr $objectOrClassExpr,
         string $propertyName,
         Node\Expr $chainsExpr,
-        int $line
+        int $line,
+        ?Node\Expr $scopeClassExpr = null
     ): Node\Expr\FuncCall {
+        $args = [
+            new Node\Arg($objectOrClassExpr),
+            new Node\Arg(new Node\Scalar\String_($propertyName)),
+            new Node\Arg($chainsExpr),
+            new Node\Arg(new Node\Scalar\MagicConst\File()),
+            new Node\Arg(new Node\Scalar\LNumber($line)),
+        ];
+
+        if ($scopeClassExpr !== null) {
+            $args[] = new Node\Arg($scopeClassExpr);
+        }
+
         return new Node\Expr\FuncCall(
             new Node\Name('\TypePHP\Internal\RuntimeTypeChecker::checkPropertyMemberUnset'),
-            [
-                new Node\Arg($objectOrClassExpr),
-                new Node\Arg(new Node\Scalar\String_($propertyName)),
-                new Node\Arg($chainsExpr),
-                new Node\Arg(new Node\Scalar\MagicConst\File()),
-                new Node\Arg(new Node\Scalar\LNumber($line)),
-            ]
+            $args
         );
     }
 
