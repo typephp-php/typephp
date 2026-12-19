@@ -276,14 +276,16 @@ In typical web frameworks (**Laravel**, **Symfony**, **Shopware**) where databas
 
 ### Pure-CPU Stress Benchmark ([`noctud/collection`](https://github.com/noctud/collection))
 
-Tested against `noctud/collection` (**6,928 tests, 12,510 assertions**) this is a worst-case, pure-CPU benchmark with zero I/O, packed with `@template` inference, variance rules, `WeakMap` reified generics, conditional return types, fluent `self<T>` chains, typed iterables, and typed closures:
+Tested against `noctud/collection` (**6,928 tests, 12,510 assertions**), this is a worst-case, pure-CPU benchmark with zero I/O, packed with `@template` inference, variance rules, `WeakMap` reified generics, conditional return types, fluent `self<T>` chains, typed iterables, and typed closures:
 
-| Mode | Native PHP (`TYPEPHP_DISABLE=true`) | Early TypePHP | TypePHP Now | Wall-Time Speedup | Overhead Eliminated |
-| --- | --- | --- | --- | --- | --- |
-| **Sequential (`phpunit`)** | `00:06.554` (`82 MB`) | `02:41.013` (`108 MB`) | `00:23.463` (`130 MB`) | **6.86× faster** | **−89.1%** (`154.5s` → `16.9s`) |
-| **Parallel (`paratest -p4`)** | `00:02.001` (`62 MB`) | `01:26.168` (`62 MB`) | `00:07.780` (`62 MB`) | **11.08× faster** | **−93.1%** (`84.2s` → `5.8s`) |
+| Mode | Native PHP (`TYPEPHP_DISABLE=true`) | Early TypePHP | Before v0.16 | Post-v0.16 (Now) | Wall-Time Speedup | Overhead Eliminated |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Sequential (`phpunit`)** | `00:04.142` (`86 MB`) | `02:41.013` (`108 MB`) | `00:23.463` (`130 MB`) | **`00:09.394`** (`142 MB`) | **17.14× faster** *(2.50× vs. v0.16)* | **−96.6%** (`154.5s` → `5.3s`) |
+| **Parallel (`paratest -p4`)** | `00:01.610` (`62 MB`) | `01:26.168` (`62 MB`) | `00:07.780` (`62 MB`) | **`00:04.081`** (`62 MB`) | **21.11× faster** *(1.91× vs. v0.16)* | **−97.1%** (`84.2s` → `2.5s`) |
 
-Even in this extreme pure-CPU generics stress test, running full runtime reified generics and PHPDoc contract enforcement across nearly 7,000 collection tests completes in **under 8 seconds** in parallel, adding less than **6 seconds** over raw native PHP.
+*(Post-v0.16 numbers were measured on **PHP 8.5.12** against the `4.142s` / `1.610s` native baseline; the earlier `Early TypePHP` and `v0.16` columns reflect the prior `6.554s` / `2.001s` baseline.)*
+
+Even in this extreme pure-CPU generics stress test, running full runtime reified generics and PHPDoc contract enforcement across nearly 7,000 collection tests completes in **4.08 seconds** in parallel (`paratest -p4`), adding just **~2.5 seconds** over raw native PHP (**~5.3 seconds** sequentially).
 
 ### How TypePHP Stays Fast
 * **Compile-Time Static Elimination:** Provably satisfied contracts (literals, trusted unmutated parameters, constants, exact non-generic instantiations) are eliminated during AST transformation, costing **0 ns** at runtime.
@@ -321,7 +323,7 @@ TypePHP stands on the shoulders of giants. It simply would not exist without the
 * **[`nikic/php-parser`](https://github.com/nikic/PHP-Parser)** (created by [Nikita Popov](https://github.com/nikic)):
   The gold standard for PHP abstract syntax tree (AST) parsing and code manipulation. It powers TypePHP's transparent stream wrapper interception, format-preserving AST transformations, and zero line-drift instrumentation.
 * **[Blackfire](https://www.blackfire.io/)**:
-  A huge thank you to **Blackfire** for generously providing a **free 1-year open-source subscription** for TypePHP. Blackfire's deterministic call-graph and memory profiling made it possible to hunt down hot-path bottlenecks and achieve up to an **11× speedup** on generics-heavy workloads.
+  A huge thank you to **Blackfire** for generously providing a **free 1-year open-source subscription** for TypePHP. Blackfire's deterministic call-graph and memory profiling made it possible to hunt down hot-path bottlenecks and achieve up to a **21× speedup** on generics-heavy workloads.
 * **[`php-spx`](https://github.com/NoiseByNorthwest/php-spx)**:
   Many thanks to the `php-spx` PHP profiling extension and its lightweight flamegraphs, flat execution profiles, and built-in web UI were instrumental in pinpointing tight-loop overhead and tuning TypePHP's runtime engine.
 
