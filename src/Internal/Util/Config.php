@@ -843,6 +843,8 @@ final class Config
                 /** @var array<string, bool> $overrideMagicProps */
                 $overrideMagicProps = $value;
                 $merged['magic_properties'] = [...$baseMagicProps, ...$overrideMagicProps];
+            } elseif ($key === 'lang' && \is_array($value) && isset($base['lang']) && \is_array($base['lang'])) {
+                $merged['lang'] = [...$base['lang'], ...$value];
             } elseif (\in_array($key, ['include', 'exclude', 'extensions', 'stubs'], true) && \is_array($value)) {
                 $merged[$key] = array_values($value);
             } else {

@@ -17,7 +17,7 @@ final class CacheManager
     /**
      * Cache version prefix string. Bump this whenever AST printer/transformation rules change.
      */
-    public const VERSION_PREFIX = 'v0.15.4_';
+    public const VERSION_PREFIX = 'v0.16.1_';
 
     /**
      * Config keys that only steer runtime behaviour and never change the transformed source.
@@ -33,6 +33,7 @@ final class CacheManager
         'cache' => true,
         'cache_dir' => true,
         'cache_check_mtime' => true,
+        'lang' => true,
     ];
 
     /**
@@ -265,7 +266,7 @@ final class CacheManager
                 . (Config::isEliminateStaticallyProvenChecksEnabled() ? '1' : '0')
                 // FunctionContractInjector::collectTrustedParamTypes() only trusts params in 'throw' mode.
                 . (Config::getOnViolation() === 'throw' ? '1' : '0')
-                . implode(',', StreamWrapper::getPreprocessorExtensions())
+                . StreamWrapper::getPreprocessorFingerprint()
                 . (Config::isCacheCheckMtimeEnabled() ? StubManager::getFilesFingerprint() : '')
         );
     }

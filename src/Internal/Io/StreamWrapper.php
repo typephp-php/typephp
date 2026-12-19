@@ -140,11 +140,18 @@ final class StreamWrapper implements StreamWrapperInterface
     private static array $preprocessors = [];
 
     /**
+     * Version strings keyed by preprocessor extension, folded into the transform cache fingerprint.
+     *
+     * @var array<string, string>
+     */
+    private static array $preprocessorVersions = [];
+
+    /**
      * Registers a Phase 1 source preprocessor for a custom extension (e.g. 'tphp').
      *
      * @param callable(string, string): string $preprocessor
      */
-    public static function registerPreprocessor(string $extension, callable $preprocessor): void
+    public static function registerPreprocessor(string $extension, callable $preprocessor, string $version = ''): void
     {
         $ext = ltrim(strtolower(trim($extension)), '.');
         if ($ext === '') {
@@ -152,6 +159,7 @@ final class StreamWrapper implements StreamWrapperInterface
         }
 
         self::$preprocessors[$ext] = \Closure::fromCallable($preprocessor);
+        self::$preprocessorVersions[$ext] = $version;
         self::$appFileDecisionCache = [];
         self::$bypassedPathCache = [];
         self::$statCache = [];
@@ -170,7 +178,7 @@ final class StreamWrapper implements StreamWrapperInterface
             return;
         }
 
-        unset(self::$preprocessors[$ext]);
+        unset(self::$preprocessors[$ext], self::$preprocessorVersions[$ext]);
         self::$appFileDecisionCache = [];
         self::$bypassedPathCache = [];
         self::$statCache = [];
@@ -185,6 +193,25 @@ final class StreamWrapper implements StreamWrapperInterface
     public static function getPreprocessorExtensions(): array
     {
         return array_keys(self::$preprocessors);
+    }
+
+    /**
+     * Deterministic "ext:version,..." fingerprint of registered preprocessors for cache invalidation.
+     */
+    public static function getPreprocessorFingerprint(): string
+    {
+        if (self::$preprocessors === []) {
+            return '';
+        }
+
+        $exts = array_keys(self::$preprocessors);
+        sort($exts);
+        $parts = [];
+        foreach ($exts as $ext) {
+            $parts[] = $ext . ':' . (self::$preprocessorVersions[$ext] ?? '');
+        }
+
+        return implode(',', $parts);
     }
 
     public static function hasPreprocessorExtension(string $filePath): bool
@@ -839,7 +866,13 @@ final class StreamWrapper implements StreamWrapperInterface
 
         try {
             /** @var array<int|string, int>|false $result */
-            $result = self::silent(static fn () => $isLink ? @lstat($path) : @stat($path));
+            $result = self::silent(static function () use ($isLink, $path): array|false {
+                try {
+                    return $isLink ? @lstat($path) : @stat($path);
+                } catch (\Throwable) {
+                    return false;
+                }
+            });
         } finally {
             if ($wasRegistered) {
                 self::register();

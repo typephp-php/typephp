@@ -157,9 +157,9 @@ final class TypePHP
      *
      * @param callable(string $source, string $filePath): string $preprocessor
      */
-    public static function registerPreprocessor(string $extension, callable $preprocessor): void
+    public static function registerPreprocessor(string $extension, callable $preprocessor, string $version = ''): void
     {
-        StreamWrapper::registerPreprocessor($extension, $preprocessor);
+        StreamWrapper::registerPreprocessor($extension, $preprocessor, $version);
     }
 
     /**

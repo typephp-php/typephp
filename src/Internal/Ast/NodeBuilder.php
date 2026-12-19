@@ -11,8 +11,13 @@ use PhpParser\Node;
  */
 final class NodeBuilder
 {
-    public static function createPropertyCheckCall(Node\Expr $valueExpr, Node\Expr $objectOrClassExpr, string $propertyName, ?Node\Expr $scopeClassExpr = null): Node\Expr\FuncCall
-    {
+    public static function createPropertyCheckCall(
+        Node\Expr $valueExpr,
+        Node\Expr $objectOrClassExpr,
+        string $propertyName,
+        ?Node\Expr $scopeClassExpr = null,
+        bool $isBackingStore = false
+    ): Node\Expr\FuncCall {
         $args = [
             new Node\Arg($valueExpr),
             new Node\Arg($objectOrClassExpr),
@@ -20,8 +25,11 @@ final class NodeBuilder
             new Node\Arg(new Node\Scalar\MagicConst\File()),
         ];
 
-        if ($scopeClassExpr !== null) {
-            $args[] = new Node\Arg($scopeClassExpr);
+        if ($scopeClassExpr !== null || $isBackingStore) {
+            $args[] = new Node\Arg($scopeClassExpr ?? new Node\Expr\ConstFetch(new Node\Name('null')));
+            if ($isBackingStore) {
+                $args[] = new Node\Arg(new Node\Expr\ConstFetch(new Node\Name('true')));
+            }
         }
 
         return new Node\Expr\FuncCall(
