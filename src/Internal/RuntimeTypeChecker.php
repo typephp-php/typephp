@@ -2504,7 +2504,7 @@ final class RuntimeTypeChecker
     /**
      * Evaluates class property validation dynamically based on configuration.
      */
-    public static function checkProperty(mixed $value, mixed $objectOrClass, string $propName, string $file, ?string $scopeClass = null): mixed
+    public static function checkProperty(mixed $value, mixed $objectOrClass, string $propName, string $file, ?string $scopeClass = null, bool $isBackingStore = false): mixed
     {
         $runtimeClass = \is_object($objectOrClass) ? $objectOrClass::class : (\is_string($objectOrClass) ? $objectOrClass : '');
         $ownerClass = ($runtimeClass !== '' && $scopeClass !== null)
@@ -2522,7 +2522,7 @@ final class RuntimeTypeChecker
             return $value;
         }
 
-        $res = InlineChecker::checkProperty($value, $objectOrClass, $propName, $file, self::getRegistry(), scopeClass: $scopeClass);
+        $res = InlineChecker::checkProperty($value, $objectOrClass, $propName, $file, self::getRegistry(), scopeClass: $scopeClass, isBackingStore: $isBackingStore);
 
         if ($res instanceof ErrorMessage) {
             if (

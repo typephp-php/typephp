@@ -43,7 +43,6 @@ if (class_exists(TypePHP::class) && ! \defined('TYPEPHP_BOOTED')) {
                 'composer' => true,
                 'deptrac' => true,
                 'phan' => true,
-                'paratest' => true,
             ];
 
             $isTooling = isset($toolingBinaries[$binary]);

@@ -232,6 +232,11 @@ final class ContractVisitor extends NodeVisitorAbstract
     private array $classStack = [];
 
     /**
+     * @var list<string|null>
+     */
+    private array $activePropertyHookStack = [];
+
+    /**
      * @var list<array{name: string, isStatic: bool}>
      */
     private array $methodStack = [];
@@ -560,6 +565,12 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         if ($node instanceof Node\Stmt\Property) {
+            if (isset($node->hooks) && \is_array($node->hooks) && $node->hooks !== [] && isset($node->props[0])) {
+                $propName = $node->props[0]->name->toString();
+                foreach ($node->hooks as $hook) {
+                    $hook->setAttribute('typephp_hook_property', $propName);
+                }
+            }
             PropertyHookInjector::process($node);
 
             return null;
@@ -3020,6 +3031,22 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private function trackDeclarationEntry(Node $node): void
     {
+        if ($node instanceof Node\PropertyHook) {
+            $hookProp = $node->getAttribute('typephp_hook_property');
+            $this->activePropertyHookStack[] = \is_string($hookProp) ? $hookProp : null;
+        } elseif (
+            $node instanceof Node\Stmt\Class_
+            || $node instanceof Node\Stmt\Interface_
+            || $node instanceof Node\Stmt\Trait_
+            || $node instanceof Node\Stmt\Enum_
+            || $node instanceof Node\Stmt\ClassMethod
+            || $node instanceof Node\Stmt\Function_
+            || $node instanceof Node\Expr\Closure
+            || $node instanceof Node\Expr\ArrowFunction
+        ) {
+            $this->activePropertyHookStack[] = null;
+        }
+
         if ($node instanceof Node\Stmt\Namespace_) {
             $this->currentNamespace = $node->name !== null ? $node->name->toString() : '';
         } elseif (
@@ -3104,6 +3131,20 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private function trackDeclarationExit(Node $node): void
     {
+        if (
+            $node instanceof Node\PropertyHook
+            || $node instanceof Node\Stmt\Class_
+            || $node instanceof Node\Stmt\Interface_
+            || $node instanceof Node\Stmt\Trait_
+            || $node instanceof Node\Stmt\Enum_
+            || $node instanceof Node\Stmt\ClassMethod
+            || $node instanceof Node\Stmt\Function_
+            || $node instanceof Node\Expr\Closure
+            || $node instanceof Node\Expr\ArrowFunction
+        ) {
+            array_pop($this->activePropertyHookStack);
+        }
+
         if ($node instanceof Node\Stmt\Namespace_) {
             $this->currentNamespace = '';
         } elseif (
@@ -8079,7 +8120,17 @@ final class ContractVisitor extends NodeVisitorAbstract
 
     private function wrapPropertyCheck(Node\Expr $valueExpr, Node\Expr $targetExpr, string $propName, int $line): Node\Expr\Ternary
     {
-        $checkCall = NodeBuilder::createPropertyCheckCall($valueExpr, $targetExpr, $propName, $this->resolvePropertyScopeClassExpr($propName));
+        $isBackingStore = $targetExpr instanceof Node\Expr\Variable
+            && $targetExpr->name === 'this'
+            && $this->activePropertyHookStack !== []
+            && end($this->activePropertyHookStack) === $propName;
+        $checkCall = NodeBuilder::createPropertyCheckCall(
+            $valueExpr,
+            $targetExpr,
+            $propName,
+            $this->resolvePropertyScopeClassExpr($propName),
+            $isBackingStore
+        );
 
         return NodeBuilder::createTernaryThrowExpr($checkCall, $line);
     }

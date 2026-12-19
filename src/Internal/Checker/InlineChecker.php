@@ -29,6 +29,7 @@ use TypePHP\Internal\Diagnostic\DebugLog;
 use TypePHP\Internal\Diagnostic\ErrorFactory;
 use TypePHP\Internal\Diagnostic\ErrorMessage;
 use TypePHP\Internal\Docblock\BoundedAliasTypeNode;
+use TypePHP\Internal\Docblock\DocblockExtractor;
 use TypePHP\Internal\Docblock\DocblockNormalizer;
 use TypePHP\Internal\Docblock\DocblockParser;
 use TypePHP\Internal\Docblock\InvalidGenericAliasBoundTypeNode;
@@ -179,6 +180,14 @@ final class InlineChecker
     private static array $propertyTemplateMetaCache = [];
 
     /**
+     * Cache for PHP 8.4 set-hook metadata per property:
+     * [$className][$propName] => ?array{paramType: ?TypeNode, isWidenedNative: bool}
+     *
+     * @var array<string, array<string, ?array{paramType: ?TypeNode, isWidenedNative: bool}>>
+     */
+    private static array $propertySetHookMetaCache = [];
+
+    /**
      * Cross-instance substituted property generic type cache:
      * [$className][$propName][$sig] => array{0: TypeNode, 1: array{0: int, 1: array<int, true>}}
      *
@@ -198,6 +207,7 @@ final class InlineChecker
         self::$resolvedBaseClassContextCache = [];
         self::$substitutedClassContextCache = [];
         self::$propertyTemplateMetaCache = [];
+        self::$propertySetHookMetaCache = [];
         self::$substitutedPropertyTypeCache = [];
         self::$nullPropertyCache = [];
         self::$propertyUsesTemplatesCache = [];
@@ -869,6 +879,115 @@ final class InlineChecker
     }
 
     /**
+     * Resolves PHP 8.4 set-hook metadata (explicit @param type and native widening) for a property.
+     *
+     * @return array{paramType: ?TypeNode, isWidenedNative: bool}|null
+     */
+    private static function resolveSetHookMeta(string $className, string $propName): ?array
+    {
+        if (isset(self::$propertySetHookMetaCache[$className]) && \array_key_exists($propName, self::$propertySetHookMetaCache[$className])) {
+            return self::$propertySetHookMetaCache[$className][$propName];
+        }
+
+        if (\PHP_VERSION_ID < 80400) {
+            return self::$propertySetHookMetaCache[$className][$propName] = null;
+        }
+
+        $refProp = MemberAssignChecker::getReflectionProperty($className, $propName);
+        if ($refProp === null || $refProp->isStatic() || ! $refProp->hasHook(\PropertyHookType::Set)) {
+            return self::$propertySetHookMetaCache[$className][$propName] = null;
+        }
+
+        $setHook = $refProp->getHook(\PropertyHookType::Set);
+        if ($setHook === null) {
+            return self::$propertySetHookMetaCache[$className][$propName] = null;
+        }
+
+        $hookParams = $setHook->getParameters();
+        $paramName = $hookParams !== [] ? $hookParams[0]->getName() : 'value';
+        $isWidenedNative = $hookParams !== []
+            && $hookParams[0]->getType() !== null
+            && $refProp->getType() !== null
+            && self::normalizeReflectionType($hookParams[0]->getType()) !== self::normalizeReflectionType($refProp->getType());
+
+        $paramTypeNode = null;
+        $doc = $setHook->getDocComment();
+        if ($doc !== false && str_contains($doc, '@param')) {
+            try {
+                $phpDocNode = DocblockExtractor::parseDocString($doc);
+                $paramTags = DocblockExtractor::getParamTags($phpDocNode);
+                $tag = $paramTags[$paramName] ?? ($paramTags[''] ?? null);
+                if ($tag !== null) {
+                    $declaringClass = $refProp->getDeclaringClass();
+                    $aliases = DocblockParser::parseClassAliases($declaringClass->getName());
+                    $tNode = $tag->type;
+                    if ($aliases !== []) {
+                        $tNode = DocblockParser::substituteAliases($tNode, $aliases, [], $declaringClass);
+                    }
+                    $paramTypeNode = SpecialTypeResolver::resolve($tNode, $declaringClass);
+                }
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e);
+            }
+        }
+
+        if ($paramTypeNode === null && ! $isWidenedNative) {
+            return self::$propertySetHookMetaCache[$className][$propName] = null;
+        }
+
+        return self::$propertySetHookMetaCache[$className][$propName] = [
+            'paramType' => $paramTypeNode,
+            'isWidenedNative' => $isWidenedNative,
+        ];
+    }
+
+    private static function normalizeReflectionType(?\ReflectionType $type): string
+    {
+        if ($type === null) {
+            return '';
+        }
+
+        if ($type instanceof \ReflectionNamedType) {
+            $name = strtolower(ltrim($type->getName(), '\\'));
+            if ($type->allowsNull() && $name !== 'null' && $name !== 'mixed') {
+                $parts = [$name, 'null'];
+                sort($parts);
+
+                return implode('|', $parts);
+            }
+
+            return $name;
+        }
+
+        if ($type instanceof \ReflectionUnionType) {
+            $flat = [];
+            foreach ($type->getTypes() as $t) {
+                foreach (explode('|', self::normalizeReflectionType($t)) as $sub) {
+                    if ($sub !== '') {
+                        $flat[$sub] = true;
+                    }
+                }
+            }
+            $keys = array_keys($flat);
+            sort($keys);
+
+            return implode('|', $keys);
+        }
+
+        if ($type instanceof \ReflectionIntersectionType) {
+            $parts = array_map(
+                static fn (\ReflectionType $t): string => self::normalizeReflectionType($t),
+                $type->getTypes()
+            );
+            sort($parts);
+
+            return implode('&', $parts);
+        }
+
+        return '';
+    }
+
+    /**
      * Wraps only the mutated leaf value for an object or static property member mutation ($obj->prop[$k] = $v).
      *
      * @param list<array{0: 'dim'|'prop', 1: mixed}> $chain
@@ -1158,7 +1277,8 @@ final class InlineChecker
         string $file,
         TypeValidatorRegistry $registry,
         bool $wrapCallables = true,
-        ?string $scopeClass = null
+        ?string $scopeClass = null,
+        bool $isBackingStore = false
     ): mixed {
         if (! \is_object($objectOrClass) && ! \is_string($objectOrClass)) {
             return $value;
@@ -1205,6 +1325,36 @@ final class InlineChecker
             self::$nullPropertyCache[$className][$propName] = true;
 
             return $value;
+        }
+
+        if (! $isBackingStore && \PHP_VERSION_ID >= 80400 && \is_object($objectOrClass)) {
+            $setHookMeta = self::resolveSetHookMeta($className, $propName);
+            if ($setHookMeta !== null) {
+                if ($setHookMeta['paramType'] !== null) {
+                    if (! self::shouldValidateType($setHookMeta['paramType'])) {
+                        return $value;
+                    }
+
+                    try {
+                        $err = $registry->validate($value, $setHookMeta['paramType'], 'Property ' . $className . '::$' . $propName);
+                        if ($err !== null) {
+                            return $err;
+                        }
+
+                        if ($wrapCallables && Config::isInlineCallablesEnabled()) {
+                            $value = self::wrapValueCallables($setHookMeta['paramType'], $value, 'Property ' . $className . '::$' . $propName, $registry);
+                        }
+                    } catch (\Throwable $e) {
+                        DebugLog::swallowed($e);
+                    }
+
+                    return $value;
+                }
+
+                if ($setHookMeta['isWidenedNative']) {
+                    return $value;
+                }
+            }
         }
 
         if (! self::shouldValidateType($rawTypeNode)) {

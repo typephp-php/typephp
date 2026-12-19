@@ -33,7 +33,21 @@ final class ConfigInitCommand implements CommandInterface
 
     private static function getTemplate(): string
     {
-        return <<<'PHP'
+        $langBlock = class_exists(\TypePHP\Lang\Lang::class) ? <<<'PHP'
+
+    'lang' => [
+        'paths' => [
+            'src/**',
+        ],
+        'out_dir' => null,
+        'hooks' => [
+            'after_build' => [
+            ],
+        ],
+    ],
+PHP : '';
+
+        $template = <<<'PHP'
 <?php
 
 declare(strict_types=1);
@@ -353,7 +367,8 @@ return [
         'cache/**',
         // 'src/Legacy/UnsafeFile.php', // Blacklist a single specific file
     ],
-];
 PHP;
+
+        return $template . $langBlock . "];\n";
     }
 }

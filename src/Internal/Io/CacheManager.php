@@ -33,6 +33,7 @@ final class CacheManager
         'cache' => true,
         'cache_dir' => true,
         'cache_check_mtime' => true,
+        'lang' => true,
     ];
 
     /**
@@ -265,7 +266,7 @@ final class CacheManager
                 . (Config::isEliminateStaticallyProvenChecksEnabled() ? '1' : '0')
                 // FunctionContractInjector::collectTrustedParamTypes() only trusts params in 'throw' mode.
                 . (Config::getOnViolation() === 'throw' ? '1' : '0')
-                . implode(',', StreamWrapper::getPreprocessorExtensions())
+                . StreamWrapper::getPreprocessorFingerprint()
                 . (Config::isCacheCheckMtimeEnabled() ? StubManager::getFilesFingerprint() : '')
         );
     }
