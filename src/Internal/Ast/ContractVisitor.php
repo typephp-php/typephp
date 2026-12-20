@@ -4800,7 +4800,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             $exprToCheck = $node->expr;
 
             if ($varName === '') {
-                if ($exprToCheck instanceof Node\Expr\New_) {
+                if ($exprToCheck instanceof Node\Expr\New_ && ! $this->hasOwnNewVarDoc($exprToCheck)) {
                     $parsedType = $this->parseTypeWithActiveAliases($typeString);
                     if ($parsedType !== null) {
                         $pendingGenericTypeString = $this->extractPendingGenericTypeString($parsedType, $exprToCheck);
@@ -4808,7 +4808,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                             $exprToCheck = $this->wrapPendingGenericNew($exprToCheck, $pendingGenericTypeString);
                         }
                     }
-                } elseif (($rootNew = $this->findChainedRootNew($exprToCheck)) !== null && $rootNew->getDocComment() === null) {
+                } elseif (($rootNew = $this->findChainedRootNew($exprToCheck)) !== null && ! $this->hasOwnNewVarDoc($rootNew)) {
                     $parsedType = $this->parseTypeWithActiveAliases($typeString);
                     if ($parsedType !== null) {
                         $pendingGenericTypeString = $this->extractPendingGenericTypeString($parsedType, $rootNew);
@@ -5180,6 +5180,25 @@ final class ContractVisitor extends NodeVisitorAbstract
         return ($depth > 0 && $curr instanceof Node\Expr\New_) ? $curr : null;
     }
 
+    private function hasOwnNewVarDoc(Node\Expr\New_ $node): bool
+    {
+        $doc = $node->getDocComment();
+        if ($doc === null) {
+            $attrDoc = $node->getAttribute('typephp_new_var_doc');
+            if ($attrDoc instanceof \PhpParser\Comment\Doc) {
+                $doc = $attrDoc;
+            }
+        }
+
+        if ($doc === null || ! str_contains($doc->getText(), '@var')) {
+            return false;
+        }
+
+        $extracted = DocblockExtractor::extractVarTagFromDoc($doc->getText());
+
+        return $extracted !== null && $extracted[1] === '';
+    }
+
     private function handleAnnotatedNew(Node\Expr\New_ $node): ?Node\Expr
     {
         if ($node->getAttribute('typephp_new_var_handled') === true) {
@@ -5194,10 +5213,21 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
-        if ($directDoc === null) {
+        if (! $this->hasOwnNewVarDoc($node)) {
             $pendingTypeAttr = $node->getAttribute('typephp_new_var_pending_type');
             if (\is_string($pendingTypeAttr) && $pendingTypeAttr !== '') {
-                return $this->wrapPendingGenericNew($node, $pendingTypeAttr);
+                $comments = $node->getComments();
+                if ($comments !== []) {
+                    $node->setAttribute('comments', []);
+                }
+
+                $wrapped = $this->wrapPendingGenericNew($node, $pendingTypeAttr);
+
+                if ($comments !== []) {
+                    $wrapped->setAttribute('comments', $comments);
+                }
+
+                return $wrapped;
             }
         }
 
@@ -6304,7 +6334,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                 ? $this->parseTypeWithActiveAliases($explicitType)
                 : null;
 
-            if ($handlePendingGenericNew && $origExpr instanceof Node\Expr\New_ && $parsedType !== null) {
+            if ($handlePendingGenericNew && $origExpr instanceof Node\Expr\New_ && ! $this->hasOwnNewVarDoc($origExpr) && $parsedType !== null) {
                 $pendingGenericTypeString = $this->extractPendingGenericTypeString($parsedType, $origExpr);
                 if ($pendingGenericTypeString !== null) {
                     $currentExpr = $this->wrapPendingGenericNew($origExpr, $pendingGenericTypeString);
@@ -6315,8 +6345,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             } elseif (
                 $chainedRootNew !== null
                 && $parsedType !== null
-                && $chainedRootNew->getDocComment() === null
-                && $chainedRootNew->getAttribute('typephp_new_var_doc') === null
+                && ! $this->hasOwnNewVarDoc($chainedRootNew)
             ) {
                 $pendingGenericTypeString = $this->extractPendingGenericTypeString($parsedType, $chainedRootNew);
                 if ($pendingGenericTypeString !== null) {
@@ -6344,7 +6373,14 @@ final class ContractVisitor extends NodeVisitorAbstract
                     ? $this->parseTypeWithActiveAliases($typeStr)
                     : null;
 
-                if ($handlePendingGenericNew && ! $pendingHandled && ! $wasWrapped && $origExpr instanceof Node\Expr\New_ && $parsedType !== null) {
+                if (
+                    $handlePendingGenericNew
+                    && ! $pendingHandled
+                    && ! $wasWrapped
+                    && $origExpr instanceof Node\Expr\New_
+                    && ! $this->hasOwnNewVarDoc($origExpr)
+                    && $parsedType !== null
+                ) {
                     $pendingGenericTypeString = $this->extractPendingGenericTypeString($parsedType, $origExpr);
                     if ($pendingGenericTypeString !== null) {
                         $currentExpr = $this->wrapPendingGenericNew($origExpr, $pendingGenericTypeString);
