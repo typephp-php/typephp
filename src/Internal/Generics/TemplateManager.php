@@ -285,6 +285,10 @@ final class TemplateManager
             'true' => true,
             'false' => true,
         ],
+        'class-string' => [
+            'class-string' => true,
+            'enum-string' => true,
+        ],
         'array-key' => [
             'array-key' => true,
             'int' => true,

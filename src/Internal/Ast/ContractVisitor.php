@@ -705,7 +705,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             return $this->handleUnset($node);
         }
 
-        if ($node instanceof Node\Stmt\Class_ && $node->name !== null) {
+        if (($node instanceof Node\Stmt\Class_ || $node instanceof Node\Stmt\Enum_) && $node->name !== null) {
             $className = $this->resolveQualifiedName($node->name);
             if ($className !== null) {
                 $constChecks = $this->collectUnprovenClassConstantChecks($node, $className);
@@ -954,7 +954,7 @@ final class ContractVisitor extends NodeVisitorAbstract
     /**
      * @return list<Node\Stmt>
      */
-    private function collectUnprovenClassConstantChecks(Node\Stmt\Class_ $node, string $className): array
+    private function collectUnprovenClassConstantChecks(Node\Stmt\Class_|Node\Stmt\Enum_ $node, string $className): array
     {
         $injectedStmts = [];
 
@@ -3269,6 +3269,16 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
+        $hasClassDoc = false;
+        if (($node instanceof Node\Stmt\Class_ || $node instanceof Node\Stmt\Enum_) && $doc !== null) {
+            $docText = $doc->getText();
+            $hasClassDoc = $hasTemplates
+                || str_contains($docText, '@phpstan-')
+                || str_contains($docText, '@psalm-')
+                || str_contains($docText, '@method')
+                || str_contains($docText, '@property');
+        }
+
         if ($node instanceof Node\Stmt\Class_) {
             $hasExtends = $node->extends !== null;
             $hasImplements = $node->implements !== [];
@@ -3294,19 +3304,19 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
             }
 
-            $hasClassDoc = $doc !== null && (
-                $hasTemplates
-                || str_contains($doc->getText(), '@phpstan-')
-                || str_contains($doc->getText(), '@psalm-')
-                || str_contains($doc->getText(), '@method')
-                || str_contains($doc->getText(), '@property')
-            );
-
             $hasRealInheritance = $hasExtends || $hasImplements || $hasTraits;
             $hasInheritance = $hasRealInheritance || $hasClassDoc;
         } elseif ($node instanceof Node\Stmt\Enum_) {
-            $hasRealInheritance = $node->implements !== [];
-            $hasInheritance = $hasRealInheritance;
+            foreach ($node->stmts as $stmt) {
+                if ($stmt instanceof Node\Stmt\TraitUse) {
+                    $hasTraits = true;
+
+                    break;
+                }
+            }
+
+            $hasRealInheritance = $node->implements !== [] || $hasTraits;
+            $hasInheritance = $hasRealInheritance || $hasClassDoc;
         } elseif ($node instanceof Node\Stmt\Trait_) {
             $hasRealInheritance = true;
             $hasInheritance = true;

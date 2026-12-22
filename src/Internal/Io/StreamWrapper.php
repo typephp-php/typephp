@@ -981,11 +981,11 @@ final class StreamWrapper implements StreamWrapperInterface
                 $valueArray = \is_array($value) ? $value : [];
                 $time = $valueArray[0] ?? time();
                 $atime = $valueArray[1] ?? $time;
-                $result = (bool) self::silent(fn() => @touch($path, (int) $time, (int) $atime));
+                $result = (bool) self::silent(fn () => @touch($path, (int) $time, (int) $atime));
             } elseif ($option === STREAM_META_ACCESS) {
                 /** @var int $mode */
                 $mode = \is_int($value) ? $value : 0777;
-                $result = (bool) self::silent(fn() => @chmod($path, $mode));
+                $result = (bool) self::silent(fn () => @chmod($path, $mode));
             }
         } finally {
             if ($wasRegistered) {
@@ -1004,7 +1004,7 @@ final class StreamWrapper implements StreamWrapperInterface
         try {
             /** @var resource|false $dh */
             $dh = self::silent(
-                fn() => ($this->context !== null)
+                fn () => ($this->context !== null)
                     ? @opendir($path, $this->context)
                     : @opendir($path)
             );
@@ -1173,7 +1173,7 @@ final class StreamWrapper implements StreamWrapperInterface
      */
     private static function silent(callable $callback): mixed
     {
-        set_error_handler(static fn() => true);
+        set_error_handler(static fn () => true);
 
         try {
             return $callback();
