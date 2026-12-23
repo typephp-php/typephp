@@ -794,5 +794,87 @@ PHP;
                 @rmdir($tempDir);
             }
         });
+
+        test('bypasses AST transformation for highlight_file, show_source, and php_strip_whitespace on included files', function () {
+            $wasRegistered = StreamWrapper::isRegistered();
+            $sysTemp = realpath(sys_get_temp_dir());
+            $baseTemp = rtrim(str_replace('\\', '/', $sysTemp !== false ? $sysTemp : sys_get_temp_dir()), '/');
+            $tempDir = $baseTemp . '/typephp_source_inspect_' . uniqid('', true);
+            mkdir($tempDir, 0777, true);
+            $realDir = realpath($tempDir);
+            $canonicalDir = str_replace('\\', '/', $realDir !== false ? $realDir : $tempDir);
+            $tempFile = $canonicalDir . '/inspect_fixture.php';
+
+            file_put_contents($tempFile, "<?php\n/** @param positive-int \$n */\nfunction inspectSample(int \$n): int { return \$n; }\n");
+
+            try {
+                Config::set([
+                    'cache' => false,
+                    'include' => [$canonicalDir . '/**'],
+                    'exclude' => ['vendor/**'],
+                ]);
+                StreamWrapper::register();
+
+                $highlighted = highlight_file($tempFile, true);
+                $stripped = php_strip_whitespace($tempFile);
+
+                ob_start();
+
+                try {
+                    show_source($tempFile);
+                } finally {
+                    $shown = ob_get_clean();
+                }
+
+                expect($highlighted)->toBeString()
+                    ->and($highlighted)->toContain('inspectSample')
+                    ->and($highlighted)->not()->toContain('RuntimeTypeChecker')
+                    ->and($stripped)->toContain('inspectSample')
+                    ->and($stripped)->not()->toContain('RuntimeTypeChecker')
+                    ->and($shown)->toBeString()
+                    ->and($shown)->toContain('inspectSample')
+                    ->and($shown)->not()->toContain('RuntimeTypeChecker')
+                ;
+            } finally {
+                if (! $wasRegistered) {
+                    StreamWrapper::unregister();
+                }
+                @unlink($tempFile);
+                @rmdir($tempDir);
+            }
+        });
+
+        test('preserves the real fopen failure reason instead of hardcoding No such file or directory', function () {
+            $wasRegistered = StreamWrapper::isRegistered();
+            $tempDir = sys_get_temp_dir() . '/typephp_fopen_reason_' . uniqid('', true);
+            mkdir($tempDir, 0777, true);
+            $existingFile = $tempDir . '/existing.txt';
+            file_put_contents($existingFile, 'already here');
+
+            $warnings = [];
+            set_error_handler(function (int $errno, string $errstr) use (&$warnings): bool {
+                $warnings[] = $errstr;
+
+                return true;
+            });
+
+            try {
+                StreamWrapper::register();
+                $handle = fopen($existingFile, 'x');
+                expect($handle)->toBeFalse();
+            } finally {
+                restore_error_handler();
+                if (! $wasRegistered) {
+                    StreamWrapper::unregister();
+                }
+                @unlink($existingFile);
+                @rmdir($tempDir);
+            }
+
+            $allWarnings = implode("\n", $warnings);
+            expect($allWarnings)->toContain('Failed to open stream: File exists')
+                ->and($allWarnings)->not()->toContain('No such file or directory')
+            ;
+        });
     });
 });

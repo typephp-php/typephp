@@ -33,6 +33,16 @@ final class StreamWrapper implements StreamWrapperInterface
     public const STREAM_OPEN_FOR_INCLUDE = 128;
 
     /**
+     * PHP built-ins that open files via Zend's scanner with STREAM_OPEN_FOR_INCLUDE
+     * even though they only inspect/highlight source code rather than executing it.
+     */
+    private const SOURCE_INSPECTION_FUNCTIONS = [
+        'highlight_file' => true,
+        'show_source' => true,
+        'php_strip_whitespace' => true,
+    ];
+
+    /**
      * Context resource provided by PHP stream subsystem.
      *
      * @var resource|null
@@ -498,8 +508,13 @@ final class StreamWrapper implements StreamWrapperInterface
             return $this->openDirectHandle($path, $mode, $options, $openedPath);
         }
 
+        if (self::isSourceInspectionCall()) {
+            return $this->openDirectHandle($path, $mode, $options, $openedPath);
+        }
+
         $wasRegistered = self::$isRegistered;
         $missingTarget = null;
+        $missingReason = 'No such file or directory';
         $success = false;
         self::unregister();
 
@@ -537,12 +552,22 @@ final class StreamWrapper implements StreamWrapperInterface
                 }
 
                 $target = ($resolvedPath !== false) ? $resolvedPath : $path;
-                /** @var resource|false $handle */
-                $handle = self::silent(
-                    fn () => ($this->context !== null)
+                $fopenError = null;
+                set_error_handler(static function (int $errno, string $errstr) use (&$fopenError): bool {
+                    $fopenError = $errstr;
+
+                    return true;
+                });
+
+                try {
+                    /** @var resource|false $handle */
+                    $handle = ($this->context !== null)
                         ? fopen($target, $mode, $useIncludePath, $this->context)
-                        : fopen($target, $mode, $useIncludePath)
-                );
+                        : fopen($target, $mode, $useIncludePath);
+                } finally {
+                    restore_error_handler();
+                }
+
                 $this->handle = $handle !== false ? $handle : null;
                 $this->eof = false;
                 if ($this->handle !== null) {
@@ -557,6 +582,7 @@ final class StreamWrapper implements StreamWrapperInterface
                     $success = true;
                 } else {
                     $missingTarget = $target;
+                    $missingReason = self::extractFopenFailureReason($fopenError);
                 }
             } else {
                 $instrumentPhase2 = $isAppFile && $isTypePhpEnabled;
@@ -578,10 +604,23 @@ final class StreamWrapper implements StreamWrapperInterface
         }
 
         if ($missingTarget !== null && ! self::isPharCall()) {
-            trigger_error("include({$missingTarget}): Failed to open stream: No such file or directory", E_USER_WARNING);
+            trigger_error("include({$missingTarget}): Failed to open stream: {$missingReason}", E_USER_WARNING);
         }
 
         return $success;
+    }
+
+    /**
+     * Determines whether the current open was triggered by a non-executing PHP source-inspection built-in.
+     */
+    private static function isSourceInspectionCall(): bool
+    {
+        $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 3);
+        if (! isset($trace[2]) || isset($trace[2]['class'])) {
+            return false;
+        }
+
+        return isset(self::SOURCE_INSPECTION_FUNCTIONS[$trace[2]['function']]);
     }
 
     /**
@@ -613,13 +652,18 @@ final class StreamWrapper implements StreamWrapperInterface
         $wasRegistered = self::$isRegistered;
         self::unregister();
 
+        $fopenError = null;
+        set_error_handler(static function (int $errno, string $errstr) use (&$fopenError): bool {
+            $fopenError = $errstr;
+
+            return true;
+        });
+
         try {
             /** @var resource|false $handle */
-            $handle = self::silent(
-                fn () => ($this->context !== null)
-                    ? fopen($targetFile, $mode, $useIncludePath, $this->context)
-                    : fopen($targetFile, $mode, $useIncludePath)
-            );
+            $handle = ($this->context !== null)
+                ? fopen($targetFile, $mode, $useIncludePath, $this->context)
+                : fopen($targetFile, $mode, $useIncludePath);
             $this->handle = $handle !== false ? $handle : null;
             $this->eof = false;
 
@@ -641,6 +685,7 @@ final class StreamWrapper implements StreamWrapperInterface
                 }
             }
         } finally {
+            restore_error_handler();
             if ($wasRegistered) {
                 self::register();
             }
@@ -648,10 +693,26 @@ final class StreamWrapper implements StreamWrapperInterface
 
         if ($this->handle === null && ! self::isPharCall()) {
             $action = $isInclude ? 'include' : 'fopen';
-            trigger_error("{$action}({$targetFile}): Failed to open stream: No such file or directory", E_USER_WARNING);
+            $reason = self::extractFopenFailureReason($fopenError);
+            trigger_error("{$action}({$targetFile}): Failed to open stream: {$reason}", E_USER_WARNING);
         }
 
         return $this->handle !== null;
+    }
+
+    /**
+     * Extracts the OS/stream failure reason from a native `fopen()` warning message.
+     */
+    private static function extractFopenFailureReason(?string $fopenError): string
+    {
+        if ($fopenError !== null && str_contains($fopenError, ': ')) {
+            $pos = strrpos($fopenError, ': ');
+            if ($pos !== false) {
+                return substr($fopenError, $pos + 2);
+            }
+        }
+
+        return 'No such file or directory';
     }
 
     public function stream_read(int $count): string
