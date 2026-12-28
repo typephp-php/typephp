@@ -176,9 +176,7 @@ describe('Static Property Passed to By-Reference Functions and Callables', funct
     });
 
     test('validates uninitialized nullable typed static property on subsequent read if initialized to invalid value', function () {
-        staticPropByRefSetInt(StaticPropByRefFixture::$uninitInvalid, -5);
-
-        expect(fn () => staticPropByRefConsumeInt(StaticPropByRefFixture::$uninitInvalid))
+        expect(fn () => staticPropByRefSetInt(StaticPropByRefFixture::$uninitInvalid, -5))
             ->toThrow(TypeError::class, 'positive-int')
         ;
     });

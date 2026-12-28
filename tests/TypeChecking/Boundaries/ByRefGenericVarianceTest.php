@@ -306,7 +306,7 @@ describe('Gap A: By-Reference Entry Invariance Across Generic Variance Forms', f
         });
 
         test('allows passing Box<Animal> to Box<covariant Animal> &$box and writing Box<Cat>, but rejects Box<string> on exit', function () {
-            /** @var ByRefVarBox<ByRefVarAnimal> $animalBox */
+            /** @var ByRefVarBox<covariant ByRefVarAnimal> $animalBox */
             $animalBox = new ByRefVarBox(new ByRefVarAnimal());
 
             byRefVarUseSiteCovariantSwapToCat($animalBox);

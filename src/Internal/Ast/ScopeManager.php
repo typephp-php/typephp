@@ -64,6 +64,13 @@ final class ScopeManager
     private array $isolatedStack = [false];
 
     /**
+     * Tracks variables registered implicitly (e.g. from foreach propagation) per scope frame.
+     *
+     * @var list<array<string, true>>
+     */
+    private array $implicitVarsStack = [[]];
+
+    /**
      * Tracks the current scope frame depth.
      */
     private int $depth = 0;
@@ -77,6 +84,7 @@ final class ScopeManager
     {
         unset($this->scopeStack[$this->depth][$varName]);
         unset($this->inferredStack[$this->depth][$varName]);
+        unset($this->implicitVarsStack[$this->depth][$varName]);
         $this->detachVarFromRefGroup($varName);
         $this->onTargetVarMutated($varName);
     }
@@ -118,8 +126,13 @@ final class ScopeManager
      * Programmatically registers a variable's type into the current scope frame.
      * Preserves explicit inline @var declarations in the current frame unless overwrite is true.
      */
-    public function registerVarType(string $varName, string $typeString, bool $overwrite = false, bool $isAlias = false): void
-    {
+    public function registerVarType(
+        string $varName,
+        string $typeString,
+        bool $overwrite = false,
+        bool $isAlias = false,
+        bool $isImplicit = false
+    ): void {
         if ($isAlias) {
             if ($overwrite) {
                 $this->detachVarFromRefGroup($varName);
@@ -141,6 +154,11 @@ final class ScopeManager
         }
 
         $this->scopeStack[$this->depth][$varName] = $typeString;
+        if ($isImplicit) {
+            $this->implicitVarsStack[$this->depth][$varName] = true;
+        } else {
+            unset($this->implicitVarsStack[$this->depth][$varName]);
+        }
 
         if (isset($this->varRefGroupStack[$this->depth][$varName])) {
             $groupId = $this->varRefGroupStack[$this->depth][$varName];
@@ -194,6 +212,7 @@ final class ScopeManager
         $this->scopeStack[] = $initialBindings;
         $this->inferredStack[] = [];
         $this->isolatedStack[] = $isIsolated;
+        $this->implicitVarsStack[] = $isIsolated ? [] : $this->implicitVarsStack[$prevDepth];
 
         if ($isIsolated) {
             $this->varRefGroupStack[] = $initialVarRefGroups;
@@ -218,6 +237,7 @@ final class ScopeManager
             array_pop($this->refGroupConstraintsStack);
             array_pop($this->sourceKeyGroupStack);
             array_pop($this->isolatedStack);
+            array_pop($this->implicitVarsStack);
             $this->depth--;
         }
     }
@@ -253,6 +273,7 @@ final class ScopeManager
 
                 if ($varName !== '') {
                     $this->scopeStack[$this->depth][$varName] = $typeString;
+                    unset($this->implicitVarsStack[$this->depth][$varName]);
 
                     if (isset($this->varRefGroupStack[$this->depth][$varName])) {
                         $groupId = $this->varRefGroupStack[$this->depth][$varName];
@@ -287,6 +308,24 @@ final class ScopeManager
         }
 
         return null;
+    }
+
+    /**
+     * Returns true if $varName's active @var binding in scope was propagated implicitly (e.g. from foreach).
+     */
+    public function isImplicitVarType(string $varName): bool
+    {
+        for ($i = $this->depth; $i >= 0; $i--) {
+            if (isset($this->scopeStack[$i][$varName])) {
+                return isset($this->implicitVarsStack[$i][$varName]);
+            }
+
+            if ($this->isolatedStack[$i]) {
+                break;
+            }
+        }
+
+        return false;
     }
 
     /**
