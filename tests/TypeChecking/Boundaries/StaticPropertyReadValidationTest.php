@@ -109,26 +109,18 @@ describe('Static Property Read Validation & Cache Soundness', function () {
             $before = SprvByRefStore::$ids;
             expect($before)->toBe([1]);
 
-            array_pop(SprvByRefStore::$ids);
-
-            expect(static function () {
-                $after = SprvByRefStore::$ids;
-
-                return $after;
-            })->toThrow(TypeError::class, 'must be a non-empty list');
+            expect(fn () => array_pop(SprvByRefStore::$ids))
+                ->toThrow(TypeError::class, 'must be a non-empty list')
+            ;
         });
 
         test('re-validates static typed list after array_push appends an invalid element', function () {
             $before = SprvByRefStore::$scores;
             expect($before)->toBe([10]);
 
-            array_push(SprvByRefStore::$scores, -3);
-
-            expect(static function () {
-                $after = SprvByRefStore::$scores;
-
-                return $after;
-            })->toThrow(TypeError::class, 'must be of type positive-int');
+            expect(fn () => array_push(SprvByRefStore::$scores, -3))
+                ->toThrow(TypeError::class, 'must be of type positive-int')
+            ;
         });
     });
 

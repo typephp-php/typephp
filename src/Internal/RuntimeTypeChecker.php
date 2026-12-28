@@ -2077,6 +2077,152 @@ final class RuntimeTypeChecker
     }
 
     /**
+     * Checks at runtime whether a callee's parameter slot (positional index or named argument)
+     * is passed by reference, reusing StubManager's reflection metadata cache.
+     */
+    public static function isCallArgByRef(mixed $callee, int|string $argKey): bool
+    {
+        if (! self::$isEnabled) {
+            return false;
+        }
+
+        if ($callee instanceof \Closure) {
+            try {
+                return self::isReflectionParamByRef(new \ReflectionFunction($callee), $argKey);
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+
+                return false;
+            }
+        }
+
+        if (\is_array($callee) && \count($callee) === 2) {
+            $target = $callee[0] ?? null;
+            $method = $callee[1] ?? null;
+            if (! \is_string($method) || (! \is_object($target) && ! \is_string($target))) {
+                return false;
+            }
+
+            $className = \is_object($target) ? $target::class : ltrim($target, '\\');
+            if (! method_exists($className, $method)) {
+                return false;
+            }
+
+            $callableKey = $className . '::' . $method;
+
+            return self::isMetaArgByRef(StubManager::getCallableParamMeta($callableKey), $argKey, $callableKey);
+        }
+
+        if (\is_object($callee)) {
+            if (! method_exists($callee, '__invoke')) {
+                return false;
+            }
+
+            $callableKey = $callee::class . '::__invoke';
+
+            return self::isMetaArgByRef(StubManager::getCallableParamMeta($callableKey), $argKey, $callableKey);
+        }
+
+        if (\is_string($callee) && $callee !== '') {
+            $normalized = ltrim($callee, '\\');
+            if (str_contains($normalized, '::')) {
+                [$className, $method] = explode('::', $normalized, 2);
+                if (! method_exists($className, $method)) {
+                    return false;
+                }
+
+                $callableKey = $className . '::' . $method;
+
+                return self::isMetaArgByRef(StubManager::getCallableParamMeta($callableKey), $argKey, $callableKey);
+            }
+
+            if (! \function_exists($normalized)) {
+                return false;
+            }
+
+            return self::isMetaArgByRef(StubManager::getCallableParamMeta($normalized), $argKey, $normalized);
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array{byRef: array<int, bool>, nameToIndex: array<string, int>, variadicIndex: ?int} $meta
+     */
+    private static function isMetaArgByRef(array $meta, int|string $argKey, string $callableKey = ''): bool
+    {
+        if ($meta['byRef'] === []) {
+            return false;
+        }
+
+        $paramIdx = \is_string($argKey)
+            ? ($meta['nameToIndex'][$argKey] ?? $meta['variadicIndex'])
+            : (($meta['variadicIndex'] !== null && $argKey >= $meta['variadicIndex']) ? $meta['variadicIndex'] : $argKey);
+
+        if ($paramIdx === null || ! ($meta['byRef'][$paramIdx] ?? false)) {
+            return false;
+        }
+
+        if ($callableKey !== '') {
+            $contract = DocblockParser::parse($callableKey);
+            if ($contract['hasParamOutContract'] ?? false) {
+                $paramName = array_search($paramIdx, $meta['nameToIndex'], true);
+                if (
+                    \is_string($paramName)
+                    && isset($contract['paramOuts'][$paramName])
+                    && ! isset($contract['byRefInvariantParams'][$paramName])
+                ) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static function isReflectionParamByRef(\ReflectionFunction $ref, int|string $argKey): bool
+    {
+        foreach ($ref->getParameters() as $idx => $param) {
+            $matches = $param->isVariadic()
+                ? (\is_string($argKey) || $argKey >= $idx)
+                : (\is_string($argKey) ? $param->getName() === $argKey : $idx === $argKey);
+
+            if ($matches) {
+                if (! $param->isPassedByReference()) {
+                    return false;
+                }
+
+                return ! self::reflectionHasExplicitParamOut($ref, $param->getName());
+            }
+
+            if ($param->isVariadic()) {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static function reflectionHasExplicitParamOut(\ReflectionFunction $ref, string $paramName): bool
+    {
+        $doc = $ref->getDocComment();
+        if ($doc === false || ! str_contains($doc, 'param-out')) {
+            return false;
+        }
+
+        try {
+            $phpDocNode = DocblockExtractor::parseDocString($doc);
+            $paramOuts = DocblockExtractor::getParamOutTags($phpDocNode);
+
+            return isset($paramOuts[$paramName]) || isset($paramOuts['']);
+        } catch (\Throwable $e) {
+            DebugLog::swallowed($e); // @codeCoverageIgnore
+
+            return false;
+        }
+    }
+
+    /**
      * Wraps a first-class callable for an internal stubbed function (e.g. `abs(...)`).
      */
     public static function createInternalStubFunctionCallable(string $function, \Closure $nativeCallable): \Closure

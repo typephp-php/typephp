@@ -93,6 +93,14 @@ final class ContractVisitor extends NodeVisitorAbstract
         'openssl_random_pseudo_bytes' => [1 => true],
     ];
 
+    private const NON_MUTATING_BY_REF_BUILTINS = [
+        'reset' => true,
+        'end' => true,
+        'next' => true,
+        'prev' => true,
+        'each' => true,
+    ];
+
     /**
      * @var array<string, array<string|int, string>>
      */
@@ -207,6 +215,16 @@ final class ContractVisitor extends NodeVisitorAbstract
      * @var array<string, array<string, true>>
      */
     private array $localClassDeclaredMethods = [];
+
+    /**
+     * @var array<string, array{byRef: array<int, true>, explicitParamOuts: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int}>
+     */
+    private array $localFunctionParamMeta = [];
+
+    /**
+     * @var array<string, array<string, array{byRef: array<int, true>, explicitParamOuts: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int}>>
+     */
+    private array $localMethodParamMeta = [];
 
     /**
      * Stack of active alias maps for functions, methods, closures, and arrow functions.
@@ -344,9 +362,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $ns = $stmt->name !== null ? $stmt->name->toString() : '';
                 $this->scanFileDeclarationsForAliases($stmt->stmts, $ns);
             } elseif ($stmt instanceof Node\Stmt\Function_) {
+                $fqfn = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
                 $doc = $stmt->getDocComment();
+                $this->localFunctionParamMeta[strtolower($fqfn)] = self::extractAstParamMeta($stmt->params, $doc);
                 if ($doc !== null && (str_contains($doc->getText(), '-type') || str_contains($doc->getText(), 'import-type'))) {
-                    $fqfn = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
                     $this->localFunctionDocs[$fqfn] = ['doc' => $doc->getText(), 'ns' => $namespace];
                 }
             } elseif (
@@ -365,8 +384,10 @@ final class ContractVisitor extends NodeVisitorAbstract
                 foreach ($stmt->stmts as $member) {
                     if ($member instanceof Node\Stmt\ClassMethod) {
                         $mName = $member->name->toString();
-                        $this->localClassDeclaredMethods[$fqcn][strtolower($mName)] = true;
+                        $lowerMethod = strtolower($mName);
+                        $this->localClassDeclaredMethods[$fqcn][$lowerMethod] = true;
                         $mDoc = $member->getDocComment();
+                        $this->localMethodParamMeta[strtolower($fqcn)][$lowerMethod] = self::extractAstParamMeta($member->params, $mDoc);
                         if ($mDoc !== null && (str_contains($mDoc->getText(), '-type') || str_contains($mDoc->getText(), 'import-type'))) {
                             $this->localMethodDocs[$fqcn][$mName] = ['doc' => $mDoc->getText(), 'ns' => $namespace];
                         }
@@ -764,12 +785,21 @@ final class ContractVisitor extends NodeVisitorAbstract
         ) {
             $templateBindReplacement = $this->handleAnnotatedTemplateBindCall($node);
             if ($templateBindReplacement !== null) {
+                if ($node->getAttribute('typephp_internal_stub_wrapped') !== true && ! ($node instanceof Node\Expr\NullsafeMethodCall)) {
+                    return $this->wrapUserlandByRefCallSite($node, $templateBindReplacement) ?? $templateBindReplacement;
+                }
+
                 return $templateBindReplacement;
             }
 
             $internalStubReplacement = $this->wrapInternalStubCall($node);
             if ($internalStubReplacement !== null) {
                 return $internalStubReplacement;
+            }
+
+            $byRefReplacement = $this->wrapUserlandByRefCallSite($node);
+            if ($byRefReplacement !== null) {
+                return $byRefReplacement;
             }
         }
 
@@ -2369,6 +2399,646 @@ final class ContractVisitor extends NodeVisitorAbstract
         }
 
         return StubManager::hasInternalFunctionStub($raw) ? $raw : null;
+    }
+
+    /**
+     * @param array<Node\Param> $params
+     *
+     * @return array{byRef: array<int, true>, explicitParamOuts: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int}
+     */
+    private static function extractAstParamMeta(array $params, ?\PhpParser\Comment\Doc $doc = null): array
+    {
+        $byRef = [];
+        $explicitParamOuts = [];
+        $nameToIndex = [];
+        $variadicIndex = null;
+
+        foreach ($params as $idx => $param) {
+            $intIdx = (int) $idx;
+            if ($param->var instanceof Node\Expr\Variable && \is_string($param->var->name)) {
+                $nameToIndex[$param->var->name] = $intIdx;
+            }
+            if ($param->byRef) {
+                $byRef[$intIdx] = true;
+            }
+            if ($param->variadic) {
+                $variadicIndex = $intIdx;
+            }
+        }
+
+        if ($doc !== null && $byRef !== [] && str_contains($doc->getText(), 'param-out')) {
+            try {
+                $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
+                foreach (DocblockExtractor::getParamOutTags($phpDocNode) as $outName => $_) {
+                    if (isset($nameToIndex[$outName])) {
+                        $explicitParamOuts[$nameToIndex[$outName]] = true;
+                    } elseif ($outName === '') {
+                        $firstRef = array_key_first($byRef);
+                        $explicitParamOuts[$firstRef] = true;
+                    }
+                }
+            } catch (\Throwable $e) {
+                DebugLog::swallowed($e); // @codeCoverageIgnore
+            }
+        }
+
+        return [
+            'byRef' => $byRef,
+            'explicitParamOuts' => $explicitParamOuts,
+            'nameToIndex' => $nameToIndex,
+            'variadicIndex' => $variadicIndex,
+        ];
+    }
+
+    /**
+     * Injects post-call contract re-validation for userland calls that may mutate
+     * constrained `@var` variables, reference-aliased variables, or (when known by-ref)
+     * pure typed object properties passed by reference.
+     */
+    private function wrapUserlandByRefCallSite(
+        Node\Expr\FuncCall|Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall $node,
+        ?Node\Expr $alreadyWrappedCallExpr = null
+    ): ?Node\Expr {
+        if (
+            $node->isFirstClassCallable()
+            || $node->getAttribute('typephp_byref_post_checked') === true
+            || $node->getAttribute('typephp_internal_stub_wrapped') === true
+            || $node->getAttribute('typephp_write_context') === true
+            || $node->args === []
+        ) {
+            return null;
+        }
+
+        if (
+            $node instanceof Node\Expr\StaticCall
+            && $node->class instanceof Node\Name
+            && str_starts_with(ltrim($node->class->toString(), '\\'), 'TypePHP\\Internal\\')
+        ) {
+            return null;
+        }
+
+        if (
+            $node instanceof Node\Expr\FuncCall
+            && $node->name instanceof Node\Name
+            && str_starts_with(ltrim($node->name->toString(), '\\'), 'TypePHP\\Internal\\')
+        ) {
+            return null;
+        }
+
+        /** @var list<array{argKey: int|string, calls: list<Node\Expr\FuncCall>, isDynamicGuard: bool}> $checks */
+        $checks = [];
+        $hasDynamicGuard = false;
+        $positionalIndex = 0;
+
+        foreach ($node->args as $arg) {
+            if (! ($arg instanceof Node\Arg) || $arg->unpack) {
+                continue;
+            }
+
+            if ($arg->name !== null) {
+                $argKey = $arg->name->toString();
+            } else {
+                $argKey = $positionalIndex;
+                $positionalIndex++;
+            }
+
+            $tier = $this->classifyCallArgByRef($node, $argKey);
+            if ($tier === 'by_val') {
+                continue;
+            }
+
+            $isDynamicGuard = ($tier === 'unknown');
+            $checkCalls = $this->buildByRefPostCallCheckCalls(
+                $arg->value,
+                includeProperties: $tier === 'by_ref',
+                isDynamicGuard: $isDynamicGuard
+            );
+            if ($checkCalls === []) {
+                continue;
+            }
+
+            if ($isDynamicGuard) {
+                $hasDynamicGuard = true;
+            }
+
+            $checks[] = [
+                'argKey' => $argKey,
+                'calls' => $checkCalls,
+                'isDynamicGuard' => $isDynamicGuard,
+            ];
+        }
+
+        if ($checks === []) {
+            return null;
+        }
+
+        $node->setAttribute('typephp_byref_post_checked', true);
+
+        $line = $node->getStartLine();
+        $isNullsafe = $node instanceof Node\Expr\NullsafeMethodCall;
+        $origNullsafeVar = null;
+        $nullsafeRecvVar = null;
+        /** @var list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments */
+        $preAssignments = [];
+        $calleeExpr = null;
+
+        if ($alreadyWrappedCallExpr === null) {
+            if ($node instanceof Node\Expr\NullsafeMethodCall) {
+                $origNullsafeVar = $node->var;
+                $nullsafeRecvVar = new Node\Expr\Variable('__typephpRecv' . $this->hoistTempCounter++);
+                $origVarEndLine = $origNullsafeVar->getEndLine() > 0 ? $origNullsafeVar->getEndLine() : $line;
+                $innerNode = new Node\Expr\MethodCall(
+                    clone $nullsafeRecvVar,
+                    $node->name,
+                    $node->args,
+                    [
+                        'startLine' => $origVarEndLine,
+                        'endLine' => $node->getEndLine(),
+                    ]
+                );
+                $innerNode->setAttribute('typephp_byref_post_checked', true);
+                self::markMultilineCallIfNeeded($innerNode, $origVarEndLine, $node->getEndLine(), 0);
+                $node = $innerNode;
+            }
+
+            if ($hasDynamicGuard) {
+                $calleeExpr = $this->buildByRefCalleeExpr($node, $preAssignments);
+                if ($calleeExpr === null) {
+                    $checks = array_values(array_filter(
+                        $checks,
+                        static fn (array $entry): bool => ! $entry['isDynamicGuard']
+                    ));
+                    if ($checks === []) {
+                        return null;
+                    }
+                    $hasDynamicGuard = false;
+                }
+            }
+        } elseif ($hasDynamicGuard) {
+            $calleeExpr = $this->buildByRefCalleeExpr($node, $preAssignments, allowHoist: false);
+            if ($calleeExpr === null) {
+                $checks = array_values(array_filter(
+                    $checks,
+                    static fn (array $entry): bool => ! $entry['isDynamicGuard']
+                ));
+                if ($checks === []) {
+                    return null;
+                }
+                $hasDynamicGuard = false;
+            }
+        }
+
+        $callToEval = $alreadyWrappedCallExpr ?? $node;
+        $retVarName = '__typephpRet' . $this->hoistTempCounter++;
+        $resultExpr = new Node\Expr\Variable($retVarName);
+
+        foreach (array_reverse($checks) as $entry) {
+            $entryGuard = ($entry['isDynamicGuard'] && $calleeExpr !== null)
+                ? new Node\Expr\StaticCall(
+                    new Node\Name\FullyQualified('TypePHP\Internal\RuntimeTypeChecker'),
+                    'isCallArgByRef',
+                    [
+                        new Node\Arg(clone $calleeExpr),
+                        new Node\Arg(\is_int($entry['argKey'])
+                            ? new Node\Scalar\LNumber($entry['argKey'])
+                            : new Node\Scalar\String_($entry['argKey'])),
+                    ]
+                )
+                : null;
+
+            foreach (array_reverse($entry['calls']) as $checkCall) {
+                $valVar = new Node\Expr\Variable('__typephpVal');
+                $cond = new Node\Expr\Instanceof_(
+                    new Node\Expr\Assign(clone $valVar, $checkCall),
+                    new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorMessage')
+                );
+
+                if ($entryGuard !== null) {
+                    $cond = new Node\Expr\BinaryOp\BooleanAnd(clone $entryGuard, $cond);
+                }
+
+                $errorArgs = [
+                    new Node\Arg(
+                        new Node\Expr\New_(
+                            new Node\Name\FullyQualified('TypePHP\Exception\TypeError'),
+                            [new Node\Arg(new Node\Expr\MethodCall(clone $valVar, 'getMessage'))]
+                        )
+                    ),
+                ];
+                if ($line > 0) {
+                    $errorArgs[] = new Node\Arg(new Node\Scalar\LNumber($line));
+                }
+
+                $throwExpr = new Node\Expr\Throw_(
+                    new Node\Expr\StaticCall(
+                        new Node\Name\FullyQualified('TypePHP\Internal\Diagnostic\ErrorFactory'),
+                        'prepareException',
+                        $errorArgs
+                    )
+                );
+
+                $resultExpr = new Node\Expr\Ternary($cond, $throwExpr, $resultExpr);
+            }
+        }
+
+        $wrapped = new Node\Expr\Ternary(
+            new Node\Expr\BinaryOp\BooleanAnd(
+                new Node\Expr\Assign(new Node\Expr\Variable($retVarName), $callToEval),
+                new Node\Expr\ConstFetch(new Node\Name('false'))
+            ),
+            new Node\Expr\ConstFetch(new Node\Name('null')),
+            $resultExpr
+        );
+
+        if ($isNullsafe && $nullsafeRecvVar !== null && $origNullsafeVar !== null && $alreadyWrappedCallExpr === null) {
+            return new Node\Expr\Ternary(
+                new Node\Expr\BinaryOp\Identical(
+                    new Node\Expr\Assign($nullsafeRecvVar, $origNullsafeVar),
+                    new Node\Expr\ConstFetch(new Node\Name('null'))
+                ),
+                new Node\Expr\ConstFetch(new Node\Name('null')),
+                $this->wrapWithPreEvaluations($preAssignments, $wrapped)
+            );
+        }
+
+        return $this->wrapWithPreEvaluations($preAssignments, $wrapped);
+    }
+
+    /**
+     * Classifies a call argument slot as 'by_val', 'by_ref', or 'unknown'.
+     *
+     * @return 'by_val'|'by_ref'|'unknown'
+     */
+    private function classifyCallArgByRef(
+        Node\Expr\FuncCall|Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall $node,
+        int|string $argKey
+    ): string {
+        if ($node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name) {
+            $raw = $node->name->toString();
+            $lowerLast = strtolower($node->name->getLast());
+
+            if (isset(self::NON_MUTATING_BY_REF_BUILTINS[$lowerLast])) {
+                return 'by_val';
+            }
+
+            if (isset(self::BY_REF_BUILTIN_FUNCTIONS[$lowerLast]) && \is_int($argKey)) {
+                return isset(self::BY_REF_BUILTIN_FUNCTIONS[$lowerLast][$argKey]) ? 'by_ref' : 'by_val';
+            }
+
+            $fqfn = $this->resolveStaticFuncCallName($node->name);
+            $lowerFqfn = strtolower($fqfn);
+
+            if (isset($this->localFunctionParamMeta[$lowerFqfn])) {
+                return self::classifyArgKeyFromMeta($this->localFunctionParamMeta[$lowerFqfn], $argKey);
+            }
+
+            if ($this->currentNamespace !== '' && ! $node->name->isFullyQualified() && ! $node->name->isRelative()) {
+                $lowerRaw = strtolower($raw);
+                if (! \function_exists($fqfn) && isset($this->localFunctionParamMeta[$lowerRaw])) {
+                    return self::classifyArgKeyFromMeta($this->localFunctionParamMeta[$lowerRaw], $argKey);
+                }
+            }
+
+            if (\function_exists($fqfn)) {
+                return self::classifyArgKeyFromMeta(StubManager::getCallableParamMeta($fqfn), $argKey, $fqfn);
+            }
+
+            if ($this->currentNamespace !== '' && ! $node->name->isFullyQualified() && ! $node->name->isRelative() && \function_exists($raw)) {
+                return self::classifyArgKeyFromMeta(StubManager::getCallableParamMeta($raw), $argKey, $raw);
+            }
+
+            return 'unknown';
+        }
+
+        if ($node instanceof Node\Expr\StaticCall && $node->class instanceof Node\Name && $node->name instanceof Node\Identifier) {
+            $rawClass = $node->class->toString();
+            $lowerRaw = strtolower($rawClass);
+
+            if ($lowerRaw === 'static' || $lowerRaw === 'parent') {
+                return 'unknown';
+            }
+
+            $fqcn = $this->resolveClassNameFromNode($node->class);
+            if ($fqcn !== null) {
+                $lowerClass = strtolower(ltrim($fqcn, '\\'));
+                $lowerMethod = strtolower($node->name->toString());
+
+                if (isset($this->localMethodParamMeta[$lowerClass][$lowerMethod])) {
+                    return self::classifyArgKeyFromMeta($this->localMethodParamMeta[$lowerClass][$lowerMethod], $argKey);
+                }
+
+                if (class_exists($fqcn, false) && method_exists($fqcn, $node->name->toString())) {
+                    $callableKey = $fqcn . '::' . $node->name->toString();
+
+                    return self::classifyArgKeyFromMeta(
+                        StubManager::getCallableParamMeta($callableKey),
+                        $argKey,
+                        $callableKey
+                    );
+                }
+            }
+        }
+
+        return 'unknown';
+    }
+
+    /**
+     * @param array{byRef: array<int, bool>, explicitParamOuts?: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int} $meta
+     *
+     * @return 'by_val'|'by_ref'
+     */
+    private static function classifyArgKeyFromMeta(array $meta, int|string $argKey, string $callableKey = ''): string
+    {
+        if ($meta['byRef'] === []) {
+            return 'by_val';
+        }
+
+        $paramIdx = \is_string($argKey)
+            ? ($meta['nameToIndex'][$argKey] ?? $meta['variadicIndex'])
+            : (($meta['variadicIndex'] !== null && $argKey >= $meta['variadicIndex']) ? $meta['variadicIndex'] : $argKey);
+
+        if ($paramIdx === null || ! ($meta['byRef'][$paramIdx] ?? false)) {
+            return 'by_val';
+        }
+
+        if (isset($meta['explicitParamOuts'][$paramIdx])) {
+            return 'by_val';
+        }
+
+        if ($callableKey !== '') {
+            $contract = DocblockParser::parse($callableKey);
+            if ($contract['hasParamOutContract'] ?? false) {
+                $paramName = array_search($paramIdx, $meta['nameToIndex'], true);
+                if (
+                    \is_string($paramName)
+                    && isset($contract['paramOuts'][$paramName])
+                    && ! isset($contract['byRefInvariantParams'][$paramName])
+                ) {
+                    return 'by_val';
+                }
+            }
+        }
+
+        return 'by_ref';
+    }
+
+    private function resolveStaticFuncCallName(Node\Name $nameNode): string
+    {
+        $raw = $nameNode->toString();
+        if ($nameNode->isFullyQualified()) {
+            return $raw;
+        }
+
+        if ($nameNode->isRelative()) {
+            return $this->currentNamespace !== '' ? $this->currentNamespace . '\\' . $raw : $raw;
+        }
+
+        $funcImports = $this->currentFile !== ''
+            ? SpecialTypeResolver::getFunctionImportsFromFile($this->currentFile, $this->currentNamespace)
+            : [];
+
+        if (isset($funcImports[$raw])) {
+            return $funcImports[$raw];
+        }
+
+        return $this->currentNamespace !== '' ? $this->currentNamespace . '\\' . $raw : $raw;
+    }
+
+    /**
+     * @return list<Node\Expr\FuncCall>
+     */
+    private function buildByRefPostCallCheckCalls(
+        Node\Expr $argExpr,
+        bool $includeProperties,
+        bool $isDynamicGuard = false
+    ): array {
+        $calls = [];
+
+        if ($argExpr instanceof Node\Expr\Variable && \is_string($argExpr->name) && $argExpr->name !== 'this') {
+            $varName = $argExpr->name;
+            $explicitType = $this->scopeManager->getExplicitVarType($varName);
+            /** @var array<string, true> $checkedTypes */
+            $checkedTypes = [];
+
+            if ($explicitType !== null && ! ($isDynamicGuard && $this->scopeManager->isImplicitVarType($varName))) {
+                $checkedTypes[$explicitType] = true;
+                $calls[] = NodeBuilder::createVariableCheckCall(
+                    clone $argExpr,
+                    $this->expandClosureOnlyAliasesInTypeString($explicitType),
+                    $varName,
+                    $this->getCurrentCallerExpr(),
+                    $this->getCurrentThisExpr()
+                );
+            }
+
+            foreach ($this->scopeManager->getRefAliasConstraints($varName) as $constraint) {
+                if ($constraint['kind'] === 'type') {
+                    $tStr = $constraint['typeString'];
+                    if (isset($checkedTypes[$tStr])) {
+                        continue;
+                    }
+                    $checkedTypes[$tStr] = true;
+                    $calls[] = NodeBuilder::createVariableCheckCall(
+                        clone $argExpr,
+                        $this->expandClosureOnlyAliasesInTypeString($tStr),
+                        $varName,
+                        $this->getCurrentCallerExpr(),
+                        $this->getCurrentThisExpr()
+                    );
+                } elseif ($constraint['kind'] === 'property') {
+                    $calls[] = NodeBuilder::createPropertyCheckCall(
+                        clone $argExpr,
+                        clone $constraint['targetExpr'],
+                        $constraint['propName'],
+                        $this->resolvePropertyScopeClassExpr($constraint['propName'])
+                    );
+                } elseif ($constraint['kind'] === 'prop_dim') {
+                    $calls[] = NodeBuilder::createPropertyMemberAssignCheckCall(
+                        clone $constraint['targetExpr'],
+                        $constraint['propName'],
+                        $this->buildChainAst($constraint['chain']),
+                        clone $argExpr,
+                        $this->resolvePropertyScopeClassExpr($constraint['propName'])
+                    );
+                } elseif ($constraint['kind'] === 'var_dim') {
+                    $calls[] = NodeBuilder::createMemberAssignCheckCall(
+                        clone $constraint['rootExpr'],
+                        $this->buildChainAst($constraint['chain']),
+                        clone $argExpr,
+                        $this->expandClosureOnlyAliasesInTypeString($constraint['rootType']),
+                        $constraint['varName'],
+                        $this->getCurrentCallerExpr(),
+                        $this->getCurrentThisExpr()
+                    );
+                }
+            }
+
+            return $calls;
+        }
+
+        if (! $includeProperties) {
+            return [];
+        }
+
+        $staticPropExpr = null;
+        if ($argExpr instanceof Node\Expr\StaticPropertyFetch) {
+            $staticPropExpr = $argExpr;
+        } elseif (
+            $argExpr instanceof Node\Expr\StaticCall
+            && $argExpr->class instanceof Node\Name
+            && ltrim($argExpr->class->toString(), '\\') === 'TypePHP\Internal\RuntimeTypeChecker'
+            && $argExpr->name instanceof Node\Identifier
+            && $argExpr->name->toString() === 'checkStaticPropertyByRef'
+            && isset($argExpr->args[2])
+            && $argExpr->args[2] instanceof Node\Arg
+            && $argExpr->args[2]->value instanceof Node\Expr\StaticPropertyFetch
+        ) {
+            $staticPropExpr = $argExpr->args[2]->value;
+        }
+
+        if (
+            $argExpr instanceof Node\Expr\PropertyFetch
+            && $argExpr->name instanceof Node\Identifier
+            && ! $this->targetHasSideEffects($argExpr->var)
+            && ! $this->isProvablyUnannotatedPropertyTarget($argExpr)
+        ) {
+            $propName = $argExpr->name->toString();
+            $calls[] = NodeBuilder::createPropertyCheckCall(
+                clone $argExpr,
+                clone $argExpr->var,
+                $propName,
+                $this->resolvePropertyScopeClassExpr($propName)
+            );
+        } elseif (
+            $staticPropExpr !== null
+            && $staticPropExpr->name instanceof Node\VarLikeIdentifier
+            && ! ($staticPropExpr->class instanceof Node\Expr && $this->targetHasSideEffects($staticPropExpr->class))
+        ) {
+            $propName = $staticPropExpr->name->toString();
+            $propClone = clone $staticPropExpr;
+            $propClone->setAttribute('typephp_checked', true);
+            $calls[] = NodeBuilder::createPropertyCheckCall(
+                $propClone,
+                $this->resolveStaticClassArg($staticPropExpr->class),
+                $propName,
+                $this->resolvePropertyScopeClassExpr($propName)
+            );
+        }
+
+        return $calls;
+    }
+
+    /**
+     * Builds the runtime callee descriptor passed to RuntimeTypeChecker::isCallArgByRef(),
+     * hoisting impure receivers or dynamic callable expressions so they evaluate exactly once.
+     *
+     * @param list<Node\Expr\Assign|Node\Expr\AssignRef> $preAssignments
+     */
+    private function buildByRefCalleeExpr(
+        Node\Expr\FuncCall|Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall $node,
+        array &$preAssignments,
+        bool $allowHoist = true
+    ): ?Node\Expr {
+        if ($node instanceof Node\Expr\FuncCall) {
+            if ($node->name instanceof Node\Name) {
+                $raw = $node->name->toString();
+                $fqfn = $this->resolveStaticFuncCallName($node->name);
+
+                if (
+                    $this->currentNamespace !== ''
+                    && ! $node->name->isFullyQualified()
+                    && ! $node->name->isRelative()
+                    && $fqfn !== $raw
+                    && ! str_contains($raw, '\\')
+                ) {
+                    return new Node\Expr\Ternary(
+                        new Node\Expr\FuncCall(
+                            new Node\Name\FullyQualified('function_exists'),
+                            [new Node\Arg(new Node\Scalar\String_($fqfn))]
+                        ),
+                        new Node\Scalar\String_($fqfn),
+                        new Node\Scalar\String_($raw)
+                    );
+                }
+
+                return new Node\Scalar\String_($fqfn);
+            }
+
+            if ($node->name instanceof Node\Expr\Variable && \is_string($node->name->name)) {
+                return clone $node->name;
+            }
+
+            if (! $allowHoist) {
+                return null;
+            }
+
+            $temp = $this->createHoistedTemp($node->name, $preAssignments);
+            $node->name = $temp;
+
+            return clone $temp;
+        }
+
+        if ($node instanceof Node\Expr\MethodCall) {
+            if ($node->var instanceof Node\Expr\Variable && \is_string($node->var->name)) {
+                $recvExpr = clone $node->var;
+            } else {
+                if (! $allowHoist) {
+                    return null;
+                }
+                $recvExpr = $this->createHoistedTemp($node->var, $preAssignments);
+                $node->var = clone $recvExpr;
+            }
+
+            if ($node->name instanceof Node\Identifier) {
+                $methodExpr = new Node\Scalar\String_($node->name->toString());
+            } elseif ($node->name instanceof Node\Expr\Variable && \is_string($node->name->name)) {
+                $methodExpr = clone $node->name;
+            } else {
+                if (! $allowHoist) {
+                    return null;
+                }
+                $methodExpr = $this->createHoistedTemp($node->name, $preAssignments);
+                $node->name = clone $methodExpr;
+            }
+
+            return new Node\Expr\Array_([
+                new Node\ArrayItem($recvExpr),
+                new Node\ArrayItem($methodExpr),
+            ]);
+        }
+
+        if ($node instanceof Node\Expr\StaticCall) {
+            if ($node->class instanceof Node\Name) {
+                $classExpr = new Node\Expr\ClassConstFetch(clone $node->class, 'class');
+            } elseif ($node->class instanceof Node\Expr\Variable && \is_string($node->class->name)) {
+                $classExpr = clone $node->class;
+            } else {
+                if (! $allowHoist) {
+                    return null;
+                }
+                $classExpr = $this->createHoistedTemp($node->class, $preAssignments);
+                $node->class = clone $classExpr;
+            }
+
+            if ($node->name instanceof Node\Identifier) {
+                $methodExpr = new Node\Scalar\String_($node->name->toString());
+            } elseif ($node->name instanceof Node\Expr\Variable && \is_string($node->name->name)) {
+                $methodExpr = clone $node->name;
+            } else {
+                if (! $allowHoist) {
+                    return null;
+                }
+                $methodExpr = $this->createHoistedTemp($node->name, $preAssignments);
+                $node->name = clone $methodExpr;
+            }
+
+            return new Node\Expr\Array_([
+                new Node\ArrayItem($classExpr),
+                new Node\ArrayItem($methodExpr),
+            ]);
+        }
+
+        return null;
     }
 
     private static function findTemplateBindComment(Node $node): ?\PhpParser\Comment
@@ -5925,7 +6595,7 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         if ($elementType !== null) {
             if ($node->valueVar instanceof Node\Expr\Variable && \is_string($node->valueVar->name)) {
-                $this->scopeManager->registerVarType($node->valueVar->name, $elementType, overwrite: false);
+                $this->scopeManager->registerVarType($node->valueVar->name, $elementType, overwrite: false, isImplicit: true);
             } elseif ($this->isDestructuring($node->valueVar) && str_contains($elementType, '{')) {
                 /** @var Node\Expr\List_|Node\Expr\Array_ $destructuringVar */
                 $destructuringVar = $node->valueVar;
@@ -5935,7 +6605,7 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         if ($node->keyVar instanceof Node\Expr\Variable && \is_string($node->keyVar->name)) {
             $keyType = TypeDeducer::deduceKeyType($containerType);
-            $this->scopeManager->registerVarType($node->keyVar->name, $keyType, overwrite: false);
+            $this->scopeManager->registerVarType($node->keyVar->name, $keyType, overwrite: false, isImplicit: true);
         }
     }
 
