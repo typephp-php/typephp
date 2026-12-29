@@ -3341,6 +3341,24 @@ final class RuntimeTypeChecker
         }
 
         $contract = DocblockParser::parse($effectiveFunction);
+
+        $hasInvalidTemplateDefault = false;
+        $allTemplatesForDefaults = $contract['allTemplates'] ?? [...$contract['classTemplates'], ...$contract['templates']];
+        if ($allTemplatesForDefaults !== []) {
+            $defaultErr = TemplateManager::validateTemplateDefaults($allTemplatesForDefaults, $effectiveFunction);
+            if ($defaultErr !== null) {
+                $hasInvalidTemplateDefault = true;
+                if (IgnoreManager::isCallerIgnored()) {
+                    return null;
+                }
+
+                $handled = ViolationCollector::handle($defaultErr, 'parameter', null, function: $effectiveFunction);
+                if ($handled instanceof ErrorMessage) {
+                    return $handled;
+                }
+            }
+        }
+
         $hasCalleeTemplates = $contract['templates'] !== [] || ($thisObj === null && $contract['classTemplates'] !== []);
 
         if ($hasCalleeTemplates && ! $isMagicCall) {
@@ -3348,13 +3366,11 @@ final class RuntimeTypeChecker
         }
 
         if (! $isMagicCall && ($contract['allParamsUnconstrained'] ?? false)) {
-            if (! $hasCalleeTemplates) {
+            if (! $hasCalleeTemplates && ! $hasInvalidTemplateDefault) {
                 ParamChecker::$noParamContractCache[$effectiveFunction] = true;
-
-                return null;
             }
 
-            if ($pendingBind === null) {
+            if (! $hasCalleeTemplates || $pendingBind === null) {
                 return null;
             }
         }
@@ -3538,6 +3554,7 @@ final class RuntimeTypeChecker
         if (
             $thisObj !== null
             && ! $isMagicCall
+            && ! $hasInvalidTemplateDefault
             && $functionKind !== ParamChecker::KIND_CONSTRUCT
             && $contract['templates'] === []
             && $contract['classTemplates'] !== []
@@ -4212,6 +4229,9 @@ final class RuntimeTypeChecker
 
         $tName = (string) array_key_first($templates);
         $tTag = $templates[$tName];
+        if ($tTag->default !== null && ! TemplateManager::isUnspecializedDefault($tTag)) {
+            return null;
+        }
         if ($tTag->bound !== null) {
             if (! ($tTag->bound instanceof IdentifierTypeNode)) {
                 return null;

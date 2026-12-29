@@ -189,6 +189,13 @@ final class TemplateManager
     public static bool $hasPendingInstantiations = false;
 
     /**
+     * Memoizes call contexts whose declared template defaults satisfied their upper bounds.
+     *
+     * @var array<string, true>
+     */
+    private static array $validatedTemplateDefaultsCache = [];
+
+    /**
      * Fast O(1) hashmap for recognized key template names.
      *
      * @var array<string, true>
@@ -944,6 +951,7 @@ final class TemplateManager
         self::$parsedTemplateBindArgsCache = [];
         self::$explicitBoundTemplates = null;
         self::$genericProjectionCache = [];
+        self::$validatedTemplateDefaultsCache = [];
     }
 
     public static function pushPendingCloneSource(object $original): void
@@ -2788,6 +2796,108 @@ final class TemplateManager
         }
 
         return false;
+    }
+
+    /**
+     * Validates declared template defaults (`@template T of Bound = Default`) against their
+     * upper bounds, including cross-template defaults/bounds. Skips unspecialized placeholders
+     * (`mixed` or repeating the bound) and non-concrete/unloaded symbols.
+     *
+     * @param array<string, TemplateTagValueNode> $allTemplates
+     */
+    public static function validateTemplateDefaults(array $allTemplates, string $context = ''): ?ErrorMessage
+    {
+        if ($allTemplates === []) {
+            return null;
+        }
+
+        if ($context !== '' && isset(self::$validatedTemplateDefaultsCache[$context])) {
+            return null;
+        }
+
+        $hasSpecializedDefault = false;
+        /** @var array<string, TypeNode> $concreteDefaults */
+        $concreteDefaults = [];
+
+        foreach ($allTemplates as $tName => $templateTag) {
+            if ($templateTag->default !== null && ! self::isUnspecializedDefault($templateTag)) {
+                $hasSpecializedDefault = true;
+                $concreteDefaults[$tName] = $templateTag->default;
+            }
+        }
+
+        if (! $hasSpecializedDefault) {
+            if ($context !== '') {
+                self::$validatedTemplateDefaultsCache[$context] = true;
+            }
+
+            return null;
+        }
+
+        foreach ($allTemplates as $tName => $templateTag) {
+            if ($templateTag->bound === null || $templateTag->default === null || self::isUnspecializedDefault($templateTag)) {
+                continue;
+            }
+
+            $defaultNode = $templateTag->default;
+            $boundNode = $templateTag->bound;
+
+            if ($concreteDefaults !== []) {
+                $otherDefaults = $concreteDefaults;
+                unset($otherDefaults[$tName]);
+
+                if ($otherDefaults !== []) {
+                    if (DocblockParser::typeReferencesTemplate($defaultNode, $otherDefaults)) {
+                        $defaultNode = TemplateSubstitutor::substitute($defaultNode, $otherDefaults);
+                    }
+                    if (DocblockParser::typeReferencesTemplate($boundNode, $otherDefaults)) {
+                        $boundNode = TemplateSubstitutor::substitute($boundNode, $otherDefaults);
+                    }
+                }
+            }
+
+            if (
+                DocblockParser::typeReferencesTemplate($defaultNode, $allTemplates)
+                || DocblockParser::typeReferencesTemplate($boundNode, $allTemplates)
+            ) {
+                continue;
+            }
+
+            if ($context !== '') {
+                $defaultNode = SpecialTypeResolver::resolve($defaultNode, $context);
+                $boundNode = SpecialTypeResolver::resolve($boundNode, $context);
+            }
+
+            if (
+                ! DocblockParser::isConcreteTypeForBoundCheck($defaultNode)
+                || ! DocblockParser::isConcreteTypeForBoundCheck($boundNode)
+            ) {
+                continue;
+            }
+
+            $satisfiesBound = false;
+            if ($defaultNode instanceof ConstTypeNode) {
+                $litOk = false;
+                $litVal = self::extractLiteralConstValue($defaultNode, $litOk);
+                if ($litOk) {
+                    $satisfiesBound = \TypePHP\Internal\RuntimeTypeChecker::getRegistry()->validate($litVal, $boundNode, '') === null;
+                }
+            }
+
+            if (! $satisfiesBound && ! self::checkVariance($defaultNode, $boundNode, GenericTypeNode::VARIANCE_COVARIANT)) {
+                $prefix = $context !== '' ? "{$context}(): " : '';
+
+                return ErrorFactory::createError(
+                    "{$prefix}Generic type argument {$defaultNode} (default) does not satisfy upper bound {$boundNode} of template {$tName}"
+                );
+            }
+        }
+
+        if ($context !== '') {
+            self::$validatedTemplateDefaultsCache[$context] = true;
+        }
+
+        return null;
     }
 
     /**
