@@ -182,6 +182,7 @@ describe('Default Generic Template Upper Bound Validation', function () {
         expect(new ValidDefaultBox())->toBeInstanceOf(ValidDefaultBox::class)
             ->and(new SameAsBoundDefaultBox())->toBeInstanceOf(SameAsBoundDefaultBox::class)
             ->and(new MixedPlaceholderDefaultBox())->toBeInstanceOf(MixedPlaceholderDefaultBox::class)
-            ->and(new ValidDependentDefaultBox())->toBeInstanceOf(ValidDependentDefaultBox::class);
+            ->and(new ValidDependentDefaultBox())->toBeInstanceOf(ValidDependentDefaultBox::class)
+        ;
     });
 });
