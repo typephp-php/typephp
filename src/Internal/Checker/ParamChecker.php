@@ -365,10 +365,6 @@ final class ParamChecker
             return null;
         }
 
-        if ($vars === [] && $pendingBind === null && ! $isMagicCall && ! $isMagicGet) {
-            return null;
-        }
-
         if ($isMagicCall) {
             return self::handleMagicCall($effectiveFunction, $vars, $thisObj, $registry, $pushedFrameKey);
         }
@@ -378,6 +374,23 @@ final class ParamChecker
         }
 
         $contract ??= DocblockParser::parse($effectiveFunction);
+
+        $allTemplatesForDefaults = $contract['allTemplates'] ?? (
+            ($contract['classTemplates'] ?? []) === []
+                ? $contract['templates']
+                : ($contract['templates'] === [] ? $contract['classTemplates'] : [...$contract['classTemplates'], ...$contract['templates']])
+        );
+
+        if ($allTemplatesForDefaults !== []) {
+            $defaultErr = TemplateManager::validateTemplateDefaults($allTemplatesForDefaults, $effectiveFunction);
+            if ($defaultErr !== null && ! $suppressErrors) {
+                return $defaultErr;
+            }
+        }
+
+        if ($vars === [] && $pendingBind === null) {
+            return null;
+        }
 
         if (! $contract['hasParamContract'] && $pendingBind === null) {
             self::$noParamContractCache[$effectiveFunction] = true;

@@ -192,11 +192,23 @@ final class FunctionContractInjector
         $hasSelfOutDoc = $selfOutType !== null;
         $hasSelfOut = $isClassMethod && ! $node->isStatic() && ($hasSelfOutDoc || ($hasClassTemplates && $hasRealInheritance));
 
+        $hasBoundedClassTemplateDefault = false;
+        if ($isConstructor && $hasClassTemplates) {
+            foreach ($classContext['templates'] ?? [] as $tTag) {
+                if ($tTag->bound !== null && $tTag->default !== null) {
+                    $hasBoundedClassTemplateDefault = true;
+
+                    break;
+                }
+            }
+        }
+
         $isDirectUnitTest = ($classContext === null);
         $hasParam = ($isMagicGet || $isMagicCall)
             || ($isDirectUnitTest && $isClassMethod)
             || $hasMethodTemplates
             || ($isClassMethod && $node->isStatic() && $hasClassTemplates)
+            || $hasBoundedClassTemplateDefault
             || ($paramCount > 0 && (
                 $hasParamOutDoc
                 || ($returnTypeNode !== null && ConditionalChecker::containsConditional($returnTypeNode))
