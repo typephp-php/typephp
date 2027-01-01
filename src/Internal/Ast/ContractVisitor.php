@@ -217,12 +217,12 @@ final class ContractVisitor extends NodeVisitorAbstract
     private array $localClassDeclaredMethods = [];
 
     /**
-     * @var array<string, array{byRef: array<int, true>, explicitParamOuts: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int}>
+     * @var array<string, array{byRef: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int}>
      */
     private array $localFunctionParamMeta = [];
 
     /**
-     * @var array<string, array<string, array{byRef: array<int, true>, explicitParamOuts: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int}>>
+     * @var array<string, array<string, array{byRef: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int}>>
      */
     private array $localMethodParamMeta = [];
 
@@ -364,7 +364,7 @@ final class ContractVisitor extends NodeVisitorAbstract
             } elseif ($stmt instanceof Node\Stmt\Function_) {
                 $fqfn = $namespace !== '' ? $namespace . '\\' . $stmt->name->toString() : $stmt->name->toString();
                 $doc = $stmt->getDocComment();
-                $this->localFunctionParamMeta[strtolower($fqfn)] = self::extractAstParamMeta($stmt->params, $doc);
+                $this->localFunctionParamMeta[strtolower($fqfn)] = self::extractAstParamMeta($stmt->params);
                 if ($doc !== null && (str_contains($doc->getText(), '-type') || str_contains($doc->getText(), 'import-type'))) {
                     $this->localFunctionDocs[$fqfn] = ['doc' => $doc->getText(), 'ns' => $namespace];
                 }
@@ -387,7 +387,7 @@ final class ContractVisitor extends NodeVisitorAbstract
                         $lowerMethod = strtolower($mName);
                         $this->localClassDeclaredMethods[$fqcn][$lowerMethod] = true;
                         $mDoc = $member->getDocComment();
-                        $this->localMethodParamMeta[strtolower($fqcn)][$lowerMethod] = self::extractAstParamMeta($member->params, $mDoc);
+                        $this->localMethodParamMeta[strtolower($fqcn)][$lowerMethod] = self::extractAstParamMeta($member->params);
                         if ($mDoc !== null && (str_contains($mDoc->getText(), '-type') || str_contains($mDoc->getText(), 'import-type'))) {
                             $this->localMethodDocs[$fqcn][$mName] = ['doc' => $mDoc->getText(), 'ns' => $namespace];
                         }
@@ -2404,12 +2404,11 @@ final class ContractVisitor extends NodeVisitorAbstract
     /**
      * @param array<Node\Param> $params
      *
-     * @return array{byRef: array<int, true>, explicitParamOuts: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int}
+     * @return array{byRef: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int}
      */
-    private static function extractAstParamMeta(array $params, ?\PhpParser\Comment\Doc $doc = null): array
+    private static function extractAstParamMeta(array $params): array
     {
         $byRef = [];
-        $explicitParamOuts = [];
         $nameToIndex = [];
         $variadicIndex = null;
 
@@ -2426,25 +2425,8 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
         }
 
-        if ($doc !== null && $byRef !== [] && str_contains($doc->getText(), 'param-out')) {
-            try {
-                $phpDocNode = DocblockExtractor::parseDocString($doc->getText());
-                foreach (DocblockExtractor::getParamOutTags($phpDocNode) as $outName => $_) {
-                    if (isset($nameToIndex[$outName])) {
-                        $explicitParamOuts[$nameToIndex[$outName]] = true;
-                    } elseif ($outName === '') {
-                        $firstRef = array_key_first($byRef);
-                        $explicitParamOuts[$firstRef] = true;
-                    }
-                }
-            } catch (\Throwable $e) {
-                DebugLog::swallowed($e); // @codeCoverageIgnore
-            }
-        }
-
         return [
             'byRef' => $byRef,
-            'explicitParamOuts' => $explicitParamOuts,
             'nameToIndex' => $nameToIndex,
             'variadicIndex' => $variadicIndex,
         ];
@@ -2700,11 +2682,11 @@ final class ContractVisitor extends NodeVisitorAbstract
             }
 
             if (\function_exists($fqfn)) {
-                return self::classifyArgKeyFromMeta(StubManager::getCallableParamMeta($fqfn), $argKey, $fqfn);
+                return self::classifyArgKeyFromMeta(StubManager::getCallableParamMeta($fqfn), $argKey);
             }
 
             if ($this->currentNamespace !== '' && ! $node->name->isFullyQualified() && ! $node->name->isRelative() && \function_exists($raw)) {
-                return self::classifyArgKeyFromMeta(StubManager::getCallableParamMeta($raw), $argKey, $raw);
+                return self::classifyArgKeyFromMeta(StubManager::getCallableParamMeta($raw), $argKey);
             }
 
             return 'unknown';
@@ -2728,12 +2710,9 @@ final class ContractVisitor extends NodeVisitorAbstract
                 }
 
                 if (class_exists($fqcn, false) && method_exists($fqcn, $node->name->toString())) {
-                    $callableKey = $fqcn . '::' . $node->name->toString();
-
                     return self::classifyArgKeyFromMeta(
-                        StubManager::getCallableParamMeta($callableKey),
-                        $argKey,
-                        $callableKey
+                        StubManager::getCallableParamMeta($fqcn . '::' . $node->name->toString()),
+                        $argKey
                     );
                 }
             }
@@ -2743,11 +2722,11 @@ final class ContractVisitor extends NodeVisitorAbstract
     }
 
     /**
-     * @param array{byRef: array<int, bool>, explicitParamOuts?: array<int, true>, nameToIndex: array<string, int>, variadicIndex: ?int} $meta
+     * @param array{byRef: array<int, bool>, nameToIndex: array<string, int>, variadicIndex: ?int} $meta
      *
      * @return 'by_val'|'by_ref'
      */
-    private static function classifyArgKeyFromMeta(array $meta, int|string $argKey, string $callableKey = ''): string
+    private static function classifyArgKeyFromMeta(array $meta, int|string $argKey): string
     {
         if ($meta['byRef'] === []) {
             return 'by_val';
@@ -2759,24 +2738,6 @@ final class ContractVisitor extends NodeVisitorAbstract
 
         if ($paramIdx === null || ! ($meta['byRef'][$paramIdx] ?? false)) {
             return 'by_val';
-        }
-
-        if (isset($meta['explicitParamOuts'][$paramIdx])) {
-            return 'by_val';
-        }
-
-        if ($callableKey !== '') {
-            $contract = DocblockParser::parse($callableKey);
-            if ($contract['hasParamOutContract'] ?? false) {
-                $paramName = array_search($paramIdx, $meta['nameToIndex'], true);
-                if (
-                    \is_string($paramName)
-                    && isset($contract['paramOuts'][$paramName])
-                    && ! isset($contract['byRefInvariantParams'][$paramName])
-                ) {
-                    return 'by_val';
-                }
-            }
         }
 
         return 'by_ref';
@@ -2922,6 +2883,23 @@ final class ContractVisitor extends NodeVisitorAbstract
                 $this->resolveStaticClassArg($staticPropExpr->class),
                 $propName,
                 $this->resolvePropertyScopeClassExpr($propName)
+            );
+        } elseif (
+            $argExpr instanceof Node\Expr\ArrayDimFetch
+            && ! $this->targetHasSideEffects($argExpr)
+            && ($chainInfo = $this->extractMemberChain($argExpr)) !== null
+            && $chainInfo['root'] instanceof Node\Expr\Variable
+            && \is_string($chainInfo['root']->name)
+            && ($rootType = $this->scopeManager->getExplicitVarType($chainInfo['root']->name)) !== null
+        ) {
+            $calls[] = NodeBuilder::createMemberAssignCheckCall(
+                clone $chainInfo['root'],
+                $this->buildChainAst($chainInfo['chain']),
+                clone $argExpr,
+                $this->expandClosureOnlyAliasesInTypeString($rootType),
+                $chainInfo['root']->name,
+                $this->getCurrentCallerExpr(),
+                $this->getCurrentThisExpr()
             );
         }
 
