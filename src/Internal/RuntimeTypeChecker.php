@@ -2108,9 +2108,7 @@ final class RuntimeTypeChecker
                 return false;
             }
 
-            $callableKey = $className . '::' . $method;
-
-            return self::isMetaArgByRef(StubManager::getCallableParamMeta($callableKey), $argKey, $callableKey);
+            return self::isMetaArgByRef(StubManager::getCallableParamMeta($className . '::' . $method), $argKey);
         }
 
         if (\is_object($callee)) {
@@ -2118,9 +2116,7 @@ final class RuntimeTypeChecker
                 return false;
             }
 
-            $callableKey = $callee::class . '::__invoke';
-
-            return self::isMetaArgByRef(StubManager::getCallableParamMeta($callableKey), $argKey, $callableKey);
+            return self::isMetaArgByRef(StubManager::getCallableParamMeta($callee::class . '::__invoke'), $argKey);
         }
 
         if (\is_string($callee) && $callee !== '') {
@@ -2131,16 +2127,14 @@ final class RuntimeTypeChecker
                     return false;
                 }
 
-                $callableKey = $className . '::' . $method;
-
-                return self::isMetaArgByRef(StubManager::getCallableParamMeta($callableKey), $argKey, $callableKey);
+                return self::isMetaArgByRef(StubManager::getCallableParamMeta($className . '::' . $method), $argKey);
             }
 
             if (! \function_exists($normalized)) {
                 return false;
             }
 
-            return self::isMetaArgByRef(StubManager::getCallableParamMeta($normalized), $argKey, $normalized);
+            return self::isMetaArgByRef(StubManager::getCallableParamMeta($normalized), $argKey);
         }
 
         return false;
@@ -2149,7 +2143,7 @@ final class RuntimeTypeChecker
     /**
      * @param array{byRef: array<int, bool>, nameToIndex: array<string, int>, variadicIndex: ?int} $meta
      */
-    private static function isMetaArgByRef(array $meta, int|string $argKey, string $callableKey = ''): bool
+    private static function isMetaArgByRef(array $meta, int|string $argKey): bool
     {
         if ($meta['byRef'] === []) {
             return false;
@@ -2159,25 +2153,7 @@ final class RuntimeTypeChecker
             ? ($meta['nameToIndex'][$argKey] ?? $meta['variadicIndex'])
             : (($meta['variadicIndex'] !== null && $argKey >= $meta['variadicIndex']) ? $meta['variadicIndex'] : $argKey);
 
-        if ($paramIdx === null || ! ($meta['byRef'][$paramIdx] ?? false)) {
-            return false;
-        }
-
-        if ($callableKey !== '') {
-            $contract = DocblockParser::parse($callableKey);
-            if ($contract['hasParamOutContract'] ?? false) {
-                $paramName = array_search($paramIdx, $meta['nameToIndex'], true);
-                if (
-                    \is_string($paramName)
-                    && isset($contract['paramOuts'][$paramName])
-                    && ! isset($contract['byRefInvariantParams'][$paramName])
-                ) {
-                    return false;
-                }
-            }
-        }
-
-        return true;
+        return $paramIdx !== null && ($meta['byRef'][$paramIdx] ?? false);
     }
 
     private static function isReflectionParamByRef(\ReflectionFunction $ref, int|string $argKey): bool
@@ -2188,11 +2164,7 @@ final class RuntimeTypeChecker
                 : (\is_string($argKey) ? $param->getName() === $argKey : $idx === $argKey);
 
             if ($matches) {
-                if (! $param->isPassedByReference()) {
-                    return false;
-                }
-
-                return ! self::reflectionHasExplicitParamOut($ref, $param->getName());
+                return $param->isPassedByReference();
             }
 
             if ($param->isVariadic()) {
@@ -2201,25 +2173,6 @@ final class RuntimeTypeChecker
         }
 
         return false;
-    }
-
-    private static function reflectionHasExplicitParamOut(\ReflectionFunction $ref, string $paramName): bool
-    {
-        $doc = $ref->getDocComment();
-        if ($doc === false || ! str_contains($doc, 'param-out')) {
-            return false;
-        }
-
-        try {
-            $phpDocNode = DocblockExtractor::parseDocString($doc);
-            $paramOuts = DocblockExtractor::getParamOutTags($phpDocNode);
-
-            return isset($paramOuts[$paramName]) || isset($paramOuts['']);
-        } catch (\Throwable $e) {
-            DebugLog::swallowed($e); // @codeCoverageIgnore
-
-            return false;
-        }
     }
 
     /**

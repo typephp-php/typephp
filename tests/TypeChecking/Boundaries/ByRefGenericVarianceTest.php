@@ -286,7 +286,6 @@ describe('Gap A: By-Reference Entry Invariance Across Generic Variance Forms', f
         });
 
         test('allows contravariant entry when explicit @param-out is declared', function () {
-            /** @var ByRefVarConsumer<ByRefVarAnimal> $animalConsumer */
             $animalConsumer = new ByRefVarConsumer();
 
             byRefVarExplicitParamOutContravariant($animalConsumer);

@@ -447,7 +447,6 @@ describe('By-Reference Parameter Invariance (Implicit @param-out)', function () 
         });
 
         test('explicit @param-out Box<Cat> allows swapping Box<Dog> &$box to Box<Cat>', function () {
-            /** @var ByRefInvBox<ByRefInvDog> $box */
             $box = new ByRefInvBox(new ByRefInvDog());
 
             byRefInvExplicitParamOutSwapToCat($box);
